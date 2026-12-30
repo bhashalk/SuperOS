@@ -2084,6 +2084,28 @@ pub const USER_VADDR_LIMIT: u64 = 0x40_3000;
 /// Base of the ring-3 window (== the code page).
 pub const USER_VADDR_BASE: u64 = USER_CODE_VADDR;
 
+/// CPUID leaf 7 subleaf-0 EBX feature bits relevant to ring
+/// transitions. SMEP/SMAP must only be programmed into CR4
+/// when the CPU reports them — setting an unsupported CR4
+/// feature bit raises #GP (observed on the QEMU 2.5 CPU model
+/// in CI run 52713174772, which triple-faulted at the SMEP
+/// write despite paging being live).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Leaf7Features {
+    /// EBX bit 7: supervisor-mode execution prevention.
+    pub smep: bool,
+    /// EBX bit 21: supervisor-mode access prevention.
+    pub smap: bool,
+}
+
+/// Decode CPUID.(EAX=7,ECX=0):EBX SMEP/SMAP bits.
+pub fn parse_leaf7_ebx(ebx: u32) -> Leaf7Features {
+    Leaf7Features {
+        smep: ebx & (1 << 7) != 0,
+        smap: ebx & (1 << 21) != 0,
+    }
+}
+
 /// Syscall boundary check: `[ptr, ptr+len)` must lie wholly
 /// inside the caller's ring-3 window. Overflow-safe; a
 /// zero-length range at the window end is accepted (it
@@ -3448,5 +3470,32 @@ mod tests {
         // User fetch from a non-present page: U/S only.
         assert!(fault_was_user_access(0b100));
         assert!(!fault_was_write(0b100));
+    }
+
+    #[test]
+    fn leaf7_ebx_smep_smap_bits_decode() {
+        assert_eq!(
+            parse_leaf7_ebx(0),
+            Leaf7Features {
+                smep: false,
+                smap: false
+            }
+        );
+        assert_eq!(
+            parse_leaf7_ebx(1 << 7),
+            Leaf7Features {
+                smep: true,
+                smap: false
+            }
+        );
+        assert_eq!(
+            parse_leaf7_ebx((1 << 21) | (1 << 7) | 0xFFFF_FF00),
+            Leaf7Features {
+                smep: true,
+                smap: true
+            }
+        );
+        assert!(!parse_leaf7_ebx(1 << 6).smep);
+        assert!(!parse_leaf7_ebx(1 << 20).smap);
     }
 }

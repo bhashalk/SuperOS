@@ -40,7 +40,7 @@ use superos_kernel::{
     brand_string, fault_was_user_access, fault_was_write, find_usable_region, huge_1gib_entry,
     huge_2mib_entry, ioapic_entry, make_idt_entry, memory_map_summary, pack_pixel, page_entry,
     page_fault_action, page_table_pointer, parse_address_sizes, parse_ata_identify,
-    parse_extended_leaf, parse_leaf1, parse_logical_processors, syscall_star_msr,
+    parse_extended_leaf, parse_leaf1, parse_leaf7_ebx, parse_logical_processors, syscall_star_msr,
     tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice, Crc32, DeviceInfo,
     DeviceRegistry, DeviceState, FaultAction, HeapArena, HeapStats, KeyEvent, Ps2Decoder,
     StorageError, TablePointer, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
@@ -701,21 +701,26 @@ unsafe fn enable_identity_paging() {
         cr0 |= (1 << 31) | (1 << 16); // PG | WP (PE stays set)
         asm!("mov cr0, {src}", src = in(reg) cr0, options(nomem, nostack, preserves_flags));
     }
-    // Paging is live. SMEP goes on only now: setting CR4.SMEP
-    // with CR0.PG clear raises #GP (CI run 52712831231 triple-
-    // faulted here, right after the PIC-remap line). SMAP stays
-    // off for now: syscall user buffers are range-validated
-    // instead; stac/clac wrappers arrive with the syscall surface.
+    // Paging is live. SMEP goes on only now, and only when
+    // CPUID reports it: setting CR4.SMEP with CR0.PG clear
+    // raises #GP (CI run 52712831231), and setting an
+    // unsupported feature bit raises #GP even with paging on
+    // (CI run 52713174772 died at exactly this write on the
+    // QEMU 2.5 CPU model). SMAP stays off for now: syscall
+    // user buffers are range-validated instead; stac/clac
+    // wrappers arrive with the syscall surface.
     let mut serial = SerialPort;
-    let _ = writeln!(
-        serial,
-        "M02: paging on (supervisor identity active); enabling SMEP"
-    );
-    unsafe {
-        let mut cr4: u64;
-        asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= 1 << 20; // SMEP: ring 0 must never execute user pages
-        asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
+    let _ = writeln!(serial, "M02: paging on (supervisor identity active)");
+    if parse_leaf7_ebx(cpuid_count(7, 0).ebx).smep {
+        unsafe {
+            let mut cr4: u64;
+            asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
+            cr4 |= 1 << 20; // SMEP: ring 0 must never execute user pages
+            asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
+        }
+        let _ = writeln!(serial, "M02: SMEP enabled (CPUID leaf 7)");
+    } else {
+        let _ = writeln!(serial, "M02: SMEP not reported by CPUID - skipped");
     }
 }
 
@@ -3798,7 +3803,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "M09: processes ready={} (3 ring-3 tasks, per-task CR3, SMEP enabled)",
+        "M09: processes ready={} (3 ring-3 tasks under per-task CR3 isolation)",
         isolation_ok
     );
 
