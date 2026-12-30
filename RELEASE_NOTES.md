@@ -12,8 +12,13 @@ focused title bars and written back to `/SUPEROS.CFG` on the
 ESP (report now 19 subsystems). **M25** adds user profiles:
 a `users=` list in `/SUPEROS.CFG` and a Terminal `switch`
 command that applies the profile (About follows) and writes
-the current user back (report now 20 subsystems). Planned
-next: M26 ring-3 file syscall, then the 1.1.0 release (M27).
+the current user back (report now 20 subsystems). **M26**
+adds `SYS_READ_FILE`: ring-3 apps read ESP files through a
+range-validated syscall (fresh mount per call), proven by a
+second user app whose byte count and checksum the kernel
+recomputes and matches — and which shook out a latent
+shared syscall user-RSP bug, fixed per-task (report now 21
+subsystems). Next: the 1.1.0 release (M27).
 
 # SuperOS 1.0.0 — Release Notes
 

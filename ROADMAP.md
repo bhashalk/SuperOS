@@ -33,7 +33,7 @@ recorded in `docs/milestones/`).
 | M23       | VFS Completeness (mkdir/mv/rmdir)   | ✅ Complete (CI run 52784739977) |
 | M24       | Settings App + Config Persistence   | ✅ Complete (CI run 52787884991) |
 | M25       | User Profiles                       | ✅ Complete (CI run 52791088930) |
-| M26       | Ring-3 File Syscall                 | 🚧 Planned |
+| M26       | Ring-3 File Syscall                 | ✅ Complete (CI run 52793855835) |
 | M27       | SuperOS 1.1.0 Release               | 🚧 Planned |
 
 ## Notes
