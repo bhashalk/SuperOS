@@ -220,10 +220,17 @@ pub const KERNEL_GDT: [u64; 7] = [
 /// 104-byte TSS). Access byte 0x89: present, ring 0, system,
 /// available TSS.
 pub const fn tss_descriptor_pair(base: u64, limit: u16) -> (u64, u64) {
+    // Base bits 24..32 live in byte 7 (bits 56..64) of the low
+    // qword. Omitting them silently truncates any base at or
+    // above 16 MiB (the CPU reads RSP0 from the wrong TSS);
+    // caught by the M09 attacker test, the first boot path to
+    // deliver an exception from ring 3 (CI run 52713559265
+    // showed TR base 0xeed038 where 0xdeed038 was programmed).
     let lo = (limit as u64)
         | ((base & 0x00FF_FFFF) << 16)
         | (0x89u64 << 40)
-        | ((((limit as u64) >> 16) & 0xF) << 48);
+        | ((((limit as u64) >> 16) & 0xF) << 48)
+        | (((base >> 24) & 0xFF) << 56);
     let hi = (base >> 32) & 0xFFFF_FFFF;
     (lo, hi)
 }
@@ -2387,6 +2394,19 @@ mod tests {
         let (lo2, hi2) = tss_descriptor_pair(0x1_0000_2000, 103);
         assert_eq!((lo2 >> 16) & 0xFF_FFFF, 0x2000);
         assert_eq!(hi2, 1);
+        // Full reconstruction across every base byte lane,
+        // including a realistic BSS address with bits 24..32
+        // set (the lane a previous encoder dropped).
+        for base in [
+            0x401000u64,
+            0x1_0000_2000,
+            0x0DEE_D038,
+            0x1234_5678_9ABC_D000,
+        ] {
+            let (lo, hi) = tss_descriptor_pair(base, 103);
+            let rebuilt = ((lo >> 16) & 0x00FF_FFFF) | (((lo >> 56) & 0xFF) << 24) | (hi << 32);
+            assert_eq!(rebuilt, base, "base {base:#x}");
+        }
     }
 
     #[test]
