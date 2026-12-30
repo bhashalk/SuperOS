@@ -9,9 +9,11 @@ ESP (net-zero lifecycle) and by two new host tests. The
 system report grows to 18 verified subsystems. **M24** adds
 the Settings app: six accent colors applied live to the
 focused title bars and written back to `/SUPEROS.CFG` on the
-ESP (report now 19 subsystems). Planned next: M25 user
-profiles, M26 ring-3 file syscall, then the 1.1.0 release
-(M27).
+ESP (report now 19 subsystems). **M25** adds user profiles:
+a `users=` list in `/SUPEROS.CFG` and a Terminal `switch`
+command that applies the profile (About follows) and writes
+the current user back (report now 20 subsystems). Planned
+next: M26 ring-3 file syscall, then the 1.1.0 release (M27).
 
 # SuperOS 1.0.0 — Release Notes
 
