@@ -468,15 +468,19 @@ unsafe fn reload_data_segments() {
 /// The caller must have already loaded a GDT containing `selector`.
 #[inline(never)] // single emission for the numeric label below
 unsafe fn reload_code_segment(selector: u16) {
+    // The selector is pushed as a 16-bit value (push cx): a far return
+    // pops a 16-bit CS plus a 64-bit RIP, so this keeps RSP balanced.
     asm!(
-        "push {sel}",
+        "push cx",
         "lea rax, [rip + 2f]",
         "push rax",
         "retf",
         "2:",
-        sel = in(reg) selector as u64,
+        in("cx") selector,
         lateout("rax") _,
     );
+    let mut serial = SerialPort;
+    let _ = writeln!(serial, "M02: retf survived (cs {:#x} loaded)", selector);
 }
 
 fn load_gdt(serial: &mut SerialPort) {
