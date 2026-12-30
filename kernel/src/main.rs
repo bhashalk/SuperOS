@@ -1171,33 +1171,18 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
     );
 
-    // Hand the machine over: leave firmware boot services for good.
-    // The map key can go stale if firmware allocates in between, so
-    // re-fetch the map and retry a few times.
-    let mut exited = false;
-    for _ in 0..8 {
-        if let Some((_size, key, _desc)) =
-            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
-        {
-            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
-            if status == EFI_SUCCESS {
-                exited = true;
-                break;
-            }
-        }
-    }
-    if !exited {
-        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
-        hang_forever();
-    }
-    let _ = writeln!(serial, "boot services exited; kernel in control");
+    // Published by the M03 block; consumed after ExitBootServices.
+    let mut ap_lapic_base: u64 = 0;
+    let mut ap_cpu_count: u32 = 1;
 
     // ---- M03: CPUID + LAPIC/IOAPIC init + SMP bring-up ----
-    // Runs after ExitBootServices on purpose: while firmware is alive
-    // its MpInitLib resets/manages APs during the exit path, which
-    // destroys APs we already placed in long mode (CI run 52701342059:
-    // AP executing firmware reset stub with IDT base 0). With firmware
-    // gone, APIC MMIO (identity-mapped) and INIT/SIPI are ours alone.
+    // APs are started before ExitBootServices, but their LAPICs are
+    // parked (SVR=0, LAPIC disabled) across the firmware handover:
+    // OVMF's MpInitLib INITs APs during its exit path, and an awake
+    // AP resets into the firmware wakeup stub (physical 0x87000)
+    // which triple-faults with IDTR reset to 0 (CI runs 52701342059
+    // and 52701557352). A disabled LAPIC ignores INIT/SIPI, so parked
+    // APs simply stay in our idle loop; SVR is restored afterwards.
     let leaf0 = cpuid_count(0, 0);
     let max_leaf = leaf0.eax;
     let features = if max_leaf >= 1 {
@@ -1270,6 +1255,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         let lapic_base = apic_base_msr & 0xFFFF_F000;
         let x2apic_mode = apic_base_msr & (1 << 10) != 0;
         LAPIC_BASE_ADDR.store(lapic_base, Ordering::Relaxed);
+        ap_lapic_base = lapic_base;
+        ap_cpu_count = cpu_count;
         let apic = Apic::new(lapic_base);
         // Enable the BSP LAPIC: spurious vector 255, LINT/error masked.
         apic.write(LAPIC_ESR, 0);
@@ -1386,11 +1373,51 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             "M03: CPUs online: {}/{} (BSP + APs)",
             online, cpu_count
         );
+        // Park AP LAPICs across ExitBootServices (see block header).
+        for dest_id in 1..cpu_count {
+            Apic::new(lapic_base + (u64::from(dest_id) << 12)).write(LAPIC_SVR, 0);
+        }
+        let _ = writeln!(
+            serial,
+            "M03: AP LAPICs parked (SVR=0) across ExitBootServices"
+        );
     } else {
         let _ = writeln!(
             serial,
             "M03: APIC/long-mode unavailable - single core only (apic={} long_mode={})",
             features.has_apic, ext_features.has_long_mode
+        );
+    }
+
+    // Hand the machine over: leave firmware boot services for good.
+    // The map key can go stale if firmware allocates in between, so
+    // re-fetch the map and retry a few times.
+    let mut exited = false;
+    for _ in 0..8 {
+        if let Some((_size, key, _desc)) =
+            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
+        {
+            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
+            if status == EFI_SUCCESS {
+                exited = true;
+                break;
+            }
+        }
+    }
+    if !exited {
+        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
+        hang_forever();
+    }
+    let _ = writeln!(serial, "boot services exited; kernel in control");
+
+    // Restore AP LAPICs parked across ExitBootServices (M03 header).
+    if ap_lapic_base != 0 {
+        for dest_id in 1..ap_cpu_count {
+            Apic::new(ap_lapic_base + (u64::from(dest_id) << 12)).write(LAPIC_SVR, 0x100 | 255);
+        }
+        let _ = writeln!(
+            serial,
+            "M03: AP LAPICs restored (SVR=0x1ff) after ExitBootServices"
         );
     }
 
