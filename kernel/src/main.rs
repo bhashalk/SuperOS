@@ -5742,7 +5742,9 @@ fn desktop_phase(
             let rect = desk
                 .icon_rect(icon_id)
                 .unwrap_or(Rect::new(24, 140, 56, 92));
-            let cx = rect.x + rect.w / 2;
+            // Aim left-of-centre: the wide label rect extends under
+            // the Terminal window, which is hit-tested first.
+            let cx = rect.x + 28;
             let cy = rect.y + rect.h / 2;
             let first = desk.click(cx, cy, sw, sh);
             let second = desk.click(cx, cy, sw, sh);
