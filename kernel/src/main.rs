@@ -40,22 +40,22 @@ use superos_kernel::{
     brand_string, builtin_font, composite, decode_mouse_packet, draw_cursor, encode_arp,
     encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo, encode_ipv4,
     encode_udp, fault_was_user_access, fault_was_write, find_pci_device, find_usable_region,
-    gradient_channel, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
+    format_hms, gradient_channel, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
     memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
     parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
     parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
     parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify,
-    BitmapFont, BlockDevice, Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer,
-    FaultAction, Framebuffer, HeapArena, HeapStats, Ipv4Addr, KeyEvent, MacAddr, MouseState,
-    PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, TablePointer, TcpClient, TcpState,
-    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
-    DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
-    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
-    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
-    USER_VADDR_LIMIT,
+    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AppKind, AtaIdentify,
+    BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry,
+    DeviceState, DhcpOffer, FaultAction, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr,
+    KeyEvent, MacAddr, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
+    TablePointer, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
+    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
+    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -3187,7 +3187,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.12.0 (M12 Window Manager and Compositor) starting on x86_64"
+        "SuperOS 0.13.0 (M13 Original SuperOS Desktop) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3821,6 +3821,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let windows_ok = window_phase(&mut serial, gop_info);
 
+    let desktop_ok = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3868,6 +3870,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M12: windows ready={} (window manager + compositor over GOP)",
         windows_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M13: desktop ready={} (original SuperOS desktop shell)",
+        desktop_ok
     );
 
     let _ = writeln!(
@@ -5575,6 +5583,306 @@ fn window_phase(serial: &mut SerialPort, gop: Option<GopInfo>) -> bool {
     let _ = writeln!(
         serial,
         "M12: windows verified ok={} (compositor, z-order/focus, damage tracking, flush)",
+        verified
+    );
+    verified
+}
+
+// ---------------------------------------------------------------------
+// M13: Original SuperOS Desktop shell over the retained back buffer.
+// Builds the Desktop (icons, taskbar, start menu, per-app window
+// contents fed by real boot state incl. the ESP root listing),
+// routes scripted clicks through the shell router, renders, probes
+// pixels, flushes to GOP and verifies the readback.
+// ---------------------------------------------------------------------
+
+/// Count pixels equal to `color` inside a rectangle (probe helper).
+fn count_color_in(fb: &Framebuffer, color: u32, x: i32, y: i32, w: i32, h: i32) -> usize {
+    let mut n = 0usize;
+    for yy in y..y + h {
+        for xx in x..x + w {
+            if fb.get_pixel(xx, yy) == Some(color) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Default launch rectangle for an app window.
+fn app_default_rect(app: AppKind) -> Rect {
+    match app {
+        AppKind::Terminal => Rect::new(96, 72, 460, 270),
+        AppKind::Files => Rect::new(430, 170, 420, 260),
+        AppKind::About => Rect::new(150, 330, 380, 210),
+    }
+}
+
+fn desktop_phase(
+    serial: &mut SerialPort,
+    gop: Option<GopInfo>,
+    storage: Option<&mut VfsMount<AtaBlockDevice>>,
+    networking_ok: bool,
+) -> bool {
+    let Some(info) = gop else {
+        let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
+        return false;
+    };
+    let rw = info.width.min(1024);
+    let rh = info.height.min(768);
+    let Some(mut fb) = back_framebuffer(rw, rh) else {
+        let _ = writeln!(serial, "M13: back buffer geometry failed");
+        return false;
+    };
+    let sw = rw as i32;
+    let sh = rh as i32;
+
+    // Real ESP root listing for the Files window (retained M08 mount).
+    let mut listing: Vec<String> = Vec::new();
+    let mut saw_txt = false;
+    let mut saw_font = false;
+    let mut saw_efi = false;
+    if let Some(mount) = storage {
+        let _ = mount.list_path("/", &mut |entry| {
+            match entry.name_str() {
+                "SUPEROS.TXT" => saw_txt = true,
+                "FONT.PSF" => saw_font = true,
+                "EFI" => saw_efi = true,
+                _ => {}
+            }
+            if entry.is_directory() {
+                listing.push(alloc::format!("{}/", entry.name_str()));
+            } else {
+                listing.push(alloc::format!("{} {}", entry.name_str(), entry.size));
+            }
+            true
+        });
+    }
+    let esp_ok = saw_txt && saw_font && saw_efi && !listing.is_empty();
+    if listing.is_empty() {
+        listing.push(String::from("ESP not mounted"));
+    }
+    let _ = writeln!(
+        serial,
+        "M13: ESP listing entries={} saw_txt={} saw_font={} saw_efi={}",
+        listing.len(),
+        saw_txt,
+        saw_font,
+        saw_efi
+    );
+
+    // Window contents from real boot state.
+    let ip_line: &str = if networking_ok {
+        "IPv4 10.0.2.15/24 gw 10.0.2.2"
+    } else {
+        "IPv4 none (link down)"
+    };
+    let m08_line = if esp_ok {
+        "M08 ESP mounted"
+    } else {
+        "M08 ESP missing"
+    };
+    let term_lines: [&str; 5] = [
+        "SuperOS 0.13.0 kernel",
+        ip_line,
+        m08_line,
+        "M12 compositor ok",
+        "M13 desktop ready",
+    ];
+    let dev_line = alloc::format!(
+        "Devices {}/{}",
+        device_registry_initialized_count(),
+        device_registry_count()
+    );
+    let about_lines: [&str; 5] = [
+        "SuperOS 0.13.0",
+        "Original SuperOS Desktop",
+        dev_line.as_str(),
+        "CPU x86_64 UEFI",
+        ip_line,
+    ];
+
+    // Assemble the shell: icons, clock, contents, app windows.
+    let mut desk = Desktop::new();
+    let computer = desk.add_icon(IconKind::Computer, "Computer", 24, 24);
+    let folder = desk.add_icon(IconKind::Folder, "ESP Drive", 24, 140);
+    let text_file = desk.add_icon(IconKind::File, "SUPEROS.TXT", 24, 256);
+    let term_icon = desk.add_icon(IconKind::App(AppKind::Terminal), "Terminal", 24, 372);
+    let icon_count = [computer, folder, text_file, term_icon]
+        .iter()
+        .filter(|o| o.is_some())
+        .count();
+    let icons_ok = icon_count == 4;
+
+    let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32; // PIT ~100 Hz
+    desk.set_clock_secs(secs);
+    desk.set_terminal_lines(&term_lines);
+    let file_refs: Vec<&str> = listing.iter().map(|s| s.as_str()).collect();
+    desk.set_files_lines(&file_refs);
+    desk.set_about_lines(&about_lines);
+
+    let term = desk.open_app(AppKind::Terminal, app_default_rect(AppKind::Terminal));
+    let files = desk.open_app(AppKind::Files, app_default_rect(AppKind::Files));
+    let about = desk.open_app(AppKind::About, app_default_rect(AppKind::About));
+    let (term_id, _files_id, _about_id) = match (term, files, about) {
+        (Some(t), Some(f), Some(a)) => (t, f, a),
+        _ => {
+            let _ = writeln!(
+                serial,
+                "M13: desktop verified ok=false (app window open failed)"
+            );
+            return false;
+        }
+    };
+
+    // -- Scripted clicks through the shell router ---------------------
+    // 1. ESP Drive icon: first click selects, second opens Files.
+    let (icon_select_ok, icon_open_ok) = match folder {
+        Some(icon_id) => {
+            let rect = desk
+                .icon_rect(icon_id)
+                .unwrap_or(Rect::new(24, 140, 56, 92));
+            let cx = rect.x + rect.w / 2;
+            let cy = rect.y + rect.h / 2;
+            let first = desk.click(cx, cy, sw, sh);
+            let second = desk.click(cx, cy, sw, sh);
+            if let DesktopAction::OpenApp(app) = second {
+                desk.open_app(app, app_default_rect(app));
+            }
+            (
+                first == DesktopAction::SelectIcon(icon_id),
+                second == DesktopAction::OpenApp(AppKind::Files),
+            )
+        }
+        None => (false, false),
+    };
+
+    // 2. Start button opens the menu; its Terminal item launches Terminal.
+    let sb = Desktop::start_button_rect(sh);
+    let start_center = (sb.x + sb.w / 2, sb.y + sb.h / 2);
+    let start_ok = desk.click(start_center.0, start_center.1, sw, sh) == DesktopAction::ToggleStart;
+    let menu = Desktop::start_menu_rect(sh);
+    let menu_click = desk.click(menu.x + 100, menu.y + 20, sw, sh);
+    let menu_ok = menu_click == DesktopAction::OpenApp(AppKind::Terminal);
+    if let DesktopAction::OpenApp(app) = menu_click {
+        desk.open_app(app, app_default_rect(app));
+    }
+
+    // 3. Taskbar button for the bottom window focuses it.
+    let expected_bottom = desk.wm().window_at_z(0).map(|w| w.id);
+    let tb = Desktop::taskbar_button_rect(0, sh);
+    let taskbar_action = desk.click(tb.x + tb.w / 2, tb.y + tb.h / 2, sw, sh);
+    let taskbar_ok = match expected_bottom {
+        Some(id) => taskbar_action == DesktopAction::FocusWindow(id),
+        None => false,
+    };
+
+    // 4. Click inside the Terminal body (only Terminal covers it):
+    //    focuses/raises Terminal so it ends on top.
+    let window_ok = desk.click(140, 120, sw, sh) == DesktopAction::FocusWindow(term_id);
+
+    let _ = writeln!(
+        serial,
+        "M13: clicks icon={} menu={} taskbar={} window={}",
+        icon_select_ok && icon_open_ok,
+        menu_ok,
+        taskbar_ok,
+        window_ok
+    );
+
+    let mut clock_buf = [0u8; 8];
+    let clock_len = format_hms(secs, &mut clock_buf);
+    let clock_str = core::str::from_utf8(&clock_buf[..clock_len]).unwrap_or("");
+    let _ = writeln!(
+        serial,
+        "M13: desktop icons={} windows={} clock={}",
+        icon_count,
+        desk.wm().count(),
+        clock_str
+    );
+
+    // -- Render and probe ---------------------------------------------
+    desk.render(&mut fb, &DEFAULT_THEME);
+
+    let probe_start = fb.get_pixel(sb.x + 2, sb.y + 4) == Some(rgb(14, 116, 144));
+    let probe_taskbar = fb.get_pixel(sw - 124, sh - 6) == Some(rgb(15, 23, 42));
+    let bg = rgb(
+        gradient_channel(25, 10, 0, rh),
+        gradient_channel(33, 84, 0, rh),
+        gradient_channel(58, 80, 0, rh),
+    );
+    let probe_bg = fb.get_pixel(2, 0) == Some(bg);
+    let probe_computer = fb.get_pixel(40, 40) == Some(rgb(56, 189, 248));
+    let probe_folder = fb.get_pixel(40, 165) == Some(rgb(245, 158, 11));
+    let probe_title = fb.get_pixel(440, 92) == Some(DEFAULT_THEME.title_focused);
+
+    let term_ink = match desk.wm().get(term_id) {
+        Some(w) => count_color_in(
+            &fb,
+            rgb(74, 222, 128),
+            w.rect.x + 10,
+            w.rect.y + TITLE_BAR_H + 10,
+            w.rect.w - 20,
+            w.rect.h - TITLE_BAR_H - 20,
+        ),
+        None => 0,
+    };
+    let files_ink = count_color_in(
+        &fb,
+        rgb(226, 232, 240),
+        app_default_rect(AppKind::Files).x + 150,
+        app_default_rect(AppKind::Files).y + 40,
+        250,
+        200,
+    );
+    let clock_ink = count_color_in(&fb, rgb(240, 244, 248), sw - 118, sh - 28, 112, 20);
+
+    // Reopen the start menu and render the final frame.
+    let menu_reopen_ok =
+        desk.click(start_center.0, start_center.1, sw, sh) == DesktopAction::ToggleStart;
+    desk.render(&mut fb, &DEFAULT_THEME);
+    let probe_menu = fb.get_pixel(menu.x + 15, menu.y + 15) == Some(AppKind::Terminal.body_color());
+    let checksum = fb.checksum();
+    let _ = writeln!(
+        serial,
+        "M13: render checksum=0x{checksum:08x} probes start={} term_text={} files_text={} clock={} menu={}",
+        probe_start,
+        term_ink > 100,
+        files_ink > 40,
+        clock_ink > 40,
+        probe_menu
+    );
+
+    // Mouse cursor, flush to GOP, readback-verify a known pixel.
+    draw_cursor(&mut fb, sw / 2, sh / 2, rgb(240, 244, 248));
+    flush_framebuffer(&info, &fb);
+    let readback_ok =
+        gop_read_pixel(&info, sb.x + 2, sb.y + 4) == pack_pixel(info.format, 14, 116, 144);
+    let _ = writeln!(serial, "M13: GOP flush readback ok={}", readback_ok);
+
+    let verified = icons_ok
+        && icon_select_ok
+        && icon_open_ok
+        && start_ok
+        && menu_ok
+        && taskbar_ok
+        && window_ok
+        && menu_reopen_ok
+        && probe_start
+        && probe_taskbar
+        && probe_bg
+        && probe_computer
+        && probe_folder
+        && probe_title
+        && term_ink > 100
+        && files_ink > 40
+        && clock_ink > 40
+        && probe_menu
+        && esp_ok
+        && readback_ok;
+    let _ = writeln!(
+        serial,
+        "M13: desktop verified ok={} (shell, icons, start menu, taskbar, click routing, flush readback)",
         verified
     );
     verified

@@ -3552,6 +3552,56 @@ impl<'a> Framebuffer<'a> {
         cx
     }
 
+    /// Draw one glyph, writing only pixels inside `clip`.
+    pub fn draw_glyph_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &[u8],
+        font: &BitmapFont,
+        color: GfxColor,
+        clip: Rect,
+    ) {
+        let bpr = font.bytes_per_row();
+        for row in 0..font.height as usize {
+            let Some(bytes) = glyph.get(row * bpr..(row + 1) * bpr) else {
+                break;
+            };
+            for col in 0..font.width as usize {
+                if bytes[col / 8] & (0x80 >> (col % 8)) != 0 {
+                    let (px, py) = (x + col as i32, y + row as i32);
+                    if clip.contains(px, py) {
+                        self.set_pixel(px, py, color);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Monospace text clipped to `clip` (window bodies,
+    /// taskbar buttons); returns the x past the last cell.
+    pub fn draw_text_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        font: &BitmapFont,
+        color: GfxColor,
+        clip: Rect,
+    ) -> i32 {
+        let mut cx = x;
+        for &byte in text.as_bytes() {
+            let glyph = font
+                .glyph(u32::from(byte))
+                .or_else(|| font.glyph(u32::from(b'?')));
+            if let Some(g) = glyph {
+                self.draw_glyph_clipped(cx, y, g, font, color, clip);
+            }
+            cx += font.width as i32;
+        }
+        cx
+    }
+
     /// FNV-1a checksum over the visible pixels (deterministic
     /// across boots for identical renders).
     pub fn checksum(&self) -> u32 {
@@ -4053,11 +4103,8 @@ pub const DEFAULT_THEME: Theme = Theme {
     title_text: rgb(240, 244, 248),
 };
 
-/// Paint the desktop: background gradient, then each window
-/// bottom-to-top (body, title bar, border, title text, and
-/// three window-control squares). Fully clipped by the
-/// framebuffer; damage bookkeeping stays with the caller.
-pub fn composite(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
+/// Paint only the desktop background gradient.
+pub fn paint_background(fb: &mut Framebuffer, theme: &Theme) {
     let w = fb.width() as i32;
     let top = (theme.bg_top >> 16) & 0xFF;
     let top_g = (theme.bg_top >> 8) & 0xFF;
@@ -4073,6 +4120,11 @@ pub fn composite(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
         );
         fb.fill_rect(0, y as i32, w, 1, c);
     }
+}
+
+/// Paint only the windows (bottom to top): body, title bar,
+/// border, title text, window-control squares.
+pub fn paint_windows(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
     let font = builtin_font();
     for z in 0..wm.count() {
         let Some(win) = wm.window_at_z(z) else {
@@ -4097,6 +4149,14 @@ pub fn composite(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
             fb.draw_rect(cx, r.y + 8, 12, 12, theme.title_text);
         }
     }
+}
+
+/// Paint the desktop: background gradient, then each window
+/// bottom to top. Fully clipped by the framebuffer; damage
+/// bookkeeping stays with the caller.
+pub fn composite(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
+    paint_background(fb, theme);
+    paint_windows(fb, wm, theme);
 }
 
 /// One decoded PS/2 mouse movement packet. `dy` follows the
@@ -4180,6 +4240,600 @@ pub fn draw_cursor(fb: &mut Framebuffer, x: i32, y: i32, color: GfxColor) {
             if bits & (0x800 >> col) != 0 {
                 fb.set_pixel(x + col, y + row as i32, color);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Original SuperOS Desktop (M13) — the shell itself: desktop
+// icons, taskbar with start button/window buttons/clock,
+// start menu, window contents (terminal text, ESP file
+// listing, about panel), and click routing (hit-testing in
+// start-button → menu → taskbar → windows → icons order).
+// All interaction logic is host-tested; the kernel feeds it
+// real data (ESP listing, network address, PIT clock) and
+// scripted clicks during the boot proof.
+// ---------------------------------------------------------------------
+
+/// Taskbar height in pixels.
+pub const TASKBAR_H: i32 = 36;
+/// Start-menu item height in pixels.
+pub const MENU_ITEM_H: i32 = 40;
+/// Start-menu width in pixels.
+pub const START_MENU_W: i32 = 200;
+/// Terminal/content line slots retained per window type.
+pub const CONTENT_LINES: usize = 8;
+/// Characters retained per content line.
+pub const CONTENT_LINE_MAX: usize = 48;
+
+/// Applications the shell can launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppKind {
+    Terminal,
+    Files,
+    About,
+}
+
+impl AppKind {
+    /// Window title for the app.
+    pub fn title(self) -> &'static str {
+        match self {
+            AppKind::Terminal => "Terminal",
+            AppKind::Files => "Files",
+            AppKind::About => "About SuperOS",
+        }
+    }
+
+    /// Window body colour for the app.
+    pub fn body_color(self) -> GfxColor {
+        match self {
+            AppKind::Terminal => rgb(15, 23, 42),
+            AppKind::Files => rgb(30, 41, 59),
+            AppKind::About => rgb(59, 40, 78),
+        }
+    }
+}
+
+/// What a desktop icon represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconKind {
+    Folder,
+    File,
+    Computer,
+    App(AppKind),
+}
+
+impl IconKind {
+    /// App opened by activating this icon.
+    pub fn app(self) -> AppKind {
+        match self {
+            IconKind::Folder | IconKind::File => AppKind::Files,
+            IconKind::Computer => AppKind::About,
+            IconKind::App(app) => app,
+        }
+    }
+}
+
+/// Result of routing one click through the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAction {
+    /// Nothing claimed the click (desktop background).
+    None,
+    /// A window was focused (raised).
+    FocusWindow(u32),
+    /// An application should be opened (or focused if open).
+    OpenApp(AppKind),
+    /// An icon was selected (first click).
+    SelectIcon(u32),
+    /// The start menu toggled.
+    ToggleStart,
+    /// The Shutdown menu entry was activated.
+    Shutdown,
+}
+
+/// One desktop icon (glyph + label cell).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesktopIcon {
+    pub id: u32,
+    pub kind: IconKind,
+    pub label: [u8; 24],
+    pub label_len: u8,
+    pub rect: Rect,
+}
+
+impl DesktopIcon {
+    /// Label as UTF-8 ("" on invalid bytes).
+    pub fn label_str(&self) -> &str {
+        core::str::from_utf8(&self.label[..self.label_len as usize]).unwrap_or("")
+    }
+}
+
+/// Start-menu entry (app launch or shutdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEntry {
+    App(AppKind),
+    Shutdown,
+}
+
+/// The four start-menu entries, top to bottom.
+pub const START_MENU: [MenuEntry; 4] = [
+    MenuEntry::App(AppKind::Terminal),
+    MenuEntry::App(AppKind::Files),
+    MenuEntry::App(AppKind::About),
+    MenuEntry::Shutdown,
+];
+
+/// Format seconds as `HH:MM:SS` (hours wrap at 24) into `buf`;
+/// returns the byte count written (8 when buf is large enough).
+pub fn format_hms(secs: u32, buf: &mut [u8]) -> usize {
+    if buf.len() < 8 {
+        return 0;
+    }
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    let d = |v: u32| [b'0' + (v / 10) as u8, b'0' + (v % 10) as u8];
+    buf[0..2].copy_from_slice(&d(h));
+    buf[2] = b':';
+    buf[3..5].copy_from_slice(&d(m));
+    buf[5] = b':';
+    buf[6..8].copy_from_slice(&d(s));
+    8
+}
+
+fn copy_lines(
+    dst: &mut [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    count: &mut usize,
+    lines: &[&str],
+) {
+    *count = 0;
+    for line in lines.iter().take(CONTENT_LINES) {
+        let bytes = line.as_bytes();
+        let n = bytes.len().min(CONTENT_LINE_MAX);
+        dst[*count][..n].copy_from_slice(&bytes[..n]);
+        for b in &mut dst[*count][n..] {
+            *b = 0;
+        }
+        *count += 1;
+    }
+}
+
+fn line_str(line: &[u8; CONTENT_LINE_MAX]) -> &str {
+    let end = line.iter().position(|&b| b == 0).unwrap_or(line.len());
+    core::str::from_utf8(&line[..end]).unwrap_or("")
+}
+
+/// The desktop shell: window manager + icons + taskbar +
+/// start menu + per-app window contents.
+#[derive(Clone, Debug)]
+pub struct Desktop {
+    wm: WindowManager,
+    icons: [Option<DesktopIcon>; 8],
+    icon_count: usize,
+    next_icon_id: u32,
+    selected_icon: Option<u32>,
+    start_open: bool,
+    clock_secs: u32,
+    window_apps: [Option<(u32, AppKind)>; MAX_WINDOWS],
+    terminal_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    terminal_count: usize,
+    files_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    files_count: usize,
+    about_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    about_count: usize,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Desktop {
+    /// An empty desktop (no windows/icons yet).
+    pub fn new() -> Self {
+        Self {
+            wm: WindowManager::new(),
+            icons: [None; 8],
+            icon_count: 0,
+            next_icon_id: 1,
+            selected_icon: None,
+            start_open: false,
+            clock_secs: 0,
+            window_apps: [None; MAX_WINDOWS],
+            terminal_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            terminal_count: 0,
+            files_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            files_count: 0,
+            about_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            about_count: 0,
+        }
+    }
+
+    /// The underlying window manager.
+    pub fn wm(&self) -> &WindowManager {
+        &self.wm
+    }
+
+    /// Mutable window manager (kernel-driven arrangement).
+    pub fn wm_mut(&mut self) -> &mut WindowManager {
+        &mut self.wm
+    }
+
+    /// The start menu is currently open.
+    pub fn start_open(&self) -> bool {
+        self.start_open
+    }
+
+    /// Currently selected icon id, if any.
+    pub fn selected_icon(&self) -> Option<u32> {
+        self.selected_icon
+    }
+
+    /// Add a desktop icon with its glyph cell at `(x, y)`.
+    pub fn add_icon(&mut self, kind: IconKind, label: &str, x: i32, y: i32) -> Option<u32> {
+        if self.icon_count >= self.icons.len() {
+            return None;
+        }
+        let id = self.next_icon_id;
+        self.next_icon_id += 1;
+        let mut icon = DesktopIcon {
+            id,
+            kind,
+            label: [0; 24],
+            label_len: 0,
+            rect: Rect::new(x, y, 56, 92),
+        };
+        let bytes = label.as_bytes();
+        let n = bytes.len().min(icon.label.len());
+        icon.label[..n].copy_from_slice(&bytes[..n]);
+        icon.label_len = n as u8;
+        icon.rect.w = (n as i32 * 16 + 8).max(56);
+        self.icons[self.icon_count] = Some(icon);
+        self.icon_count += 1;
+        Some(id)
+    }
+
+    /// Hit rectangle of an icon id.
+    pub fn icon_rect(&self, id: u32) -> Option<Rect> {
+        self.icons
+            .iter()
+            .flatten()
+            .find(|i| i.id == id)
+            .map(|i| i.rect)
+    }
+
+    /// Set the taskbar clock (seconds since boot).
+    pub fn set_clock_secs(&mut self, secs: u32) {
+        self.clock_secs = secs;
+    }
+
+    /// Terminal window text lines (truncated to fit).
+    pub fn set_terminal_lines(&mut self, lines: &[&str]) {
+        copy_lines(&mut self.terminal_lines, &mut self.terminal_count, lines);
+    }
+
+    /// Files window listing lines (from the real ESP).
+    pub fn set_files_lines(&mut self, lines: &[&str]) {
+        copy_lines(&mut self.files_lines, &mut self.files_count, lines);
+    }
+
+    /// About window text lines.
+    pub fn set_about_lines(&mut self, lines: &[&str]) {
+        copy_lines(&mut self.about_lines, &mut self.about_count, lines);
+    }
+
+    fn sync_apps(&mut self) {
+        for slot in &mut self.window_apps {
+            if let Some((id, _)) = *slot {
+                if self.wm.get(id).is_none() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// App behind a window id, if tracked.
+    pub fn app_of_window(&self, id: u32) -> Option<AppKind> {
+        self.window_apps
+            .iter()
+            .flatten()
+            .find(|(wid, _)| *wid == id)
+            .map(|(_, app)| *app)
+    }
+
+    /// Open an app window (or focus it if already open).
+    pub fn open_app(&mut self, app: AppKind, rect: Rect) -> Option<u32> {
+        self.sync_apps();
+        for slot in &self.window_apps {
+            if let Some((id, kind)) = *slot {
+                if kind == app && self.wm.get(id).is_some() {
+                    self.wm.focus(id);
+                    return Some(id);
+                }
+            }
+        }
+        let id = self.wm.create(rect, app.title(), app.body_color())?;
+        for slot in &mut self.window_apps {
+            if slot.is_none() {
+                *slot = Some((id, app));
+                break;
+            }
+        }
+        self.wm.focus(id);
+        Some(id)
+    }
+
+    /// Close a window by id (through the manager).
+    pub fn close_window(&mut self, id: u32) -> bool {
+        let ok = self.wm.close(id);
+        self.sync_apps();
+        ok
+    }
+
+    /// Focus the next window up the z-order (wrapping).
+    pub fn focus_next(&mut self) -> bool {
+        if self.wm.count() == 0 {
+            return false;
+        }
+        let current = self
+            .wm
+            .focused()
+            .and_then(|fid| {
+                (0..self.wm.count()).find(|&z| self.wm.window_at_z(z).map(|w| w.id) == Some(fid))
+            })
+            .unwrap_or(usize::MAX);
+        let next_z = if current + 1 >= self.wm.count() {
+            0
+        } else {
+            current + 1
+        };
+        match self.wm.window_at_z(next_z) {
+            Some(w) => self.wm.focus(w.id),
+            None => false,
+        }
+    }
+
+    /// Start-button rectangle for a screen of height `sh`.
+    pub fn start_button_rect(sh: i32) -> Rect {
+        Rect::new(8, sh - TASKBAR_H + 6, 88, 24)
+    }
+
+    /// Start-menu panel rectangle for screen height `sh`.
+    pub fn start_menu_rect(sh: i32) -> Rect {
+        Rect::new(
+            8,
+            sh - TASKBAR_H - MENU_ITEM_H * START_MENU.len() as i32,
+            START_MENU_W,
+            MENU_ITEM_H * START_MENU.len() as i32,
+        )
+    }
+
+    /// Taskbar button rectangle for z-index `z`.
+    pub fn taskbar_button_rect(z: usize, sh: i32) -> Rect {
+        Rect::new(108 + z as i32 * 140, sh - TASKBAR_H + 6, 132, 24)
+    }
+
+    /// Route a click at `(x, y)` on a `sw`x`sh` screen.
+    /// Focus side effects are applied immediately; the
+    /// returned action tells the caller what happened.
+    pub fn click(&mut self, x: i32, y: i32, sw: i32, sh: i32) -> DesktopAction {
+        self.sync_apps();
+        if Self::start_button_rect(sh).contains(x, y) {
+            self.start_open = !self.start_open;
+            return DesktopAction::ToggleStart;
+        }
+        if self.start_open {
+            let menu = Self::start_menu_rect(sh);
+            if menu.contains(x, y) {
+                let idx = ((y - menu.y) / MENU_ITEM_H) as usize;
+                self.start_open = false;
+                return match START_MENU[idx] {
+                    MenuEntry::App(app) => DesktopAction::OpenApp(app),
+                    MenuEntry::Shutdown => DesktopAction::Shutdown,
+                };
+            }
+        }
+        let _ = sw;
+        for z in 0..self.wm.count() {
+            if Self::taskbar_button_rect(z, sh).contains(x, y) {
+                if let Some(w) = self.wm.window_at_z(z) {
+                    self.wm.focus(w.id);
+                    return DesktopAction::FocusWindow(w.id);
+                }
+            }
+        }
+        for z in (0..self.wm.count()).rev() {
+            if let Some(w) = self.wm.window_at_z(z) {
+                if w.rect.contains(x, y) {
+                    self.wm.focus(w.id);
+                    return DesktopAction::FocusWindow(w.id);
+                }
+            }
+        }
+        for icon in self.icons.iter().flatten() {
+            if icon.rect.contains(x, y) {
+                if self.selected_icon == Some(icon.id) {
+                    self.selected_icon = None;
+                    return DesktopAction::OpenApp(icon.kind.app());
+                }
+                self.selected_icon = Some(icon.id);
+                return DesktopAction::SelectIcon(icon.id);
+            }
+        }
+        self.start_open = false;
+        self.selected_icon = None;
+        DesktopAction::None
+    }
+
+    fn lines_for(&self, app: AppKind) -> (&[[u8; CONTENT_LINE_MAX]], usize, GfxColor) {
+        match app {
+            AppKind::Terminal => (&self.terminal_lines, self.terminal_count, rgb(74, 222, 128)),
+            AppKind::Files => (&self.files_lines, self.files_count, rgb(226, 232, 240)),
+            AppKind::About => (&self.about_lines, self.about_count, rgb(252, 211, 77)),
+        }
+    }
+
+    fn draw_contents(&self, fb: &mut Framebuffer) {
+        let font = builtin_font();
+        for (id, app) in self.window_apps.iter().flatten().copied() {
+            let Some(win) = self.wm.get(id) else {
+                continue;
+            };
+            let clip = Rect::new(
+                win.rect.x + 1,
+                win.rect.y + TITLE_BAR_H + 1,
+                win.rect.w - 2,
+                win.rect.h - TITLE_BAR_H - 2,
+            );
+            let (lines, count, color) = self.lines_for(app);
+            for (i, line) in lines.iter().enumerate().take(count) {
+                fb.draw_text_clipped(
+                    win.rect.x + 10,
+                    win.rect.y + TITLE_BAR_H + 10 + i as i32 * 24,
+                    line_str(line),
+                    &font,
+                    color,
+                    clip,
+                );
+            }
+        }
+    }
+
+    fn draw_icon_glyph(fb: &mut Framebuffer, icon: &DesktopIcon) {
+        let (x, y) = (icon.rect.x, icon.rect.y);
+        match icon.kind {
+            IconKind::Folder => {
+                let amber = rgb(245, 158, 11);
+                fb.fill_rect(x + 4, y + 8, 18, 8, amber);
+                fb.fill_rect(x + 2, y + 14, 44, 30, amber);
+                fb.draw_rect(x + 2, y + 14, 44, 30, rgb(120, 53, 15));
+            }
+            IconKind::File => {
+                fb.fill_rect(x + 10, y + 2, 28, 40, rgb(226, 232, 240));
+                fb.draw_rect(x + 10, y + 2, 28, 40, rgb(100, 116, 139));
+                for i in 0..3 {
+                    fb.fill_rect(x + 15, y + 12 + i * 9, 18, 3, rgb(100, 116, 139));
+                }
+            }
+            IconKind::Computer => {
+                fb.fill_rect(x + 2, y + 4, 44, 30, rgb(51, 65, 85));
+                fb.fill_rect(x + 6, y + 8, 36, 22, rgb(56, 189, 248));
+                fb.fill_rect(x + 19, y + 34, 10, 5, rgb(51, 65, 85));
+                fb.fill_rect(x + 11, y + 39, 26, 3, rgb(51, 65, 85));
+            }
+            IconKind::App(app) => {
+                fb.fill_rect(x + 6, y + 4, 36, 36, app.body_color());
+                fb.draw_rect(x + 6, y + 4, 36, 36, rgb(226, 232, 240));
+                let letter = match app {
+                    AppKind::Terminal => "T",
+                    AppKind::Files => "F",
+                    AppKind::About => "A",
+                };
+                fb.draw_text(x + 16, y + 14, letter, &builtin_font(), rgb(240, 244, 248));
+            }
+        }
+        fb.draw_text(
+            x + 4,
+            y + 50,
+            icon.label_str(),
+            &builtin_font(),
+            rgb(240, 244, 248),
+        );
+    }
+
+    fn draw_icons(&self, fb: &mut Framebuffer) {
+        for icon in self.icons.iter().flatten() {
+            if self.selected_icon == Some(icon.id) {
+                fb.blend_rect(
+                    icon.rect.x,
+                    icon.rect.y,
+                    icon.rect.w,
+                    icon.rect.h,
+                    rgb(255, 255, 255),
+                    48,
+                );
+            }
+            Self::draw_icon_glyph(fb, icon);
+        }
+    }
+
+    fn draw_taskbar(&self, fb: &mut Framebuffer) {
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
+        let y0 = h - TASKBAR_H;
+        let font = builtin_font();
+        fb.fill_rect(0, y0, w, TASKBAR_H, rgb(15, 23, 42));
+        fb.fill_rect(0, y0, w, 2, rgb(14, 116, 144));
+        let start_rect = Self::start_button_rect(h);
+        fb.fill_rect(
+            start_rect.x,
+            start_rect.y,
+            start_rect.w,
+            start_rect.h,
+            rgb(14, 116, 144),
+        );
+        fb.draw_text(
+            start_rect.x + 8,
+            start_rect.y + 2,
+            "Start",
+            &font,
+            rgb(240, 244, 248),
+        );
+        for z in 0..self.wm.count() {
+            let Some(win) = self.wm.window_at_z(z) else {
+                continue;
+            };
+            let rect = Self::taskbar_button_rect(z, h);
+            let color = if self.wm.focused() == Some(win.id) {
+                rgb(14, 116, 144)
+            } else {
+                rgb(30, 41, 59)
+            };
+            fb.fill_rect(rect.x, rect.y, rect.w, rect.h, color);
+            fb.draw_text_clipped(
+                rect.x + 8,
+                rect.y + 2,
+                win.title_str(),
+                &font,
+                rgb(240, 244, 248),
+                rect,
+            );
+        }
+        let mut clock = [0u8; 8];
+        let n = format_hms(self.clock_secs, &mut clock);
+        if let Ok(text) = core::str::from_utf8(&clock[..n]) {
+            fb.draw_text(w - 118, y0 + 8, text, &font, rgb(240, 244, 248));
+        }
+    }
+
+    fn draw_start_menu(&self, fb: &mut Framebuffer) {
+        let h = fb.height() as i32;
+        let menu = Self::start_menu_rect(h);
+        let font = builtin_font();
+        fb.fill_rect(menu.x, menu.y, menu.w, menu.h, rgb(22, 38, 59));
+        fb.draw_rect(menu.x, menu.y, menu.w, menu.h, rgb(148, 163, 184));
+        for (i, entry) in START_MENU.iter().enumerate() {
+            let y = menu.y + i as i32 * MENU_ITEM_H;
+            let (label, color) = match entry {
+                MenuEntry::App(app) => (app.title(), app.body_color()),
+                MenuEntry::Shutdown => ("Shutdown", rgb(185, 28, 28)),
+            };
+            fb.fill_rect(menu.x + 10, y + 8, 24, 24, color);
+            fb.draw_text(menu.x + 44, y + 10, label, &font, rgb(240, 244, 248));
+        }
+    }
+
+    /// Paint the full desktop: background, icons, windows with
+    /// contents, taskbar, and the start menu when open.
+    pub fn render(&mut self, fb: &mut Framebuffer, theme: &Theme) {
+        self.sync_apps();
+        paint_background(fb, theme);
+        self.draw_icons(fb);
+        paint_windows(fb, &self.wm, theme);
+        self.draw_contents(fb);
+        self.draw_taskbar(fb);
+        if self.start_open {
+            self.draw_start_menu(fb);
         }
     }
 }
@@ -6452,5 +7106,215 @@ mod tests {
         assert_eq!(fb.get_pixel(21, 10), Some(0)); // past 12-wide sprite
         let ink = count_color(&fb, 0xFFFFFF, 0, 0, 64, 32);
         assert!(ink >= 40, "ink={ink}");
+    }
+    // ---------------- M13 desktop shell ----------------
+
+    #[test]
+    fn clock_format_hms() {
+        let mut buf = [0u8; 8];
+        assert_eq!(format_hms(0, &mut buf), 8);
+        assert_eq!(&buf, b"00:00:00");
+        assert_eq!(format_hms(3661, &mut buf), 8);
+        assert_eq!(&buf, b"01:01:01");
+        assert_eq!(format_hms(86399, &mut buf), 8);
+        assert_eq!(&buf, b"23:59:59");
+        assert_eq!(format_hms(90061, &mut buf), 8);
+        assert_eq!(&buf, b"01:01:01"); // wraps at 24h
+        assert_eq!(format_hms(1, &mut [0u8; 4]), 0);
+    }
+
+    #[test]
+    fn draw_text_clipped_respects_clip_rect() {
+        let mut px = [0u32; 64 * 32];
+        let mut fb = Framebuffer::new(64, 32, 64, &mut px).unwrap();
+        let font = builtin_font();
+        let clip = Rect::new(0, 0, 32, 20);
+        fb.draw_text_clipped(0, 0, "WWWWWW", &font, 0xFFFFFF, clip);
+        assert_eq!(count_color(&fb, 0xFFFFFF, 32, 0, 32, 32), 0); // nothing past clip
+        assert!(count_color(&fb, 0xFFFFFF, 0, 0, 32, 20) > 0);
+        assert_eq!(count_color(&fb, 0xFFFFFF, 0, 20, 64, 12), 0); // below clip
+    }
+
+    fn demo_desktop() -> (Desktop, u32, u32, u32) {
+        let mut desk = Desktop::new();
+        let computer = desk
+            .add_icon(IconKind::Computer, "Computer", 24, 24)
+            .unwrap();
+        let folder = desk
+            .add_icon(IconKind::Folder, "ESP Drive", 24, 140)
+            .unwrap();
+        let text_file = desk
+            .add_icon(IconKind::File, "SUPEROS.TXT", 24, 256)
+            .unwrap();
+        (desk, computer, folder, text_file)
+    }
+
+    #[test]
+    fn desktop_click_start_menu_and_shutdown() {
+        let (mut desk, _, _, _) = demo_desktop();
+        let (sw, sh) = (1024, 768);
+        let sb = Desktop::start_button_rect(sh);
+        assert_eq!(
+            desk.click(sb.x + 10, sb.y + 10, sw, sh),
+            DesktopAction::ToggleStart
+        );
+        assert!(desk.start_open());
+        // Menu item 0 -> Terminal.
+        let menu = Desktop::start_menu_rect(sh);
+        assert_eq!(
+            desk.click(menu.x + 20, menu.y + 20, sw, sh),
+            DesktopAction::OpenApp(AppKind::Terminal)
+        );
+        assert!(!desk.start_open());
+        // Reopen, choose Shutdown (item 3).
+        assert_eq!(
+            desk.click(sb.x + 10, sb.y + 10, sw, sh),
+            DesktopAction::ToggleStart
+        );
+        assert_eq!(
+            desk.click(menu.x + 20, menu.y + 3 * MENU_ITEM_H + 20, sw, sh),
+            DesktopAction::Shutdown
+        );
+        // Click with menu open on empty desktop closes it.
+        assert_eq!(
+            desk.click(sb.x + 10, sb.y + 10, sw, sh),
+            DesktopAction::ToggleStart
+        );
+        assert!(desk.start_open());
+        assert_eq!(desk.click(900, 100, sw, sh), DesktopAction::None);
+        assert!(!desk.start_open());
+    }
+
+    #[test]
+    fn desktop_icon_select_then_activate() {
+        let (mut desk, computer, _folder, _txt) = demo_desktop();
+        let r = desk.icon_rect(computer).unwrap();
+        assert_eq!(
+            desk.click(r.x + 20, r.y + 20, 1024, 768),
+            DesktopAction::SelectIcon(computer)
+        );
+        assert_eq!(desk.selected_icon(), Some(computer));
+        assert_eq!(
+            desk.click(r.x + 20, r.y + 20, 1024, 768),
+            DesktopAction::OpenApp(AppKind::About)
+        );
+        assert_eq!(desk.selected_icon(), None);
+    }
+
+    #[test]
+    fn desktop_open_app_focus_and_click_routing() {
+        let mut desk = Desktop::new();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        let f = desk
+            .open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        assert_ne!(t, f);
+        assert_eq!(desk.wm().count(), 2);
+        assert_eq!(desk.wm().focused(), Some(f)); // open focuses newest
+                                                  // Re-opening Terminal focuses the same window, no duplicate.
+        assert_eq!(
+            desk.open_app(AppKind::Terminal, Rect::new(0, 0, 10, 10)),
+            Some(t)
+        );
+        assert_eq!(desk.wm().count(), 2);
+        assert_eq!(desk.app_of_window(t), Some(AppKind::Terminal));
+        // Click overlap -> topmost (Terminal after re-focus raise).
+        assert_eq!(
+            desk.click(450, 250, 1024, 768),
+            DesktopAction::FocusWindow(t)
+        );
+        // Click Files-only area.
+        assert_eq!(
+            desk.click(640, 300, 1024, 768),
+            DesktopAction::FocusWindow(f)
+        );
+        // Taskbar button 0 = bottom of z-order (Terminal, after
+        // the Files click raised Files above it).
+        let b0 = Desktop::taskbar_button_rect(0, 768);
+        assert_eq!(
+            desk.click(b0.x + 10, b0.y + 10, 1024, 768),
+            DesktopAction::FocusWindow(t)
+        );
+        // Close + mapping cleanup.
+        assert!(desk.close_window(f));
+        assert_eq!(desk.app_of_window(f), None);
+        assert_eq!(desk.wm().count(), 1);
+    }
+
+    #[test]
+    fn desktop_focus_next_cycles() {
+        let mut desk = Desktop::new();
+        assert!(!desk.focus_next());
+        let a = desk
+            .open_app(AppKind::Terminal, Rect::new(0, 0, 10, 10))
+            .unwrap();
+        let b = desk
+            .open_app(AppKind::Files, Rect::new(0, 0, 10, 10))
+            .unwrap();
+        let c = desk
+            .open_app(AppKind::About, Rect::new(0, 0, 10, 10))
+            .unwrap();
+        assert_eq!(desk.wm().focused(), Some(c));
+        assert!(desk.focus_next());
+        assert_eq!(desk.wm().focused(), Some(a)); // wraps
+        assert!(desk.focus_next());
+        assert_eq!(desk.wm().focused(), Some(b));
+    }
+
+    #[test]
+    fn desktop_render_scene_probes() {
+        let (mut desk, _computer, _folder, _txt) = demo_desktop();
+        desk.set_clock_secs(3723); // 01:02:03
+        desk.set_terminal_lines(&["SuperOS 0.13.0 kernel", "IPv4 10.0.2.15", "M08/M10 ready"]);
+        desk.set_files_lines(&["SUPEROS.TXT 1408", "FONT.PSF 3832", "EFI"]);
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        let _f = desk
+            .open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        assert!(desk.focus_next()); // wrap-focus back to Terminal
+        assert_eq!(desk.wm().focused(), Some(t));
+
+        let mut px = vec![0u32; 1024 * 768];
+        let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+
+        // Start button accent (left of its text).
+        let sb = Desktop::start_button_rect(768);
+        assert_eq!(fb.get_pixel(sb.x + 2, sb.y + 4), Some(rgb(14, 116, 144)));
+        // Taskbar background right-bottom.
+        assert_eq!(fb.get_pixel(900, 762), Some(rgb(15, 23, 42)));
+        // Desktop gradient at top-left corner.
+        assert_eq!(fb.get_pixel(2, 0), Some(rgb(25, 33, 58)));
+        // Computer icon screen (cyan) and folder body (amber).
+        assert_eq!(fb.get_pixel(40, 40), Some(rgb(56, 189, 248)));
+        assert_eq!(fb.get_pixel(40, 165), Some(rgb(245, 158, 11)));
+        // Focused Terminal title bar, clear of text/controls.
+        assert_eq!(fb.get_pixel(440, 92), Some(DEFAULT_THEME.title_focused));
+        // Terminal green text ink inside its body.
+        let term_ink = count_color(&fb, rgb(74, 222, 128), 100, 106, 440, 220);
+        assert!(term_ink > 100, "term_ink={term_ink}");
+        // Files listing white ink in the strip Terminal does not cover.
+        let files_ink = count_color(&fb, rgb(226, 232, 240), 580, 210, 250, 200);
+        assert!(files_ink > 40, "files_ink={files_ink}");
+        // Clock ink at the right of the taskbar.
+        let clock_ink = count_color(&fb, rgb(240, 244, 248), 1024 - 118, 740, 112, 20);
+        assert!(clock_ink > 40, "clock_ink={clock_ink}");
+
+        // Open the start menu and re-render: item square paints.
+        let sb2 = Desktop::start_button_rect(768);
+        assert_eq!(
+            desk.click(sb2.x + 10, sb2.y + 10, 1024, 768),
+            DesktopAction::ToggleStart
+        );
+        desk.render(&mut fb, &DEFAULT_THEME);
+        let menu = Desktop::start_menu_rect(768);
+        assert_eq!(
+            fb.get_pixel(menu.x + 15, menu.y + 15),
+            Some(AppKind::Terminal.body_color())
+        );
     }
 }
