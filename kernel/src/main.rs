@@ -1215,9 +1215,7 @@ fn ps2_flush_output() {
 /// keyboard-IRQ-enable bit. Returns true only on a clean ACK.
 fn ps2_init(serial: &mut SerialPort) -> bool {
     ps2_flush_output();
-    let _ = writeln!(serial, "M07: ps2 stage flushed status={:#x}", unsafe {
-        inb(PS2_STATUS_PORT)
-    });
+    // 0xAE (enable first port) is a controller command -> 0x64.
     if !ps2_write(PS2_STATUS_PORT, 0xAE) {
         let _ = writeln!(
             serial,
@@ -1225,10 +1223,11 @@ fn ps2_init(serial: &mut SerialPort) -> bool {
         );
         return false;
     }
-    let _ = writeln!(serial, "M07: ps2 stage ae-written status={:#x}", unsafe {
-        inb(PS2_STATUS_PORT)
-    });
-    if !ps2_write(PS2_STATUS_PORT, 0xF4) {
+    // 0xF4 (enable scanning) is a *device* command -> data port
+    // 0x60. Sending it to 0x64 is an unknown controller command
+    // and the keyboard never ACKs (CI run 52709167343 hung here;
+    // diagnostic run 52709446108 localized it via stage prints).
+    if !ps2_write(PS2_DATA_PORT, 0xF4) {
         let _ = writeln!(
             serial,
             "M07: ps2 keyboard absent (enable-scan write timed out)"
@@ -1236,24 +1235,11 @@ fn ps2_init(serial: &mut SerialPort) -> bool {
         return false;
     }
     let ack = ps2_read_byte_bounded();
-    let _ = writeln!(
-        serial,
-        "M07: ps2 stage f4-written ack={:?} status={:#x}",
-        ack,
-        unsafe { inb(PS2_STATUS_PORT) }
-    );
     if !ps2_write(PS2_STATUS_PORT, 0x20) {
         let _ = writeln!(serial, "M07: ps2 keyboard absent (config read timed out)");
         return false;
     }
-    let config_read = ps2_read_byte_bounded();
-    let _ = writeln!(
-        serial,
-        "M07: ps2 stage config-read={:?} status={:#x}",
-        config_read,
-        unsafe { inb(PS2_STATUS_PORT) }
-    );
-    let Some(mut config) = config_read else {
+    let Some(mut config) = ps2_read_byte_bounded() else {
         let _ = writeln!(serial, "M07: ps2 keyboard absent (config byte timed out)");
         return false;
     };
@@ -1262,7 +1248,6 @@ fn ps2_init(serial: &mut SerialPort) -> bool {
         let _ = writeln!(serial, "M07: ps2 keyboard absent (config write timed out)");
         return false;
     }
-    let _ = writeln!(serial, "M07: ps2 stage config-written");
     ps2_flush_output();
     let status = unsafe { inb(PS2_STATUS_PORT) };
     let ok = ack == Some(0xFA);
@@ -2882,7 +2867,6 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             );
         }
     }
-    let _ = writeln!(serial, "M07: ps2_init returned ready={}", ps2_ready);
     driver_framework_init(
         &mut serial,
         lapic_ready,
@@ -2890,7 +2874,6 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         gop_ready,
         ps2_ready,
     );
-    let _ = writeln!(serial, "M07: driver framework init returned");
     let ps2_decoder_ok = if ps2_ready {
         ps2_decoder_self_test(&mut serial)
     } else {
