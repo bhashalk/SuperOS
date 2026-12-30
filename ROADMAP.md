@@ -16,7 +16,7 @@ recorded in `docs/milestones/`).
 | M06       | Kernel Heap and Memory Hardening    | ✅ Complete (CI run 52708103753) |
 | M07       | Driver Framework                    | ✅ Complete (CI run 52710056461) |
 | M08       | Storage and VFS (FAT32 first)       | ✅ Complete (CI run 52711868330) |
-| M09       | Process Isolation and Security      | ⬜ Planned |
+| M09       | Process Isolation and Security      | ✅ Complete (CI run 52713970369) |
 | M10       | Networking Stack                    | ⬜ Planned |
 | M11       | Graphics and Display Engine         | ⬜ Planned |
 | M12       | Window Manager and Compositor       | ⬜ Planned |
