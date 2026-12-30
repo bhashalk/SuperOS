@@ -5933,43 +5933,33 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     bdl[1] = descriptor(addr_b);
     let bdl_addr = core::ptr::addr_of!(AC97_BDL) as u64;
 
-    // Start attempt A: pointer-reset via CR, then BDL/LVI, then
-    // SR (clear status bits 0-3, RUN=1). Readbacks are logged so
-    // a non-starting engine is diagnosable from the serial log.
+    // Diagnostic start: single descriptor (LVI=0), status clear,
+    // RUN set last; immediate + periodic register snapshots so a
+    // non-starting engine is diagnosable from the serial log.
+    let bdl0 = bdl[0];
     unsafe {
-        outl(nabm + 0x1C, (1 << 16) | (1 << 17)); // RR | RPBM
-    }
-    let cr_raw = unsafe { inl(nabm + 0x1C) };
-    unsafe {
+        outw(nabm + 0x06, 0x000F); // clear status bits, RUN=0
         outl(nabm, bdl_addr as u32); // PCM out BDL base
-        outb(nabm + 0x05, 1); // LVI: last descriptor index
-        outw(nabm + 0x06, 0x001F);
+        outb(nabm + 0x05, 0); // LVI=0: single descriptor
+        outw(nabm + 0x06, 0x0010); // RUN=1
     }
-    let mut eof_ok = wait_poll(150, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
-    let sr_a = unsafe { inw(nabm + 0x06) };
-    let (civ_a, picb_a, lvi_a) = unsafe { (inb(nabm + 0x04), inw(nabm + 0x08), inb(nabm + 0x05)) };
+    let sr_imm = unsafe { inw(nabm + 0x06) };
     let _ = writeln!(
         serial,
-        "M15: ac97 attemptA eof={} sr={:#06x} civ={} picb={} lvi={} cr={:#010x}",
-        eof_ok, sr_a, civ_a, picb_a, lvi_a, cr_raw
+        "M15: ac97 start sr_imm={:#06x} bdl={:#x} bdl0={:#018x}",
+        sr_imm, bdl_addr, bdl0
     );
-
-    if !eof_ok {
-        // Attempt B: no CR reset; clear status with RUN=0, load
-        // BDL/LVI, then set RUN alone.
-        unsafe {
-            outw(nabm + 0x06, 0x000F);
-            outl(nabm, bdl_addr as u32);
-            outb(nabm + 0x05, 1);
-            outw(nabm + 0x06, 0x0010);
+    let mut eof_ok = false;
+    for k in 0..10 {
+        if wait_poll(50, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0) {
+            eof_ok = true;
+            break;
         }
-        eof_ok = wait_poll(150, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
-        let sr_b = unsafe { inw(nabm + 0x06) };
-        let (civ_b, picb_b) = unsafe { (inb(nabm + 0x04), inw(nabm + 0x08)) };
+        let (srx, civx, picbx) = unsafe { (inw(nabm + 0x06), inb(nabm + 0x04), inw(nabm + 0x08)) };
         let _ = writeln!(
             serial,
-            "M15: ac97 attemptB eof={} sr={:#06x} civ={} picb={}",
-            eof_ok, sr_b, civ_b, picb_b
+            "M15: ac97 poll{} sr={:#06x} civ={} picb={}",
+            k, srx, civx, picbx
         );
     }
     let sr_after = unsafe { inw(nabm + 0x06) };
