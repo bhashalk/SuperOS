@@ -3925,14 +3925,20 @@ const RX_COUNT: usize = 32;
 const TX_COUNT: usize = 8;
 const FRAME_MAX: usize = 2048;
 
-/// Legacy RX descriptor (16 bytes).
+/// Legacy RX descriptor (16 bytes). Field order is
+/// addr/length/errors/status/checksum: the status word
+/// (+12, bit0 = DD) and length word (+8) sit in that order
+/// in the 82540 format — verified on the wire against
+/// QEMU's e1000, where an ARP reply lands with
+/// length=64 at +8 and status=0x07 at +12 (polling +8 for
+/// DD, as an earlier draft did, never sees a frame).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RxDesc {
     addr: u64,
-    status: u16,
-    errors: u16,
     length: u16,
+    errors: u16,
+    status: u16,
     checksum: u16,
 }
 
@@ -3951,9 +3957,9 @@ struct TxDesc {
 
 const ZERO_RX_DESC: RxDesc = RxDesc {
     addr: 0,
-    status: 0,
-    errors: 0,
     length: 0,
+    errors: 0,
+    status: 0,
     checksum: 0,
 };
 const ZERO_TX_DESC: TxDesc = TxDesc {
