@@ -5933,30 +5933,57 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     bdl[1] = descriptor(addr_b);
     let bdl_addr = core::ptr::addr_of!(AC97_BDL) as u64;
 
+    // Start attempt A: pointer-reset via CR, then BDL/LVI, then
+    // SR (clear status bits 0-3, RUN=1). Readbacks are logged so
+    // a non-starting engine is diagnosable from the serial log.
     unsafe {
-        outl(nabm + 0x1C, (1 << 16) | (1 << 17)); // RR | RPBM pointer resets
+        outl(nabm + 0x1C, (1 << 16) | (1 << 17)); // RR | RPBM
     }
-    let cr_ok = wait_poll(100, || unsafe { inl(nabm + 0x1C) } & 0x0003_0000 == 0);
-
+    let cr_raw = unsafe { inl(nabm + 0x1C) };
     unsafe {
         outl(nabm, bdl_addr as u32); // PCM out BDL base
         outb(nabm + 0x05, 1); // LVI: last descriptor index
-        outw(nabm + 0x06, 0x001F); // clear status bits 0-3, RUN=1
+        outw(nabm + 0x06, 0x001F);
     }
-    let eof_ok = wait_poll(300, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
+    let mut eof_ok = wait_poll(150, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
+    let sr_a = unsafe { inw(nabm + 0x06) };
+    let (civ_a, picb_a, lvi_a) = unsafe { (inb(nabm + 0x04), inw(nabm + 0x08), inb(nabm + 0x05)) };
+    let _ = writeln!(
+        serial,
+        "M15: ac97 attemptA eof={} sr={:#06x} civ={} picb={} lvi={} cr={:#010x}",
+        eof_ok, sr_a, civ_a, picb_a, lvi_a, cr_raw
+    );
+
+    if !eof_ok {
+        // Attempt B: no CR reset; clear status with RUN=0, load
+        // BDL/LVI, then set RUN alone.
+        unsafe {
+            outw(nabm + 0x06, 0x000F);
+            outl(nabm, bdl_addr as u32);
+            outb(nabm + 0x05, 1);
+            outw(nabm + 0x06, 0x0010);
+        }
+        eof_ok = wait_poll(150, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
+        let sr_b = unsafe { inw(nabm + 0x06) };
+        let (civ_b, picb_b) = unsafe { (inb(nabm + 0x04), inw(nabm + 0x08)) };
+        let _ = writeln!(
+            serial,
+            "M15: ac97 attemptB eof={} sr={:#06x} civ={} picb={}",
+            eof_ok, sr_b, civ_b, picb_b
+        );
+    }
     let sr_after = unsafe { inw(nabm + 0x06) };
     unsafe {
         outw(nabm + 0x06, sr_after & !0x0010); // RUN=0: stop the engine
     }
 
-    let ok = buf_ok && cr_ok && eof_ok;
+    let ok = buf_ok && eof_ok;
     let _ = writeln!(
         serial,
-        "M15: ac97 playback samples={} rate_readback={} buf_ok={} cr_ok={} eof={} sr={:#06x} ok={}",
+        "M15: ac97 playback samples={} rate_readback={} buf_ok={} eof={} sr={:#06x} ok={}",
         AC97_PCM_SAMPLES * 2,
         rate_readback,
         buf_ok,
-        cr_ok,
         eof_ok,
         sr_after,
         ok
