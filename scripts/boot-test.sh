@@ -126,6 +126,7 @@ gate_log() {
   grep -q "M23: vfs dirs verified ok=true" "$log" || gate_fail "M23 vfs dirs verification missing"
   grep -q "M24: settings verified ok=true" "$log" || gate_fail "M24 settings verification missing"
   grep -q "M25: profiles verified ok=true" "$log" || gate_fail "M25 profiles verification missing"
+  grep -q "M26: ring-3 file syscall verified ok=true" "$log" || gate_fail "M26 ring-3 file syscall verification missing"
   [ "$QEMU_RC" -eq 0 ] || gate_fail "ACPI S5 did not power off QEMU (rc=$QEMU_RC, expected 0)"
   if [ "$require_m17" = "1" ]; then
     grep -q "M17: installer ok=true" "$log" || gate_fail "M17 installer verification missing"
@@ -150,10 +151,10 @@ if [ -n "$TARGET" ]; then
   echo "=== M17 run B: boot the installed disk ==="
   run_qemu "$TARGET" "${LOG}.installed"
   gate_log "${LOG}.installed" "installed-boot" 0
-  echo "BOOT TEST PASS: M08..M25 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  echo "BOOT TEST PASS: M08..M26 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
 run_qemu "$IMG" "$LOG"
 gate_log "$LOG" "boot" 0
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M25 verifications found in serial log (ACPI S5 power-off)"
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M26 verifications found in serial log (ACPI S5 power-off)"

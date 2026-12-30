@@ -45,24 +45,25 @@ use superos_kernel::{
     encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_esp_partition,
     find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
     gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
-    ioapic_entry, m18_response_valid, make_idt_entry, memory_map_summary, pack_m18_request,
-    pack_pixel, page_entry, page_fault_action, page_table_pointer, parse_address_sizes, parse_arp,
-    parse_ata_identify, parse_dhcp, parse_ethernet, parse_extended_leaf, parse_fadt,
-    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
-    parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
-    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
-    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
-    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
-    DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
-    IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
-    PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
-    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
-    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
-    M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid, make_idt_entry,
+    memory_map_summary, pack_m18_request, pack_pixel, page_entry, page_fault_action,
+    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
+    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
+    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_udp,
+    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
+    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response,
+    user_pt_index, user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify,
+    BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction,
+    DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction,
+    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent,
+    MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
+    SuperOsConfig, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
+    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
+    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
+    M18_RESPONSE_LEN, M26_FRAME_LEN, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
     PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR,
     TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
     USER_STACK_VADDR, USER_VADDR_LIMIT,
@@ -1765,7 +1766,11 @@ impl BlockDeviceWrite for AtaBlockDevice {
 /// returns None -- storage is probed before the scheduler
 /// starts, and an absent disk degrades boot instead of
 /// hanging it.
-fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, AtaIdentify)> {
+fn ata_probe(
+    serial: &mut SerialPort,
+    slave: bool,
+    quiet: bool,
+) -> Option<(AtaBlockDevice, AtaIdentify)> {
     let base = ATA_BASE_PRIMARY;
     let dev_name = if slave {
         "primary slave"
@@ -1776,11 +1781,15 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
     ata_delay_400ns(base);
     let status = unsafe { inb(base + ATA_REG_STATUS) };
     if status == 0xFF {
-        let _ = writeln!(serial, "M08: ATA {} absent (floating bus)", dev_name);
+        if !quiet {
+            let _ = writeln!(serial, "M08: ATA {} absent (floating bus)", dev_name);
+        }
         return None;
     }
     if ata_wait_not_busy(base).is_err() {
-        let _ = writeln!(serial, "M08: ATA {} not ready (busy/error)", dev_name);
+        if !quiet {
+            let _ = writeln!(serial, "M08: ATA {} not ready (busy/error)", dev_name);
+        }
         return None;
     }
     // A present drive asserts DRDY once BSY clears; an
@@ -1799,7 +1808,9 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
         }
     }
     if !ready {
-        let _ = writeln!(serial, "M08: ATA {} absent (no DRDY)", dev_name);
+        if !quiet {
+            let _ = writeln!(serial, "M08: ATA {} absent (no DRDY)", dev_name);
+        }
         return None;
     }
     unsafe {
@@ -1810,11 +1821,13 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
         outb(base + ATA_REG_COMMAND, ATA_CMD_IDENTIFY);
     }
     if ata_wait_not_busy(base).is_err() || ata_wait_drq(base).is_err() {
-        let _ = writeln!(
-            serial,
-            "M08: ATA IDENTIFY on {} failed (not an ATA disk?)",
-            dev_name
-        );
+        if !quiet {
+            let _ = writeln!(
+                serial,
+                "M08: ATA IDENTIFY on {} failed (not an ATA disk?)",
+                dev_name
+            );
+        }
         return None;
     }
     let mut words = [0u16; 256];
@@ -1824,11 +1837,13 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
     let identify = parse_ata_identify(&words);
     let total = identify.total_sectors();
     if total == 0 {
-        let _ = writeln!(
-            serial,
-            "M08: ATA IDENTIFY on {} reports zero capacity",
-            dev_name
-        );
+        if !quiet {
+            let _ = writeln!(
+                serial,
+                "M08: ATA IDENTIFY on {} reports zero capacity",
+                dev_name
+            );
+        }
         return None;
     }
     // Transport is LBA28 PIO in M08; clamp the advertised
@@ -1838,14 +1853,16 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
     } else {
         core::cmp::min(total, 0x1000_0000)
     };
-    let _ = writeln!(
-        serial,
-        "M08: ATA model='{}' sectors28={} sectors48={} lba48={}",
-        identify.model_str(),
-        identify.sectors_28,
-        identify.sectors_48,
-        identify.lba48_supported
-    );
+    if !quiet {
+        let _ = writeln!(
+            serial,
+            "M08: ATA model='{}' sectors28={} sectors48={} lba48={}",
+            identify.model_str(),
+            identify.sectors_28,
+            identify.sectors_48,
+            identify.lba48_supported
+        );
+    }
     Some((
         AtaBlockDevice {
             base,
@@ -1928,9 +1945,42 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         "M18: ring-3 app pid={} rounds={}/8 ok={}",
         app_pid, rounds_ok, report.user_app
     );
+    // -- M26 ring-3 file syscall: the file app read
+    //    /SUPEROS.TXT via SYS_READ_FILE and reported
+    //    {magic, count, checksum, pid}; recompute the
+    //    checksum from a fresh mount and compare.
+    {
+        let mut frame = [0u8; M26_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 300 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        let mut serial2 = SerialPort;
+        let expected = (|| -> Option<(u32, u32)> {
+            let (dev, _identify) = ata_probe(&mut serial2, false, true)?;
+            let mut vol = VfsMount::mount(dev).ok()?;
+            let size = vol.lookup("/SUPEROS.TXT").ok()?.size;
+            let bytes = esp_read_all(&mut vol, "/SUPEROS.TXT")?;
+            Some((size, m26_checksum(&bytes)))
+        })();
+        let (exp_count, exp_sum) = expected.unwrap_or((0, 0));
+        report.file_syscall = got == M26_FRAME_LEN as u64
+            && m26_response_valid(&frame, M26_APP_TASK_ID as u32, exp_count, exp_sum);
+        let _ = writeln!(
+            serial,
+            "M26: ring-3 file app pid={} bytes={} checksum=0x{:08x} ok={}",
+            M26_APP_TASK_ID, exp_count, exp_sum, report.file_syscall
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1951,6 +2001,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.vfs_dirs,
         report.settings,
         report.profiles,
+        report.file_syscall,
         report.live_session,
         report.user_app
     );
@@ -2007,6 +2058,11 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         "M25: profiles verified ok={} (switch user + config write-back)",
         report.profiles
     );
+    let _ = writeln!(
+        serial,
+        "M26: ring-3 file syscall verified ok={} (read /SUPEROS.TXT + checksum)",
+        report.file_syscall
+    );
     all_ok
 }
 
@@ -2031,7 +2087,7 @@ fn installer_phase(
         let _ = writeln!(serial, "M17: installer skipped (no source ESP mount)");
         return (false, false);
     };
-    let Some((mut target, _identify)) = ata_probe(serial, true) else {
+    let Some((mut target, _identify)) = ata_probe(serial, true, false) else {
         let _ = writeln!(serial, "M17: installer skipped (no target disk)");
         return (true, true);
     };
@@ -2309,7 +2365,7 @@ fn verify_installed(
 /// `ok=true` line).
 fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
     let _ = writeln!(serial, "M08: probing ATA primary master (PIO)...");
-    let (dev, _identify) = ata_probe(serial, false)?;
+    let (dev, _identify) = ata_probe(serial, false, false)?;
     let mut vfs = match VfsMount::mount(dev) {
         Ok(vfs) => vfs,
         Err(err) => {
@@ -3045,10 +3101,10 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 9;
+const MAX_TASKS: usize = 10;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
 /// and the three M09 ring-3 tasks (5 alpha, 6 beta, 7 attacker).
-const BSP_TASK_COUNT: usize = 9;
+const BSP_TASK_COUNT: usize = 10;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3367,8 +3423,10 @@ const BETA_TASK_ID: usize = USER_FIRST_TASK_ID + 1;
 const ATTACKER_TASK_ID: usize = USER_FIRST_TASK_ID + 2;
 const M18_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 3;
 const M18_APP_SLOT: usize = 3;
+const M26_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 4;
+const M26_APP_SLOT: usize = 4;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 4;
+const USER_TASK_COUNT: usize = 5;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3380,6 +3438,7 @@ static GENERIC_PROGRAM: &[u8] = include_bytes!("../../user/m09_generic.bin");
 /// ipc_recv from scheduler init, answers two kernel rounds over
 /// the mailbox, then exits.
 static M18_APP_PROGRAM: &[u8] = include_bytes!("../../user/m18_app.bin");
+static M26_APP_PROGRAM: &[u8] = include_bytes!("../../user/m26_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -3390,6 +3449,7 @@ const SYS_YIELD: u64 = 2;
 const SYS_GETPID: u64 = 3;
 const SYS_IPC_SEND: u64 = 4;
 const SYS_IPC_RECV: u64 = 5;
+const SYS_READ_FILE: u64 = 6;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -3697,6 +3757,67 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                 }
                 scheduler_yield();
             }
+        }
+        SYS_READ_FILE => {
+            // a1 = NUL-terminated path (96-byte window),
+            // a2 = out buffer, a3 = capacity (<= 2048).
+            // The volume is mounted fresh per call: reads are
+            // stateless, so no shared VFS state is touched.
+            if a3 == 0 || a3 > 2048 || !user_range_ok(a1, 96) || !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let mut path = [0u8; 96];
+            let mut plen = 0usize;
+            let mut terminated = false;
+            for i in 0..96 {
+                // SAFETY: the 96-byte window was validated.
+                let b = unsafe { core::ptr::read_volatile((a1 as *const u8).add(i)) };
+                if b == 0 {
+                    terminated = true;
+                    break;
+                }
+                path[plen] = b;
+                plen += 1;
+            }
+            if !terminated {
+                return u64::MAX;
+            }
+            let Ok(path_str) = core::str::from_utf8(&path[..plen]) else {
+                return u64::MAX;
+            };
+            let mut serial = SerialPort;
+            let Some((dev, _identify)) = ata_probe(&mut serial, false, true) else {
+                return u64::MAX;
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return u64::MAX,
+            };
+            let mut file = match vol.open(path_str) {
+                Ok(f) => f,
+                Err(_) => return u64::MAX,
+            };
+            let cap = a3 as usize;
+            let mut total = 0usize;
+            let mut chunk = [0u8; 512];
+            while total < cap {
+                let want = core::cmp::min(chunk.len(), cap - total);
+                let n = match vol.read(&mut file, &mut chunk[..want]) {
+                    Ok(n) => n,
+                    Err(_) => return u64::MAX,
+                };
+                if n == 0 {
+                    break;
+                }
+                for (i, &b) in chunk[..n].iter().enumerate() {
+                    // SAFETY: out range validated above.
+                    unsafe {
+                        core::ptr::write_volatile((a2 as *mut u8).add(total + i), b);
+                    }
+                }
+                total += n;
+            }
+            total as u64
         }
         _ => u64::MAX,
     }
@@ -4310,6 +4431,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(BETA_TASK_ID, 1, GENERIC_PROGRAM, &BETA_MAGIC.to_le_bytes());
     create_user_task(ATTACKER_TASK_ID, 2, ATTACKER_PROGRAM, b"");
     create_user_task(M18_APP_TASK_ID, M18_APP_SLOT, M18_APP_PROGRAM, b"");
+    create_user_task(M26_APP_TASK_ID, M26_APP_SLOT, M26_APP_PROGRAM, b"");
+    let _ = writeln!(
+        serial,
+        "M26: ring-3 file app task {} created (slot {})",
+        M26_APP_TASK_ID, M26_APP_SLOT
+    );
     let _ = writeln!(
         serial,
         "M18: ring-3 service app task {} created (slot {}, awaiting IPC)",
@@ -4471,6 +4598,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             vfs_dirs: vfs_dirs_ok,
             settings: settings_ok,
             profiles: profiles_ok,
+            file_syscall: false,
             live_session: session_ok,
             user_app: false,
         },

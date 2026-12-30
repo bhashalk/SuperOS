@@ -2914,6 +2914,8 @@ pub struct SystemReport {
     pub settings: bool,
     /// User profile switching proven (switch + write-back) (M25).
     pub profiles: bool,
+    /// Ring-3 file syscall read proven (M26).
+    pub file_syscall: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2925,7 +2927,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        20
+        21
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2949,6 +2951,7 @@ impl SystemReport {
             self.vfs_dirs,
             self.settings,
             self.profiles,
+            self.file_syscall,
             self.live_session,
             self.user_app,
         ]
@@ -2965,7 +2968,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 20] = [
+        const NAMES: [&str; 21] = [
             "storage",
             "isolation",
             "networking",
@@ -2984,6 +2987,7 @@ impl SystemReport {
             "vfs_dirs",
             "settings",
             "profiles",
+            "file_syscall",
             "live_session",
             "user_app",
         ];
@@ -3006,6 +3010,7 @@ impl SystemReport {
             self.vfs_dirs,
             self.settings,
             self.profiles,
+            self.file_syscall,
             self.live_session,
             self.user_app,
         ];
@@ -3102,6 +3107,31 @@ pub fn m18_response_valid(resp: &M18AppResponse, want_op: u32, want_arg: u32) ->
         }
         None => false,
     }
+}
+
+/// Frame magic of the M26 ring-3 file-report frame.
+pub const M26_FRAME_MAGIC: u32 = 0x4D32_3650;
+
+/// Byte length of the M26 report frame (magic, count,
+/// checksum, pid).
+pub const M26_FRAME_LEN: usize = 16;
+
+/// Wrapping byte-sum checksum shared by the M26 app and the
+/// kernel-side verification (M26).
+pub fn m26_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M26 report frame against the expected pid,
+/// byte count, and checksum (M26).
+pub fn m26_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M26_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M26_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -11523,6 +11553,7 @@ mod tests {
             vfs_dirs: true,
             settings: true,
             profiles: true,
+            file_syscall: true,
             live_session: true,
             user_app: true,
         }
@@ -11531,15 +11562,15 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 20);
-        assert_eq!(report.ok_count(), 20);
+        assert_eq!(report.total(), 21);
+        assert_eq!(report.ok_count(), 21);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 18);
+        assert_eq!(broken.ok_count(), 19);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12101,5 +12132,25 @@ mod tests {
         assert!(term_has(&desk, "switch: usage"));
         // Unknown profiles never validate against the config.
         assert!(!cfg.is_user(b"mallory"));
+    }
+
+    #[test]
+    fn m26_frame_and_checksum() {
+        let data = b"SuperOS file syscall";
+        let sum = m26_checksum(data);
+        assert_eq!(sum, 1932);
+        assert_eq!(m26_checksum(b""), 0);
+        let mut frame = [0u8; M26_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M26_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&sum.to_le_bytes());
+        frame[12..16].copy_from_slice(&9u32.to_le_bytes());
+        assert!(m26_response_valid(&frame, 9, data.len() as u32, sum));
+        assert!(!m26_response_valid(&frame, 8, data.len() as u32, sum));
+        assert!(!m26_response_valid(&frame, 9, data.len() as u32 + 1, sum));
+        assert!(!m26_response_valid(&frame[..8], 9, data.len() as u32, sum));
+        let mut bad = frame;
+        bad[0] ^= 0xFF;
+        assert!(!m26_response_valid(&bad, 9, data.len() as u32, sum));
     }
 }
