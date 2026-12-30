@@ -15,6 +15,7 @@
 //!    preempts between bootstrap and worker tasks on LAPIC ticks.
 //!    Ring-3 tasks enter via SYSCALL; IPC mailboxes connect tasks (M05).
 //!    Heap arena is carved from UEFI conventional memory (M06).
+//!    Per-task page tables isolate ring-3 processes (M09, below).
 //!    M07: IOAPIC routes IRQ0/IRQ1, PS/2 keyboard driver, device registry.
 //!    M08: ATA PIO block driver mounts the GPT ESP FAT32 volume
 //!    through the VFS and self-tests lookup + chain reads.
@@ -36,15 +37,18 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, find_usable_region, huge_1gib_entry, ioapic_entry, make_idt_entry,
-    memory_map_summary, pack_pixel, parse_address_sizes, parse_ata_identify, parse_extended_leaf,
-    parse_leaf1, parse_logical_processors, syscall_star_msr, tss_descriptor_pair, AtaIdentify,
-    BlockDevice, Crc32, DeviceInfo, DeviceRegistry, DeviceState, HeapArena, HeapStats, KeyEvent,
-    Ps2Decoder, StorageError, TablePointer, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
-    BOOT_OK_MARKER, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
-    IOAPIC_TRIGGER_EDGE, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
-    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, SECTOR_SIZE, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    brand_string, fault_was_user_access, fault_was_write, find_usable_region, huge_1gib_entry,
+    huge_2mib_entry, ioapic_entry, make_idt_entry, memory_map_summary, pack_pixel, page_entry,
+    page_fault_action, page_table_pointer, parse_address_sizes, parse_ata_identify,
+    parse_extended_leaf, parse_leaf1, parse_logical_processors, syscall_star_msr,
+    tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice, Crc32, DeviceInfo,
+    DeviceRegistry, DeviceState, FaultAction, HeapArena, HeapStats, KeyEvent, Ps2Decoder,
+    StorageError, TablePointer, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -674,21 +678,26 @@ unsafe fn enable_identity_paging() {
         core::ptr::write_bytes(tables, 0, 1);
         let base = tables.addr() as u64;
         let pdpt_base = base + 4096;
-        // M05 (provisional): mark the identity pages user-accessible
-        // at every level so the ring-3 test program can execute and
-        // use its stack out of this single shared address space.
-        // Per-process page tables/isolation arrive in M09; supervisor
-        // accesses are unaffected while SMAP stays off.
+        // M09: the shared kernel identity map is supervisor-only
+        // at every level. Ring-3 processes get private page
+        // tables (per-task CR3, built in create_user_task) whose
+        // user leaves are the only user pages in the system;
+        // everything else — kernel code/stack/heap/MMIO — stays
+        // supervisor under every CR3.
         for i in 0..4u64 {
-            (*tables).pdpt[i as usize] = huge_1gib_entry(i << 30) | PAGE_USER;
+            (*tables).pdpt[i as usize] = huge_1gib_entry(i << 30);
         }
-        (*tables).pml4[0] = pdpt_base | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+        (*tables).pml4[0] = pdpt_base | PAGE_PRESENT | PAGE_WRITABLE;
 
         asm!("mov cr3, {addr}", addr = in(reg) base, options(nomem, nostack, preserves_flags));
 
         let mut cr4: u64;
         asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= 1 << 5; // PAE
+        cr4 |= 1 << 20; // SMEP: ring 0 must never execute user pages.
+                        // (SMAP stays off for now: syscall user buffers
+                        // are range-validated instead; stac/clac wrappers
+                        // arrive when the syscall surface grows.)
         asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
 
         let mut cr0: u64;
@@ -1885,6 +1894,55 @@ pub struct InterruptFrame {
     rflags: u64,
 }
 
+/// Page-fault path (vector 14). A fault attributed to a user
+/// task terminates that task: the fault is recorded against it
+/// and we schedule away forever — the faulting ring-3 context
+/// is never resumed (its saved context stays dormant because
+/// the scheduler only picks Ready tasks). A ring-0 fault is a
+/// kernel bug and keeps the fail-stop behaviour.
+///
+/// # Safety
+/// `frame` must point to a valid `InterruptFrame` (see
+/// `superos_kernel_handler`).
+fn handle_page_fault(frame: &InterruptFrame) -> ! {
+    let cr2: u64;
+    unsafe {
+        asm!("mov {dst}, cr2", dst = out(reg) cr2, options(nomem, nostack, preserves_flags));
+    }
+    let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    let from_user_task = TASKS[cur].cr3.load(Ordering::Relaxed) != 0;
+    match page_fault_action(frame.error_code, from_user_task) {
+        FaultAction::KillUserTask => {
+            TASKS[cur].fault_va.store(cr2, Ordering::Relaxed);
+            TASKS[cur]
+                .fault_err
+                .store(frame.error_code, Ordering::Relaxed);
+            TASKS[cur].fault_rip.store(frame.rip, Ordering::Relaxed);
+            TASKS[cur].state.store(TASK_FAULTED, Ordering::Relaxed);
+            let mut serial = SerialPort;
+            let _ = writeln!(
+                serial,
+                "M09: user task {} page fault va={:#x} err={:#x} rip={:#x} cs={:#x} - task terminated",
+                cur, cr2, frame.error_code, frame.rip, frame.cs
+            );
+            loop {
+                scheduler_yield();
+            }
+        }
+        FaultAction::Fatal => {
+            let mut serial = SerialPort;
+            let _ = writeln!(
+                serial,
+                "SUPEROS FATAL EXCEPTION vec=14 err={:#x} rip={:#x} cs={:#x} rflags={:#x}",
+                frame.error_code, frame.rip, frame.cs, frame.rflags
+            );
+            let _ = writeln!(serial, "SUPEROS #PF faulting address CR2={:#x}", cr2);
+            debug_exit(0xEE);
+            hang_forever()
+        }
+    }
+}
+
 /// Rust side of the interrupt common stub. Vector 32 (timer IRQ)
 /// and vector 33 (PS/2 keyboard) EOI to the LAPIC when IOAPIC
 /// routing is active (M07), else to the legacy PIC; vector 64
@@ -1945,6 +2003,11 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
                     scheduler_on_tick();
                 }
             }
+        }
+        14 => {
+            // #PF (M09): user-task faults terminate the task;
+            // ring-0 faults fail-stop. Never returns.
+            handle_page_fault(frame);
         }
         65 => {
             // IPI vector: reserved, nothing to do in M03.
@@ -2338,8 +2401,9 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
 const MAX_TASKS: usize = 8;
-/// Tasks scheduled on the BSP: bootstrap (0), workers 1..5, user (5).
-const BSP_TASK_COUNT: usize = 6;
+/// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
+/// and the three M09 ring-3 tasks (5 alpha, 6 beta, 7 attacker).
+const BSP_TASK_COUNT: usize = 8;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -2347,6 +2411,8 @@ const TASK_FREE: u8 = 0;
 const TASK_READY: u8 = 1;
 const TASK_RUNNING: u8 = 2;
 const TASK_FINISHED: u8 = 3;
+/// Terminated by a page fault (M09). Never scheduled again.
+const TASK_FAULTED: u8 = 4;
 
 /// One schedulable unit. Fields are atomic: the timer handler,
 /// cooperative yield paths and evidence reporting touch them from
@@ -2357,6 +2423,13 @@ struct Task {
     saved_rsp: AtomicU64,
     kstack_top: AtomicU64,
     entry_addr: AtomicU64,
+    /// CR3 of the task's address space; 0 = shared kernel tables.
+    /// Nonzero only for ring-3 tasks (M09 per-process tables).
+    cr3: AtomicU64,
+    /// Recorded page fault (M09): CR2, error code, faulting RIP.
+    fault_va: AtomicU64,
+    fault_err: AtomicU64,
+    fault_rip: AtomicU64,
     ticks: AtomicU64,
     slice: AtomicU32,
     work: AtomicU64,
@@ -2369,6 +2442,10 @@ static TASKS: [Task; MAX_TASKS] = [const {
         saved_rsp: AtomicU64::new(0),
         kstack_top: AtomicU64::new(0),
         entry_addr: AtomicU64::new(0),
+        cr3: AtomicU64::new(0),
+        fault_va: AtomicU64::new(0),
+        fault_err: AtomicU64::new(0),
+        fault_rip: AtomicU64::new(0),
         ticks: AtomicU64::new(0),
         slice: AtomicU32::new(0),
         work: AtomicU64::new(0),
@@ -2418,6 +2495,10 @@ fn scheduler_init() {
         task.saved_rsp.store(0, Ordering::Relaxed);
         task.kstack_top.store(0, Ordering::Relaxed);
         task.entry_addr.store(0, Ordering::Relaxed);
+        task.cr3.store(0, Ordering::Relaxed);
+        task.fault_va.store(0, Ordering::Relaxed);
+        task.fault_err.store(0, Ordering::Relaxed);
+        task.fault_rip.store(0, Ordering::Relaxed);
         task.ticks.store(0, Ordering::Relaxed);
         task.slice.store(0, Ordering::Relaxed);
         task.work.store(0, Ordering::Relaxed);
@@ -2448,11 +2529,27 @@ fn activate_task(id: u32) {
     let ksp = TASKS[id as usize].kstack_top.load(Ordering::Relaxed);
     SYSCALL_KERNEL_RSP.store(ksp, Ordering::Relaxed);
     // SAFETY: PERCPU_TSS is a static mut array; the BSP is the only
-    // CPU that schedules in M05, and slot 0 is its TSS.
+    // CPU that schedules, and slot 0 is its TSS.
     unsafe {
         // RSP0 lives at byte offset 4 in the packed Intel TSS.
         let tss0 = core::ptr::addr_of_mut!(PERCPU_TSS[0]) as *mut u8;
         (tss0.add(4) as *mut u64).write_unaligned(ksp);
+    }
+    // M09: enter the incoming task's address space before the
+    // context switch lands there. Kernel tasks (cr3 == 0) share
+    // the master supervisor tables; ring-3 tasks use their
+    // private tables. Either way the currently executing kernel
+    // code and stack are supervisor identity-mapped, so the
+    // switch is safe mid-path, and the CR3 write flushes
+    // non-global TLB entries.
+    let task_cr3 = TASKS[id as usize].cr3.load(Ordering::Relaxed);
+    let target_cr3 = if task_cr3 != 0 {
+        task_cr3
+    } else {
+        core::ptr::addr_of!(PAGE_TABLES) as u64
+    };
+    unsafe {
+        asm!("mov cr3, {addr}", addr = in(reg) target_cr3, options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -2616,12 +2713,25 @@ extern "sysv64" {
 // Syscalls and IPC (M05)
 // ---------------------------------------------------------------------
 
-/// Task id of the ring-3 test program.
-const USER_TASK_ID: usize = 5;
-/// Physical (== virtual, identity-mapped) load address of the user program.
-const USER_PROGRAM_ADDR: u64 = 0x40_0000;
-/// Ring-3 test program (`user/m05_user.s`, linked at USER_PROGRAM_ADDR).
-static USER_PROGRAM: &[u8] = include_bytes!("../../user/m05_user.bin");
+/// First ring-3 task id (kernel workers are 1..5). Alpha and beta
+/// run the same isolation-checker binary with different preset
+/// data-page magics; the attacker runs the fault program.
+const USER_FIRST_TASK_ID: usize = 5;
+const ALPHA_TASK_ID: usize = USER_FIRST_TASK_ID;
+const BETA_TASK_ID: usize = USER_FIRST_TASK_ID + 1;
+const ATTACKER_TASK_ID: usize = USER_FIRST_TASK_ID + 2;
+/// Ring-3 slots owning a private address space (pool index).
+const USER_TASK_COUNT: usize = 3;
+/// Per-task preset magics written into each data page at load.
+const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
+const BETA_MAGIC: u32 = 0xC0FF_EE02;
+
+/// Isolation-checker program (`user/m09_generic.s`, linked at
+/// USER_CODE_VADDR) run by both alpha and beta.
+static GENERIC_PROGRAM: &[u8] = include_bytes!("../../user/m09_generic.bin");
+/// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
+/// syscall, IPC report, then a supervisor write that must fault.
+static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -2638,30 +2748,113 @@ static SYSCALL_USER_RSP: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 static SYSCALL_KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
 
-#[repr(align(16))]
-struct UserStack([u8; 8 * 1024]);
+/// One page-aligned physical page. Used for the per-task code,
+/// stack and data pages: under identity mapping their address
+/// is both the loader's supervisor alias and the exact base
+/// the page-table leaves point at.
+#[repr(align(4096))]
+struct PhysPage([u8; 4096]);
 
-/// Ring-3 stack for the user task (separate from its kernel stack).
-static USER_STACKS: [UserStack; 1] = [const { UserStack([0; 8 * 1024]) }; 1];
+/// Per-task physical code pages (loaded once at creation).
+static mut USER_CODE_PAGES: [PhysPage; USER_TASK_COUNT] =
+    [const { PhysPage([0; 4096]) }; USER_TASK_COUNT];
+/// Per-task physical stack pages (ring-3 RSP lives here).
+static mut USER_STACK_PAGES: [PhysPage; USER_TASK_COUNT] =
+    [const { PhysPage([0; 4096]) }; USER_TASK_COUNT];
+/// Per-task physical data pages (preset + program scratch).
+static mut USER_DATA_PAGES: [PhysPage; USER_TASK_COUNT] =
+    [const { PhysPage([0; 4096]) }; USER_TASK_COUNT];
 
-fn user_stack_top() -> u64 {
-    let base = core::ptr::addr_of!(USER_STACKS[0].0) as u64;
-    (base + 8 * 1024) & !0xF
+/// One private address space's table set: PML4 + the three
+/// tables below its first entry. 16 KiB per user task.
+#[repr(align(4096))]
+struct UserPageTables {
+    pml4: [u64; 512],
+    pdpt: [u64; 512],
+    pd: [u64; 512],
+    pt: [u64; 512],
 }
 
-/// Fabricated first stack for the ring-3 task: a `swtch` landing pad
+static mut USER_PAGE_TABLES: [UserPageTables; USER_TASK_COUNT] = [const {
+    UserPageTables {
+        pml4: [0; 512],
+        pdpt: [0; 512],
+        pd: [0; 512],
+        pt: [0; 512],
+    }
+}; USER_TASK_COUNT];
+
+/// Build slot `slot`'s private tables: kernel supervisor space
+/// cloned from the master tables, with PML4[0] replaced by a
+/// private subtree that replicates the first GiB of identity
+/// mapping at 2 MiB granularity and maps the task's own code
+/// (read-only, executable), stack and data (read-write, NX)
+/// pages at the shared ring-3 VAs. Supervisor leaves refuse
+/// ring-3 access no matter which task's CR3 is loaded.
+///
+/// # Safety
+/// Call with paging on and interrupts off, before the tables
+/// are referenced by any CR3.
+unsafe fn build_user_tables(slot: usize, code_phys: u64, stack_phys: u64, data_phys: u64) {
+    let tables = core::ptr::addr_of_mut!(USER_PAGE_TABLES[slot]);
+    let master = core::ptr::addr_of!(PAGE_TABLES);
+    unsafe {
+        core::ptr::write_bytes(tables, 0, 1);
+        let t = &mut *tables;
+        let m = &*master;
+        // Kernel half: PML4[1..] cloned verbatim (no user pages
+        // live there); PML4[0] is the private subtree below.
+        t.pml4[1..].copy_from_slice(&m.pml4[1..]);
+        let pdpt_phys = core::ptr::addr_of!(t.pdpt) as u64;
+        let pd_phys = core::ptr::addr_of!(t.pd) as u64;
+        let pt_phys = core::ptr::addr_of!(t.pt) as u64;
+        t.pml4[0] = page_table_pointer(pdpt_phys).unwrap_or(0);
+        // PDPT[1..4]: the master's 1 GiB supervisor leaves
+        // (VA 1..4 GiB: heap-adjacent RAM, GOP, APIC MMIO).
+        t.pdpt[1..4].copy_from_slice(&m.pdpt[1..4]);
+        t.pdpt[0] = page_table_pointer(pd_phys).unwrap_or(0);
+        // PD: 2 MiB supervisor identity leaves for VA 0..1 GiB,
+        // except PD[2] (VA 4..6 MiB) which points at the PT
+        // holding this task's ring-3 pages.
+        for i in 0..512usize {
+            t.pd[i] = huge_2mib_entry(i as u64 * 0x20_0000);
+        }
+        t.pd[2] = page_table_pointer(pt_phys).unwrap_or(0);
+        // PT: supervisor identity leaves everywhere except the
+        // task's three pages (W^X: code RO+X, stack/data RW+NX).
+        for i in 0..512usize {
+            if i < 3 {
+                continue;
+            }
+            let va = 0x40_0000 + i as u64 * 4096;
+            t.pt[i] = page_entry(va, false, true, false).unwrap_or(0);
+        }
+        let ci = user_pt_index(USER_CODE_VADDR).unwrap_or(0);
+        let si = user_pt_index(USER_STACK_VADDR).unwrap_or(0);
+        let di = user_pt_index(USER_DATA_VADDR).unwrap_or(0);
+        t.pt[ci] = page_entry(code_phys, true, false, true).unwrap_or(0);
+        t.pt[si] = page_entry(stack_phys, true, true, false).unwrap_or(0);
+        t.pt[di] = page_entry(data_phys, true, true, false).unwrap_or(0);
+    }
+}
+
+/// Ring-3 stack top VA (one past the stack page; pushes grow down).
+const USER_STACK_TOP_VA: u64 = USER_STACK_VADDR + 4096;
+
+/// Fabricated first stack for a ring-3 task: a `swtch` landing pad
 /// whose return address runs `user_start_tramp` (a bare `iretq`),
 /// with a privilege-change iret frame below it (user RIP/CS/RFLAGS/
-/// RSP/SS). Slot offsets mirror `task_stack_init`.
+/// RSP/SS). Slot offsets mirror `task_stack_init`. Runs under the
+/// task's private CR3 (loaded by `activate_task` before `swtch`).
 fn task_stack_init_user(id: usize) -> u64 {
     let top = task_stack_top(id);
     let slot = |off: u64| (top - off) as *mut u64;
     unsafe {
         slot(8).write(u64::from(USER_DATA_SELECTOR)); // ss
-        slot(16).write(user_stack_top()); // rsp
+        slot(16).write(USER_STACK_TOP_VA); // rsp
         slot(24).write(0x202); // rflags: IF=1
         slot(32).write(u64::from(USER_CODE_SELECTOR)); // cs
-        slot(40).write(USER_PROGRAM_ADDR); // rip
+        slot(40).write(USER_CODE_VADDR); // rip
         slot(48).write(user_start_tramp as *const () as u64); // swtch ret target
         slot(56).write(0); // rbp
         slot(64).write(0); // rbx
@@ -2673,9 +2866,29 @@ fn task_stack_init_user(id: usize) -> u64 {
     top - 96
 }
 
-/// Register the ring-3 user task with its iret-fabricated stack.
-/// Call with interrupts disabled (same rule as `create_task`).
-fn create_user_task(id: usize) {
+/// Load a ring-3 program into slot `slot`'s private address
+/// space, preset its data page with `data_prefix`, build its
+/// tables, and register the task Ready. Call with interrupts
+/// disabled (same rule as `create_task`).
+fn create_user_task(id: usize, slot: usize, program: &[u8], data_prefix: &[u8]) {
+    assert!(slot < USER_TASK_COUNT && program.len() <= 4096 && data_prefix.len() <= 4096);
+    let (code_phys, stack_phys, data_phys) = unsafe {
+        let code = core::ptr::addr_of!(USER_CODE_PAGES[slot].0) as *mut u8;
+        let stack = core::ptr::addr_of!(USER_STACK_PAGES[slot].0) as *mut u8;
+        let data = core::ptr::addr_of!(USER_DATA_PAGES[slot].0) as *mut u8;
+        core::ptr::write_bytes(code, 0, 4096);
+        core::ptr::write_bytes(stack, 0, 4096);
+        core::ptr::write_bytes(data, 0, 4096);
+        core::ptr::copy_nonoverlapping(program.as_ptr(), code, program.len());
+        core::ptr::copy_nonoverlapping(data_prefix.as_ptr(), data, data_prefix.len());
+        (code as u64, stack as u64, data as u64)
+    };
+    // SAFETY: paging is on, the identity supervisor alias above
+    // is how the loader reached these pages, and no CR3 has
+    // been pointed at these tables yet.
+    unsafe { build_user_tables(slot, code_phys, stack_phys, data_phys) };
+    let cr3 = unsafe { core::ptr::addr_of!(USER_PAGE_TABLES[slot].pml4) } as u64;
+    TASKS[id].cr3.store(cr3, Ordering::Relaxed);
     TASKS[id]
         .saved_rsp
         .store(task_stack_init_user(id), Ordering::Relaxed);
@@ -2685,11 +2898,14 @@ fn create_user_task(id: usize) {
     TASKS[id].state.store(TASK_READY, Ordering::Relaxed);
 }
 
-/// User pointers must sit inside the low identity-mapped region
-/// below the kernel image, with sane lengths. Per-process page
-/// tables and real fault isolation arrive in M09.
-fn user_range_ok(ptr: u64, len: u64) -> bool {
-    ptr >= 0x1_0000 && len <= 4096 && ptr.checked_add(len).is_some_and(|end| end <= 0x4000_0000)
+/// Read one dword of a user task's private data page through
+/// its supervisor identity alias (bootstrap-side inspection of
+/// what a ring-3 task actually left in its own pages).
+fn user_data_word(slot: usize, word_index: usize) -> u32 {
+    let base = unsafe { core::ptr::addr_of!(USER_DATA_PAGES[slot].0) } as *const u32;
+    // SAFETY: slot < USER_TASK_COUNT (checked by callers' ids);
+    // the page is page-aligned, word_index 0..1024 covers it.
+    unsafe { core::ptr::read_volatile(base.add(word_index)) }
 }
 
 /// One-slot mailbox per task: fixed 64-byte payloads, spinlock
@@ -2915,7 +3131,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.8.0 (M08 Storage and VFS) starting on x86_64"
+        "SuperOS 0.9.0 (M09 Process Isolation and Security) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3414,19 +3630,13 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // the LAPIC timer (vector 64, ~10 ms) start preempting between
     // the bootstrap task (0) and workers 1..BSP_TASK_COUNT.
     scheduler_init();
-    for id in 1..USER_TASK_ID {
+    for id in 1..USER_FIRST_TASK_ID {
         create_task(id, worker_main);
     }
-    // M05: load the ring-3 program and arm the SYSCALL gate.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            USER_PROGRAM.as_ptr(),
-            USER_PROGRAM_ADDR as *mut u8,
-            USER_PROGRAM.len(),
-        );
-        // STAR: SYSCALL CS = kernel code; SYSRET base = kernel data
-        // selector, so SS = base+8 (user data), CS = base+16
-        // (user code) per the GDT layout in lib.rs.
+    // Arm the SYSCALL gate (M05 mechanism): STAR derives the
+    // SYSRET selectors from the kernel data selector (see the
+    // GDT layout in lib.rs).
+    {
         wrmsr(
             0xC000_0081,
             syscall_star_msr(KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR),
@@ -3436,7 +3646,15 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
         wrmsr(0xC000_0102, 0); // KERNEL_GS_BASE (swapgs target; unused yet)
     }
-    create_user_task(USER_TASK_ID);
+    // M09: three ring-3 tasks, each in its own address space.
+    create_user_task(
+        ALPHA_TASK_ID,
+        0,
+        GENERIC_PROGRAM,
+        &ALPHA_MAGIC.to_le_bytes(),
+    );
+    create_user_task(BETA_TASK_ID, 1, GENERIC_PROGRAM, &BETA_MAGIC.to_le_bytes());
+    create_user_task(ATTACKER_TASK_ID, 2, ATTACKER_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M04: scheduler starting (preemptive round-robin, quantum {} LAPIC ticks, {} BSP tasks)",
@@ -3481,42 +3699,64 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         ap_progress
     );
 
-    // ---- M05: syscall/IPC handshake with the ring-3 user task ----
-    // The user program wrote its greeting and queued "PING" during
-    // the scheduler window; reply "PONG" and wait (yielding, so the
-    // user task gets its slices) for it to echo and exit.
-    let _ = writeln!(serial, "M05: waiting for ring-3 user task IPC...");
-    let mut ping = [0u8; 64];
-    let mut received: u64 = u64::MAX;
-    let ping_start = LAPIC_TICKS.load(Ordering::Relaxed);
-    while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(ping_start) < 300 {
-        received = mailbox_recv(0, ping.as_mut_ptr(), 64);
-        if received != u64::MAX {
+    // ---- M09: verify process isolation ----
+    // Alpha/beta proved their private data pages by leaving
+    // their preset magic in both dwords (checked here through
+    // the supervisor alias, against the exact preset values —
+    // a shared-page bug overwrites the peer's preset and fails
+    // these comparisons even if the programs' self-checks pass).
+    // The attacker must have reported its rejected bad-pointer
+    // syscall over IPC and then been terminated by its
+    // supervisor-memory write fault, recorded per-task.
+    let _ = writeln!(
+        serial,
+        "M09: verifying isolation (alpha/beta data pages, attacker IPC + fault)..."
+    );
+    let mut evil = [0u8; MAILBOX_CAPACITY];
+    let mut evil_len: u64 = u64::MAX;
+    let evil_start = LAPIC_TICKS.load(Ordering::Relaxed);
+    while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(evil_start) < 300 {
+        evil_len = mailbox_recv(0, evil.as_mut_ptr(), MAILBOX_CAPACITY as u64);
+        if evil_len != u64::MAX {
             break;
         }
         scheduler_yield();
     }
-    if received != u64::MAX {
-        let text = core::str::from_utf8(&ping[..received as usize]).unwrap_or("?");
-        let _ = writeln!(
-            serial,
-            "M05: bootstrap received '{}' via IPC from task {}",
-            text, USER_TASK_ID
-        );
-        let sent = mailbox_send(USER_TASK_ID, b"PONG".as_ptr(), 4);
-        let _ = writeln!(serial, "M05: bootstrap sent PONG reply (ok={})", sent);
-    }
-    let wait_start = LAPIC_TICKS.load(Ordering::Relaxed);
-    while TASKS[USER_TASK_ID].state.load(Ordering::Relaxed) != TASK_FINISHED
-        && LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(wait_start) < 300
-    {
-        scheduler_yield();
-    }
-    let user_done = TASKS[USER_TASK_ID].state.load(Ordering::Relaxed) == TASK_FINISHED;
+    let alpha_done = TASKS[ALPHA_TASK_ID].state.load(Ordering::Relaxed) == TASK_FINISHED;
+    let beta_done = TASKS[BETA_TASK_ID].state.load(Ordering::Relaxed) == TASK_FINISHED;
+    let alpha_magic_ok = user_data_word(0, 0) == ALPHA_MAGIC && user_data_word(0, 1) == ALPHA_MAGIC;
+    let beta_magic_ok = user_data_word(1, 0) == BETA_MAGIC && user_data_word(1, 1) == BETA_MAGIC;
     let _ = writeln!(
         serial,
-        "M05: syscalls+IPC verified (ring3 write/recv/exit ok={})",
-        user_done && received != u64::MAX
+        "M09: user tasks alpha/finished={} magic_ok={} beta/finished={} magic_ok={}",
+        alpha_done, alpha_magic_ok, beta_done, beta_magic_ok
+    );
+    let evil_ok = evil_len == 8 && &evil[0..4] == b"EVIL" && evil[4] == b'R';
+    let _ = writeln!(
+        serial,
+        "M09: attacker bad-pointer syscall rejected ok={} (ipc payload len={})",
+        evil_ok, evil_len
+    );
+    let fault_va = TASKS[ATTACKER_TASK_ID].fault_va.load(Ordering::Relaxed);
+    let fault_err = TASKS[ATTACKER_TASK_ID].fault_err.load(Ordering::Relaxed);
+    let fault_rip = TASKS[ATTACKER_TASK_ID].fault_rip.load(Ordering::Relaxed);
+    let fault_ok = TASKS[ATTACKER_TASK_ID].state.load(Ordering::Relaxed) == TASK_FAULTED
+        && fault_va == 0x10_0000
+        && fault_was_user_access(fault_err)
+        && fault_was_write(fault_err)
+        && fault_err & 0b111 == 0b111 // present supervisor page, user write
+        && (USER_CODE_VADDR..USER_VADDR_LIMIT).contains(&fault_rip);
+    let _ = writeln!(
+        serial,
+        "M09: attacker supervisor-write fault terminated task ok={} va={:#x} err={:#x} rip={:#x}",
+        fault_ok, fault_va, fault_err, fault_rip
+    );
+    let isolation_ok =
+        alpha_done && beta_done && alpha_magic_ok && beta_magic_ok && evil_ok && fault_ok;
+    let _ = writeln!(
+        serial,
+        "M09: isolation verified ok={} (per-task CR3, fault kills user task, syscall pointers validated)",
+        isolation_ok
     );
 
     if heap_ok {
@@ -3542,6 +3782,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M08: storage+vfs ready={} (ATA PIO disk, FAT32 ESP mounted via VFS)",
         storage_ready
+    );
+
+    let _ = writeln!(
+        serial,
+        "M09: processes ready={} (3 ring-3 tasks, per-task CR3, SMEP enabled)",
+        isolation_ok
     );
 
     let _ = writeln!(

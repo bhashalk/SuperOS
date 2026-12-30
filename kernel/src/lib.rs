@@ -2023,6 +2023,122 @@ impl<D: BlockDevice> VfsMount<D> {
     }
 }
 
+// ---------------------------------------------------------------------
+// Process isolation primitives (M09) — per-task page-table entry
+// encoders, the ring-3 address window, syscall user-range
+// validation, and page-fault classification. The kernel builds
+// per-user-task address spaces (private PDPT/PD/PT under a cloned
+// kernel PML4) from these encoders; everything dereferenced on
+// behalf of ring 3 is range-checked here first.
+// ---------------------------------------------------------------------
+
+/// NX bit: set on data/stack leaves (W^X with the code leaf).
+pub const PAGE_NX: u64 = 1 << 63;
+
+/// Encode a 4 KiB leaf entry, or `None` if `phys` is not
+/// page-aligned (a misaligned base would silently alias).
+pub fn page_entry(phys: u64, user: bool, writable: bool, executable: bool) -> Option<u64> {
+    if phys & 0xFFF != 0 {
+        return None;
+    }
+    let mut entry = phys | PAGE_PRESENT;
+    if writable {
+        entry |= PAGE_WRITABLE;
+    }
+    if user {
+        entry |= PAGE_USER;
+    }
+    if !executable {
+        entry |= PAGE_NX;
+    }
+    Some(entry)
+}
+
+/// Encode a pointer to a subordinate table in a user subtree:
+/// present + writable + user at every level, so ring 3 can
+/// traverse to its leaves while supervisor leaves under the
+/// same tables still refuse ring-3 access.
+pub fn page_table_pointer(phys: u64) -> Option<u64> {
+    if phys & 0xFFF != 0 {
+        return None;
+    }
+    Some(phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+}
+
+/// PD entry mapping the 2 MiB page at `phys_base` (must be
+/// 2 MiB-aligned), present and writable, supervisor ring 0.
+/// Used to replicate the first GiB of identity mapping inside
+/// each per-task PD at 2 MiB granularity.
+pub fn huge_2mib_entry(phys_base: u64) -> u64 {
+    phys_base | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE_1G
+}
+
+/// First ring-3 virtual address: the user code page.
+pub const USER_CODE_VADDR: u64 = 0x40_0000;
+/// Ring-3 stack page (grows down from its top).
+pub const USER_STACK_VADDR: u64 = 0x40_1000;
+/// Ring-3 data page (per-task scratch / IPC buffers).
+pub const USER_DATA_VADDR: u64 = 0x40_2000;
+/// Exclusive end of the ring-3 window (one past the data page).
+pub const USER_VADDR_LIMIT: u64 = 0x40_3000;
+/// Base of the ring-3 window (== the code page).
+pub const USER_VADDR_BASE: u64 = USER_CODE_VADDR;
+
+/// Syscall boundary check: `[ptr, ptr+len)` must lie wholly
+/// inside the caller's ring-3 window. Overflow-safe; a
+/// zero-length range at the window end is accepted (it
+/// dereferences nothing), anything touching supervisor
+/// addresses below or above the window is rejected before
+/// the kernel dereferences a user pointer on its behalf.
+pub fn user_range_ok(ptr: u64, len: u64) -> bool {
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    ptr >= USER_VADDR_BASE && end <= USER_VADDR_LIMIT
+}
+
+/// Index of the page containing `va` inside the task's user
+/// page table (`None` outside the ring-3 window).
+pub fn user_pt_index(va: u64) -> Option<usize> {
+    if !(USER_VADDR_BASE..USER_VADDR_LIMIT).contains(&va) {
+        return None;
+    }
+    Some(((va - USER_VADDR_BASE) / 4096) as usize)
+}
+
+/// What the panic/fault path should do with a #PF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultAction {
+    /// The fault came from a ring-3 task: record it against
+    /// that task, terminate it, and schedule someone else.
+    /// The faulting instruction stream is never resumed.
+    KillUserTask,
+    /// The fault came from ring 0: fail-stop, as before M09.
+    Fatal,
+}
+
+/// Classify a page fault. Any #PF attributed to a user task
+/// kills that task (whether the bad access was a wild user
+/// pointer or a kernel copy on its behalf); ring-0 faults
+/// remain fatal.
+pub fn page_fault_action(_error_code: u64, from_user_task: bool) -> FaultAction {
+    if from_user_task {
+        FaultAction::KillUserTask
+    } else {
+        FaultAction::Fatal
+    }
+}
+
+/// Error-code bit 2 (U/S): the access came from ring 3.
+pub fn fault_was_user_access(error_code: u64) -> bool {
+    error_code & (1 << 2) != 0
+}
+
+/// Error-code bit 1 (W/R): the access was a write.
+pub fn fault_was_write(error_code: u64) -> bool {
+    error_code & (1 << 1) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3243,5 +3359,94 @@ mod tests {
         });
         assert_eq!(result, Err(StorageError::BadClusterChain));
         assert!(reported > 0);
+    }
+    // ----- M09 isolation primitives -----
+
+    #[test]
+    fn page_entry_encodes_code_data_and_supervisor() {
+        // User code: present+user, read-only, executable (no NX).
+        let code = page_entry(0x20_0000, true, false, true).expect("aligned");
+        assert_eq!(code, 0x20_0000 | PAGE_PRESENT | PAGE_USER);
+        // User data: present+user+writable+NX.
+        let data = page_entry(0x21_0000, true, true, false).expect("aligned");
+        assert_eq!(
+            data,
+            0x21_0000 | PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_NX
+        );
+        // Supervisor stack/heap style leaf: no user bit.
+        let sup = page_entry(0x22_0000, false, true, false).expect("aligned");
+        assert_eq!(sup & PAGE_USER, 0);
+        assert_eq!(sup & PAGE_NX, PAGE_NX);
+        // Misaligned physical bases are rejected, never truncated.
+        assert_eq!(page_entry(0x20_0800, true, true, false), None);
+        assert_eq!(page_table_pointer(0x20_0800), None);
+        assert_eq!(
+            page_table_pointer(0x30_0000),
+            Some(0x30_0000 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        );
+        assert_eq!(huge_2mib_entry(0x20_0000), 0x20_0083);
+        assert_eq!(huge_2mib_entry(0), 0x83);
+    }
+
+    #[test]
+    fn user_range_window_boundaries_and_overflow() {
+        // Whole window and each page inside it are fine.
+        assert!(user_range_ok(USER_CODE_VADDR, 0x3000));
+        assert!(user_range_ok(USER_CODE_VADDR, 1));
+        assert!(user_range_ok(USER_DATA_VADDR, 64));
+        assert!(user_range_ok(USER_VADDR_LIMIT, 0)); // empty at end
+                                                     // Supervisor addresses below/above the window are not,
+                                                     // even by one byte or one page.
+        assert!(!user_range_ok(0x100000, 4));
+        assert!(!user_range_ok(USER_CODE_VADDR - 1, 1));
+        assert!(!user_range_ok(USER_DATA_VADDR, 0x1001));
+        assert!(!user_range_ok(USER_VADDR_LIMIT, 1));
+        assert!(!user_range_ok(0, 0));
+        assert!(!user_range_ok(0, 16));
+        // Wrap-around must fail closed.
+        assert!(!user_range_ok(u64::MAX - 8, 64));
+        assert!(!user_range_ok(USER_CODE_VADDR, u64::MAX));
+    }
+
+    #[test]
+    fn user_pt_index_maps_window_pages() {
+        assert_eq!(USER_STACK_VADDR, USER_CODE_VADDR + 4096);
+        assert_eq!(USER_DATA_VADDR, USER_CODE_VADDR + 8192);
+        assert_eq!(USER_VADDR_LIMIT, USER_DATA_VADDR + 4096);
+        assert_eq!(user_pt_index(USER_CODE_VADDR), Some(0));
+        assert_eq!(user_pt_index(USER_STACK_VADDR), Some(1));
+        assert_eq!(user_pt_index(USER_DATA_VADDR + 4095), Some(2));
+        assert_eq!(user_pt_index(USER_VADDR_LIMIT), None);
+        assert_eq!(user_pt_index(0x100000), None);
+        assert_eq!(user_pt_index(0), None);
+    }
+
+    #[test]
+    fn page_fault_classification_table() {
+        // Any fault attributed to a user task kills only it,
+        // whatever the error-code flavour.
+        for err in [0x0u64, 0x6, 0x7, 0x5, 0x2, 0x1] {
+            assert_eq!(
+                page_fault_action(err, true),
+                FaultAction::KillUserTask,
+                "err {err:#x}"
+            );
+            assert_eq!(
+                page_fault_action(err, false),
+                FaultAction::Fatal,
+                "err {err:#x}"
+            );
+        }
+        // Ring-3 write to a supervisor page: W + U/S, not present.
+        let sup_write: u64 = 0b110;
+        assert!(fault_was_user_access(sup_write));
+        assert!(fault_was_write(sup_write));
+        assert_eq!(sup_write & 1, 0);
+        // Ring-0 read of a missing page: neither bit.
+        assert!(!fault_was_user_access(0));
+        assert!(!fault_was_write(0));
+        // User fetch from a non-present page: U/S only.
+        assert!(fault_was_user_access(0b100));
+        assert!(!fault_was_write(0b100));
     }
 }

@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
-# Regenerate user/m05_user.bin from user/m05_user.s.
+# Regenerate the ring-3 test programs (user/*.bin) from assembly.
+# m05_user.bin is the historical M05 handshake program; the two
+# m09 programs are the M09 isolation boot-test pair. All link at
+# 0x400000 (USER_CODE_VADDR).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-as -o "$TMP/m05.o" user/m05_user.s
-ld -m elf_x86_64 -Ttext=0x400000 -e _start -o "$TMP/m05.elf" "$TMP/m05.o"
-objcopy -O binary "$TMP/m05.elf" user/m05_user.bin
-echo "wrote user/m05_user.bin ($(wc -c < user/m05_user.bin) bytes)"
+
+build_one() {
+  local src="$1" out="$2" name
+  name="$(basename "$src" .s)"
+  as -o "$TMP/$name.o" "$src"
+  ld -m elf_x86_64 -Ttext=0x400000 -e _start -o "$TMP/$name.elf" "$TMP/$name.o"
+  objcopy -O binary "$TMP/$name.elf" "$out"
+  echo "wrote $out ($(wc -c < "$out") bytes)"
+}
+
+build_one user/m05_user.s user/m05_user.bin
+build_one user/m09_generic.s user/m09_generic.bin
+build_one user/m09_attacker.s user/m09_attacker.bin

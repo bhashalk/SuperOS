@@ -67,8 +67,14 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
   # M08+ gate: the boot marker alone is not enough — the ATA/GPT/
   # FAT32/VFS self-test must also have verified against the ESP.
   if grep -q "M08: storage+vfs verified ok=true" "$LOG"; then
-    echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08 storage/VFS verification found in serial log"
-    exit 0
+    # M09+ gate: per-process isolation must verify too.
+    if grep -q "M09: isolation verified ok=true" "$LOG"; then
+      echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09 verifications found in serial log"
+      exit 0
+    fi
+    echo "BOOT TEST FAIL: M08 verified but M09 isolation verification missing" >&2
+    cat "$LOG" >&2
+    exit 1
   fi
   echo "BOOT TEST FAIL: SUPEROS_BOOT_OK found but M08 storage/VFS verification missing" >&2
   cat "$LOG" >&2
