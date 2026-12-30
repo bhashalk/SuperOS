@@ -4474,11 +4474,11 @@ pub struct RsdpInfo {
     pub length: usize,
 }
 
-/// Parse an RSDP slice. Requires the "RSDP    " signature and
+/// Parse an RSDP slice. Requires the "RSD PTR " signature and
 /// enough bytes for the revision's fields; checksum validation
 /// is separate (`acpi_checksum_ok` over the declared length).
 pub fn parse_rsdp(bytes: &[u8]) -> Option<RsdpInfo> {
-    if !bytes.starts_with(b"RSDP    ") || bytes.len() < 20 {
+    if !bytes.starts_with(b"RSD PTR ") || bytes.len() < 20 {
         return None;
     }
     let revision = bytes[15];
@@ -8806,7 +8806,7 @@ mod tests {
 
     fn m16_rsdp_v2() -> Vec<u8> {
         let mut b = vec![0u8; 36];
-        b[0..8].copy_from_slice(b"RSDP    ");
+        b[0..8].copy_from_slice(b"RSD PTR ");
         b[15] = 2;
         m16_put_u32(&mut b, 16, 0x000F_1000);
         m16_put_u32(&mut b, 20, 36);
@@ -8837,7 +8837,7 @@ mod tests {
     #[test]
     fn rsdp_v1_has_no_xsdt() {
         let mut b = vec![0u8; 20];
-        b[0..8].copy_from_slice(b"RSDP    ");
+        b[0..8].copy_from_slice(b"RSD PTR ");
         b[15] = 0;
         m16_put_u32(&mut b, 16, 0x1234);
         let info = parse_rsdp(&b).expect("v1 rsdp");

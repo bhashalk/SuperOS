@@ -6238,20 +6238,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
         return false;
     };
     let Some(rsdp) = parse_rsdp(rsdp_bytes) else {
-        let base = rsdp_addr.saturating_sub(16);
-        match phys_slice(base, 48) {
-            Some(raw) => {
-                let _ = writeln!(
-                    serial,
-                    "M16: acpi rsdp parse failed at {:#x} raw={:02x?}",
-                    rsdp_addr,
-                    &raw[..32]
-                );
-            }
-            None => {
-                let _ = writeln!(serial, "M16: acpi rsdp parse failed at {:#x}", rsdp_addr);
-            }
-        }
+        let _ = writeln!(serial, "M16: acpi rsdp parse failed at {:#x}", rsdp_addr);
         return false;
     };
     let span_len = rsdp.length.min(4096);
