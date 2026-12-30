@@ -5097,8 +5097,13 @@ fn graphics_phase(
         "M11: GOP {}x{} format={} stride={} render={}x{}",
         info.width, info.height, info.format, info.stride, rw, rh
     );
-    let mut back: Vec<u32> = alloc::vec![0u32; (rw * rh) as usize];
-    let Some(mut fb) = Framebuffer::new(rw, rh, rw, &mut back) else {
+    // Static BSS back buffer (like the NIC rings): 1024x768
+    // u32 = 3 MiB, applied slice-limited to the render size.
+    // The M06 heap arena is far smaller than that, so a heap
+    // Vec here would abort the boot (CI run 52740142246).
+    static mut GRAPHICS_BACK: [u32; 1024 * 768] = [0; 1024 * 768];
+    let back = unsafe { &mut (*(core::ptr::addr_of_mut!(GRAPHICS_BACK)))[..(rw * rh) as usize] };
+    let Some(mut fb) = Framebuffer::new(rw, rh, rw, back) else {
         let _ = writeln!(serial, "M11: back buffer geometry failed");
         return false;
     };
