@@ -4003,6 +4003,7 @@ struct E1000 {
     tx_tail: usize,
     rx_frames: u64,
     tx_frames: u64,
+    tx_diag: u32,
 }
 
 impl E1000 {
@@ -4169,6 +4170,49 @@ impl E1000 {
         link_up
     }
 
+    /// Register/descriptor snapshot for boot diagnostics.
+    fn dump_regs(&self, serial: &mut SerialPort, tag: &str) {
+        let _ = writeln!(
+            serial,
+            "M10: e1000 dump[{tag}] status=0x{:08x} rctl=0x{:08x} tctl=0x{:08x} rdbal=0x{:08x} rdlen={} rdh={} rdt={} tdlen={} tdh={} tdt={} ral0=0x{:08x} rx_head={} tx_tail={} rx_frames={} tx_frames={}",
+            self.reg_read(REG_STATUS),
+            self.reg_read(REG_RCTL),
+            self.reg_read(REG_TCTL),
+            self.reg_read(REG_RDBAL),
+            self.reg_read(REG_RDLEN),
+            self.reg_read(REG_RDH),
+            self.reg_read(REG_RDT),
+            self.reg_read(REG_TDLEN),
+            self.reg_read(REG_TDH),
+            self.reg_read(REG_TDT),
+            self.reg_read(REG_RAL0),
+            self.rx_head,
+            self.tx_tail,
+            self.rx_frames,
+            self.tx_frames.max(u64::from(self.tx_diag))
+        );
+        let ring = rx_ring();
+        for i in 0..4 {
+            let status =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].status)) };
+            let len =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].length)) };
+            let _ = writeln!(
+                serial,
+                "M10: e1000 dump[{tag}] rxdesc{i} status=0x{status:04x} len={len}"
+            );
+        }
+        let txring = tx_ring();
+        for i in 0..2 {
+            let status =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!(txring.descs[i].status)) };
+            let _ = writeln!(
+                serial,
+                "M10: e1000 dump[{tag}] txdesc{i} status=0x{status:02x}"
+            );
+        }
+    }
+
     /// Transmit one full Ethernet frame; waits (bounded) for
     /// the descriptor-done writeback.
     fn tx_frame(&mut self, frame: &[u8]) -> bool {
@@ -4195,7 +4239,7 @@ impl E1000 {
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.reg_write(REG_TDT, ((idx + 1) % TX_COUNT) as u32);
-            let deadline = tick_deadline(200);
+            let deadline = tick_deadline(60);
             let mut ok = false;
             while !ticks_past(deadline) {
                 let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(desc.status)) };
@@ -4434,7 +4478,7 @@ impl NetStack {
             return false;
         }
         let mut buf = [0u8; FRAME_MAX];
-        let deadline = tick_deadline(150);
+        let deadline = tick_deadline(100);
         while !ticks_past(deadline) {
             if let Some(n) = self.nic.rx_poll_into(&mut buf) {
                 let _ = self.handle_frame(&buf[..n], None);
@@ -4607,7 +4651,7 @@ impl NetStack {
                 XID,
                 attempt + 1
             );
-            let deadline = tick_deadline(300);
+            let deadline = tick_deadline(200);
             let mut offered: Option<DhcpOffer> = None;
             while offered.is_none() {
                 let outcome = self.wait_outcome(&mut buf, None, deadline);
@@ -4646,7 +4690,7 @@ impl NetStack {
             if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &payload[..plen]) {
                 continue;
             }
-            let deadline = tick_deadline(300);
+            let deadline = tick_deadline(200);
             let mut acked: Option<DhcpOffer> = None;
             while acked.is_none() {
                 let outcome = self.wait_outcome(&mut buf, None, deadline);
@@ -4697,7 +4741,7 @@ impl NetStack {
             return false;
         }
         let mut buf = [0u8; FRAME_MAX];
-        let deadline = tick_deadline(150);
+        let deadline = tick_deadline(100);
         let ok = loop {
             match self.wait_outcome(&mut buf, None, deadline) {
                 Some(FrameOutcome::IcmpEchoReply(s)) if s == seq => break true,
@@ -4743,7 +4787,7 @@ impl NetStack {
         let mut close_sent = false;
         let mut succeeded = false;
         let mut last_retransmit = ticks_now();
-        let overall = tick_deadline(1500);
+        let overall = tick_deadline(900);
         while !ticks_past(overall) {
             if let Some(n) = self.nic.rx_poll_into(&mut buf) {
                 let _ = self.handle_frame(&buf[..n], Some(&mut client));
@@ -4857,6 +4901,7 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         tx_tail: 0,
         rx_frames: 0,
         tx_frames: 0,
+        tx_diag: 0,
     };
     let nic_ready = nic.init(serial);
     let _ = register_device(DeviceInfo {
@@ -4880,8 +4925,10 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3], nic.mac[4], nic.mac[5]
     );
 
+    nic.dump_regs(serial, "post-init");
     let mut stack = NetStack::new(nic);
     let dhcp_ok = stack.dhcp_exchange(serial);
+    stack.nic.dump_regs(serial, "after-dhcp");
     let source = if dhcp_ok {
         "dhcp"
     } else {
@@ -4938,6 +4985,7 @@ fn network_phase(serial: &mut SerialPort) -> bool {
     let _ = writeln!(serial, "M10: ICMP echo to gateway replies={}/3", replies);
 
     let tcp_ok = stack.tcp_echo_exchange(serial, stack.gateway, TCP_ECHO_PORT);
+    stack.nic.dump_regs(serial, "final");
     let _ = writeln!(
         serial,
         "M10: TCP echo round-trip ok={} ({} bytes in, {} frames out, {} frames in)",
