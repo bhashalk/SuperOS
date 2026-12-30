@@ -20,7 +20,7 @@ Boot it in QEMU with OVMF firmware:
 
 ```bash
 qemu-system-x86_64 \
-  -drive file=artifacts/super-os-1.0.0-stable.img,format=raw,if=ide,index=0 \
+  -drive file=artifacts/super-os-1.1.0-stable.img,format=raw,if=ide,index=0 \
   -bios /usr/share/OVMF/OVMF_CODE_4M.fd \
   -m 256M -smp 4 -display default \
   -device AC97

@@ -2070,6 +2070,14 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         "M26: ring-3 file syscall verified ok={} (read /SUPEROS.TXT + checksum)",
         report.file_syscall
     );
+    let _ = writeln!(
+        serial,
+        "M27: stable verified ok={} (version {}, subsystems {}/{})",
+        all_ok && rounds_ok == 8,
+        SUPEROS_VERSION_STR,
+        report.ok_count(),
+        report.total()
+    );
     all_ok
 }
 
@@ -7575,7 +7583,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.1.0 (Development Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.1.0 (M27 Stable Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");

@@ -1,3 +1,35 @@
+# SuperOS 1.1.0 — Release Notes
+
+**M27 — SuperOS 1.1.0 Stable.** The post-1.0 feature
+release, built milestone by milestone on the 1.0.0 base:
+
+- **M23** completes the writable ESP filesystem: Terminal
+  `mkdir`/`mv`/`rmdir` on the real FAT32 volume.
+- **M24** adds the Settings app: six accent colors applied
+  live to the focused title bars and written back to
+  `/SUPEROS.CFG`.
+- **M25** adds user profiles: a `users=` list and a
+  Terminal `switch` command that applies the profile (About
+  follows) and rewrites the current user.
+- **M26** adds `SYS_READ_FILE`: ring-3 apps read ESP files
+  through a range-validated syscall, proven by a second
+  user app whose byte count and checksum the kernel
+  recomputes and matches. That app also exposed — and M26
+  fixed — a latent shared syscall user-RSP bug that could
+  return a preempted handler with another task's stack
+  pointer.
+
+Everything from 1.0.0 carries over (verified boot, storage
+with writes, installer + recovery, isolation, networking
+with degraded fallback, graphics/windowing/desktop, audio,
+ACPI power-off), now 21 subsystems in the boot report. CI
+proves the whole chain on every push, including both boot
+runs behind the `M27: stable verified` gate and the
+degraded-network boot. Version identity lives in lib
+constants (`SUPEROS_VERSION_*` in `kernel/src/lib.rs`,
+mirrored by `kernel/Cargo.toml`); the release artifact is
+`artifacts/super-os-1.1.0-stable.img` with `SHA256SUMS.txt`.
+
 # SuperOS 1.1.0 — Development (M23–M24)
 
 Post-1.0 development. **M23** completes the writable ESP
