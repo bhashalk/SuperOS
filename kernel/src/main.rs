@@ -38,11 +38,11 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
     brand_string, encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet,
-    encode_icmp_echo, encode_ipv4, fault_was_user_access, fault_was_write, find_pci_device,
-    find_usable_region, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
-    memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
-    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
-    parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    encode_icmp_echo, encode_ipv4, encode_udp, fault_was_user_access, fault_was_write,
+    find_pci_device, find_usable_region, huge_1gib_entry, huge_2mib_entry, ioapic_entry,
+    make_idt_entry, memory_map_summary, pack_pixel, page_entry, page_fault_action,
+    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
+    parse_ethernet, parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
     parse_logical_processors, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
     syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice,
     Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FaultAction, HeapArena, HeapStats,
@@ -4656,7 +4656,13 @@ impl NetStack {
                 Ok(n) => n,
                 Err(_) => break,
             };
-            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &payload[..plen]) {
+            let mut udp = [0u8; 1600];
+            let ulen = match encode_udp(self.ip, BROADCAST_IPV4, 68, 67, &payload[..plen], &mut udp)
+            {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &udp[..ulen]) {
                 let _ = writeln!(serial, "M10: DHCP discover tx failed");
                 continue;
             }
@@ -4702,7 +4708,13 @@ impl NetStack {
                 Ok(n) => n,
                 Err(_) => continue,
             };
-            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &payload[..plen]) {
+            let mut udp = [0u8; 1600];
+            let ulen = match encode_udp(self.ip, BROADCAST_IPV4, 68, 67, &payload[..plen], &mut udp)
+            {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &udp[..ulen]) {
                 continue;
             }
             let deadline = tick_deadline(200);
@@ -4870,7 +4882,17 @@ impl NetStack {
                     }
                     break;
                 }
-                TcpState::TimeWait => {}
+                TcpState::TimeWait => {
+                    // Our FIN went out and the peer's FIN has
+                    // been consumed (that's how we got here):
+                    // the graceful close completed; 2MSL
+                    // housekeeping in TimeWait is not needed
+                    // for a one-shot boot exchange.
+                    if close_sent {
+                        succeeded = client.received() == EXPECTED;
+                        break;
+                    }
+                }
             }
         }
         succeeded && client.received() == EXPECTED && !client.reset_seen()
@@ -5004,10 +5026,7 @@ fn network_phase(serial: &mut SerialPort) -> bool {
     let _ = writeln!(
         serial,
         "M10: TCP echo round-trip ok={} ({} bytes in, {} frames out, {} frames in)",
-        tcp_ok,
-        "HELLO from SuperOS M10\\r\\n".len(),
-        stack.nic.tx_frames,
-        stack.nic.rx_frames
+        tcp_ok, 24, stack.nic.tx_frames, stack.nic.rx_frames
     );
 
     let verified = arp_ok && replies >= 1 && tcp_ok;
