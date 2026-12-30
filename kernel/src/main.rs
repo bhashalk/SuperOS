@@ -5102,7 +5102,12 @@ fn graphics_phase(
     // The M06 heap arena is far smaller than that, so a heap
     // Vec here would abort the boot (CI run 52740142246).
     static mut GRAPHICS_BACK: [u32; 1024 * 768] = [0; 1024 * 768];
-    let back = unsafe { &mut (*(core::ptr::addr_of_mut!(GRAPHICS_BACK)))[..(rw * rh) as usize] };
+    let back = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(GRAPHICS_BACK) as *mut u32,
+            (rw * rh) as usize,
+        )
+    };
     let Some(mut fb) = Framebuffer::new(rw, rh, rw, back) else {
         let _ = writeln!(serial, "M11: back buffer geometry failed");
         return false;
