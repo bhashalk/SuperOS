@@ -1884,6 +1884,7 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
         return;
     };
     let total_sectors = target.sector_count();
+    let _ = writeln!(serial, "M17: target disk present sectors={}", total_sectors);
     let mut recovered = false;
     let mut installed = false;
     // Decide the target's fate: valid ESP (leave it), lost
@@ -1895,6 +1896,7 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
             Ok(_) => {
                 recovered = true;
                 let _ = target.flush();
+                let _ = writeln!(serial, "M17: primary GPT repaired from backup");
                 false
             }
             Err(_) => true,
@@ -1989,6 +1991,11 @@ fn install_to_target(
         ESP_TYPE_GUID,
         "SuperOS ESP",
     )?;
+    let _ = writeln!(
+        serial,
+        "M17: target GPT written esp_lba={}",
+        layout.first_usable_lba
+    );
     let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
     let mut writer = Fat32Writer::format(
         target,
@@ -1999,14 +2006,16 @@ fn install_to_target(
     )?;
     writer.mkdir("EFI")?;
     writer.mkdir("EFI/BOOT")?;
+    let _ = writeln!(serial, "M17: target ESP formatted, copying payload");
     copy_esp_file(
+        serial,
         source,
         &mut writer,
         "/EFI/BOOT/BOOTX64.EFI",
         "EFI/BOOT/BOOTX64.EFI",
     )?;
-    copy_esp_file(source, &mut writer, "/SUPEROS.TXT", "SUPEROS.TXT")?;
-    copy_esp_file(source, &mut writer, "/FONT.PSF", "FONT.PSF")?;
+    copy_esp_file(serial, source, &mut writer, "/SUPEROS.TXT", "SUPEROS.TXT")?;
+    copy_esp_file(serial, source, &mut writer, "/FONT.PSF", "FONT.PSF")?;
     writer.finalize()?;
     let _ = writeln!(
         serial,
@@ -2019,28 +2028,24 @@ fn install_to_target(
 /// Stream one file from the source ESP mount into the
 /// target FAT32 volume in sector-buffer-sized chunks, so
 /// arbitrarily large files never need a whole-file RAM
-/// buffer.
+/// buffer. The source is read through a sequential cursor
+/// (opened once): random-access re-opens would re-walk the
+/// directory and FAT chain for every chunk.
 fn copy_esp_file(
+    serial: &mut SerialPort,
     source: &mut VfsMount<AtaBlockDevice>,
     writer: &mut Fat32Writer<AtaBlockDevice>,
     src_path: &str,
     dst_path: &str,
 ) -> Result<(), StorageError> {
-    let total = u64::from(source.lookup(src_path)?.size);
-    let mut offset = 0u64;
+    let mut file = source.open(src_path)?;
+    let total = u64::from(file.size);
     writer.write_file(
         dst_path,
         total,
-        &mut |buf: &mut [u8]| -> Result<usize, StorageError> {
-            if offset >= total {
-                return Ok(0);
-            }
-            let want = core::cmp::min(buf.len() as u64, total - offset) as usize;
-            let n = source.read_at_path(src_path, offset, &mut buf[..want])?;
-            offset += n as u64;
-            Ok(n)
-        },
+        &mut |buf: &mut [u8]| -> Result<usize, StorageError> { source.read(&mut file, buf) },
     )?;
+    let _ = writeln!(serial, "M17: copied {} ({} bytes)", dst_path, total);
     Ok(())
 }
 
