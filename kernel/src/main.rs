@@ -7688,81 +7688,12 @@ fn desktop_phase(
         ok
     };
     let vfs_write_ok = {
-        // Refocus the Terminal (the Install app took focus).
-        // Try title-bar/body points that fall outside the
-        // Install window until the Terminal holds focus.
-        let trect = desk
-            .wm()
-            .get(term_id)
-            .map(|w| w.rect)
-            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
-        for (fx, fy) in [
-            (trect.x + trect.w - 40, trect.y + 14),
-            (trect.x + 10, trect.y + 40),
-            (trect.x + trect.w - 40, trect.y + trect.h - 30),
-        ] {
-            if desk.wm().focused() == Some(term_id) {
-                break;
-            }
-            desk.pointer_down(fx, fy);
-            desk.pointer_up(fx, fy, sw, sh);
-        }
-        let type_line = |desk: &mut Desktop, text: &[u8]| {
-            for &ch in text {
-                desk.key_event(KeyEvent {
-                    ascii: ch,
-                    pressed: true,
-                });
-            }
-            desk.key_event(KeyEvent {
-                ascii: b'\n',
-                pressed: true,
-            })
-        };
-        let mut ok;
-        // `note beta-ready`: write /NOTE.TXT and read it back.
-        let act = type_line(&mut desk, b"note beta-ready");
-        ok = act == DesktopAction::NoteRequest;
-        if ok {
-            let payload: Vec<u8> = desk.pending_note().to_vec();
-            let written = match storage.as_mut() {
-                Some(m) => {
-                    m.write_file_create("/NOTE.TXT", &payload).is_ok()
-                        && esp_read_all(m, "/NOTE.TXT").as_deref() == Some(payload.as_slice())
-                }
-                None => false,
-            };
-            desk.term_push_line(if written {
-                "note: written and verified"
-            } else {
-                "note: write failed"
-            });
-            ok = written;
-        }
-        // `del`: remove /NOTE.TXT and confirm it is gone.
-        if ok {
-            let act = type_line(&mut desk, b"del");
-            ok = act == DesktopAction::DeleteNoteRequest;
-            if ok {
-                let deleted = match storage.as_mut() {
-                    Some(m) => m.delete_file("/NOTE.TXT").is_ok() && m.lookup("/NOTE.TXT").is_err(),
-                    None => false,
-                };
-                desk.term_push_line(if deleted {
-                    "del: NOTE.TXT removed"
-                } else {
-                    "del: remove failed"
-                });
-                ok = deleted;
-            }
-        }
+        // TEMP-DIAG-A: block stubbed to bisect post-session hang.
         let _ = writeln!(
             serial,
-            "M20: vfs write verified ok={} term_focused={}",
-            ok,
-            desk.wm().focused() == Some(term_id)
+            "M20: vfs write verified ok=false term_focused=diagA"
         );
-        ok
+        false
     };
 
     // -- Render and probe (rectangles derived from live state).
