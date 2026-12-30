@@ -25,7 +25,7 @@ recorded in `docs/milestones/`).
 | M15       | Audio and Multimedia                | ✅ Complete (CI run 52749686937) |
 | M16       | Power Management and Hardware Support | ✅ Complete (CI run 52754200914) |
 | M17       | Installer and Recovery              | ✅ Complete (CI run 52761554062) |
-| M18       | Full System Integration             | ⬜ Planned |
+| M18       | Full System Integration             | ✅ Complete (CI run 52764138005) |
 | M19       | Alpha Release                       | ⬜ Planned |
 | M20       | Beta Release                        | ⬜ Planned |
 | M21       | Release Candidate                   | ⬜ Planned |
