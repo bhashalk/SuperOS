@@ -51,6 +51,9 @@ pmode_entry:
     movw %ax, %gs
     movw %ax, %ss
     movl $0x7c08, %esp           # temp stack; %16 == 8 for the sysv64 entry
+    movl %cr4, %eax
+    orl  $0x20, %eax             # CR4.PAE (required before PG with LME)
+    movl %eax, %cr4
     .globl cr3_slot
 cr3_slot:
     movl $0x11111111, %eax       # patched by BSP: page-table physical address

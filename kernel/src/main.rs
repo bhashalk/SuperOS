@@ -1301,8 +1301,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         // Patch offsets come from the trampoline build (see
         // scripts/build-trampoline.sh): the imm32 of `movl $imm32, %eax`
         // (cr3_slot) and of `ljmp $0x18, $imm32` (entry_slot).
-        const CR3_IMM_OFFSET: u64 = 0x5E;
-        const ENTRY_IMM_OFFSET: u64 = 0x7F;
+        const CR3_IMM_OFFSET: u64 = 0x67;
+        const ENTRY_IMM_OFFSET: u64 = 0x88;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 TRAMPOLINE_BIN.as_ptr(),
