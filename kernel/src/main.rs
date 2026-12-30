@@ -3239,7 +3239,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     // M16: capture the ACPI RSDP address from the UEFI
     // configuration table now, while firmware tables are live.
-    capture_acpi_rsdp(st);
+    capture_acpi_rsdp(st, &mut serial);
 
     // Firmware identification (diagnostics only).
     let _ = write!(serial, "firmware: ");
@@ -6094,7 +6094,7 @@ static ACPI_SLP_TYPB: AtomicU32 = AtomicU32::new(0);
 /// ExitBootServices) and stash the RSDP physical address for
 /// later ACPI discovery. The ACPI 2.0 GUID wins; the ACPI 1.0
 /// GUID is the fallback, per the UEFI/ACPI specifications.
-fn capture_acpi_rsdp(st: &SystemTable) {
+fn capture_acpi_rsdp(st: &SystemTable, serial: &mut SerialPort) {
     if st.configuration_table.is_null() {
         return;
     }
@@ -6120,6 +6120,11 @@ fn capture_acpi_rsdp(st: &SystemTable) {
     if rsdp != 0 {
         ACPI_RSDP_ADDR.store(rsdp, Ordering::Relaxed);
     }
+    let _ = writeln!(
+        serial,
+        "M16: acpi cfg raw_n={} cfg={:#x} f20={:#x} f10={:#x} chosen={:#x}",
+        st.number_of_table_entries, st.configuration_table as u64, found20, found10, rsdp
+    );
 }
 
 /// Read-only view of firmware memory inside the identity map
@@ -6233,7 +6238,20 @@ fn power_phase(serial: &mut SerialPort) -> bool {
         return false;
     };
     let Some(rsdp) = parse_rsdp(rsdp_bytes) else {
-        let _ = writeln!(serial, "M16: acpi rsdp parse failed at {:#x}", rsdp_addr);
+        let base = rsdp_addr.saturating_sub(16);
+        match phys_slice(base, 48) {
+            Some(raw) => {
+                let _ = writeln!(
+                    serial,
+                    "M16: acpi rsdp parse failed at {:#x} raw={:02x?}",
+                    rsdp_addr,
+                    &raw[..32]
+                );
+            }
+            None => {
+                let _ = writeln!(serial, "M16: acpi rsdp parse failed at {:#x}", rsdp_addr);
+            }
+        }
         return false;
     };
     let span_len = rsdp.length.min(4096);
