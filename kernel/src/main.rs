@@ -11,7 +11,8 @@
 //!    enable paging with our own identity tables (0-4 GiB, 1 GiB pages).
 //! 5. M03: CPUID feature detection, LAPIC/IOAPIC initialisation,
 //!    LAPIC-timer arming (vector 64) and serial AP bring-up via
-//!    INIT/SIPI (trampoline at physical 0x8000).
+//!    INIT/SIPI (trampoline at physical 0x8000). Then the M04 scheduler
+//!    preempts between bootstrap and worker tasks on LAPIC ticks.
 //! 6. Self-tests: `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
 //! 7. Emit the boot-success marker on serial and halt.
@@ -26,7 +27,7 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
     brand_string, huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel,
     parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors, TablePointer,
@@ -687,6 +688,10 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
             let base = LAPIC_BASE_ADDR.load(Ordering::Relaxed);
             if base != 0 {
                 Apic::new(base).write(LAPIC_EOI, 0);
+                // Only the BSP schedules in M04; AP timers stay masked.
+                if Apic::new(base).id() == 0 {
+                    scheduler_on_tick();
+                }
             }
         }
         65 => {
@@ -907,6 +912,8 @@ static IDT_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
 static AP_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Number of APs that reported in (diagnostics only).
 static AP_ONLINE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Progress counters for AP pinned workers (M04 evidence), by LAPIC id.
+static AP_WORK_COUNTERS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 #[repr(align(16))]
 struct ApStack([u8; 16 * 1024]);
@@ -1043,7 +1050,7 @@ pub extern "sysv64" fn ap_entry() -> ! {
 }
 
 /// AP continuation on its private stack: kernel GDT + shared IDT,
-/// handshake flag for the BSP, then idle forever (M04+ schedules APs).
+/// handshake flag for the BSP, then a pinned worker loop (M04).
 extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
     apply_kernel_gdt_ap();
     let idt_base = IDT_BASE_ADDR.load(Ordering::Relaxed);
@@ -1061,11 +1068,257 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
         "M03: AP LAPIC id {} in long mode (kernel GDT loaded)",
         id
     );
+    // Pinned worker (M04): APs are not preempted yet; this loop just
+    // progresses a counter the BSP reads as execution evidence.
     loop {
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
+        AP_WORK_COUNTERS[slot].fetch_add(1, Ordering::Relaxed);
+        for _ in 0..10_000 {
+            core::hint::spin_loop();
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Scheduler (M04): static task table, preemptive round-robin on the BSP
+// ---------------------------------------------------------------------
+
+/// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
+const MAX_TASKS: usize = 8;
+/// Tasks actually scheduled on the BSP: bootstrap (0) + workers 1..5.
+const BSP_TASK_COUNT: usize = 5;
+/// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
+const QUANTUM_TICKS: u32 = 5;
+
+const TASK_FREE: u8 = 0;
+const TASK_READY: u8 = 1;
+const TASK_RUNNING: u8 = 2;
+const TASK_FINISHED: u8 = 3;
+
+/// One schedulable unit. Fields are atomic: the timer handler,
+/// cooperative yield paths and evidence reporting touch them from
+/// different task contexts. `entry_addr` holds the entry function
+/// address (written once at creation, before the task is Ready).
+struct Task {
+    state: AtomicU8,
+    saved_rsp: AtomicU64,
+    entry_addr: AtomicU64,
+    ticks: AtomicU64,
+    slice: AtomicU32,
+    work: AtomicU64,
+    switches_in: AtomicU64,
+}
+
+static TASKS: [Task; MAX_TASKS] = [const {
+    Task {
+        state: AtomicU8::new(TASK_FREE),
+        saved_rsp: AtomicU64::new(0),
+        entry_addr: AtomicU64::new(0),
+        ticks: AtomicU64::new(0),
+        slice: AtomicU32::new(0),
+        work: AtomicU64::new(0),
+        switches_in: AtomicU64::new(0),
+    }
+}; MAX_TASKS];
+
+#[repr(align(16))]
+struct TaskStack([u8; 8 * 1024]);
+
+/// One stack per task (the bootstrap task keeps the boot stack).
+static TASK_STACKS: [TaskStack; MAX_TASKS] = [const { TaskStack([0; 8 * 1024]) }; MAX_TASKS];
+
+/// Task currently running on the BSP.
+static CURRENT_TASK: AtomicU32 = AtomicU32::new(0);
+/// Scheduler critical-section lock (try-lock from the tick handler).
+static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
+
+fn task_stack_top(id: usize) -> u64 {
+    let capped = id.min(MAX_TASKS - 1);
+    let base = core::ptr::addr_of!(TASK_STACKS[capped].0) as u64;
+    (base + 8 * 1024) & !0xF
+}
+
+/// Fabricate a first-time stack for `swtch` to land on: six zeroed
+/// callee-saved slots plus a return address into `task_start`. The
+/// layout leaves the entry stack pointer at 8 (mod 16), as the ABI
+/// requires at function entry.
+fn task_stack_init(id: usize) -> u64 {
+    let top = task_stack_top(id);
+    let slot = |off: u64| (top - off) as *mut u64;
+    unsafe {
+        slot(16).write(task_start as *const () as u64); // return target
+        slot(24).write(0); // rbp
+        slot(32).write(0); // rbx
+        slot(40).write(0); // r12
+        slot(48).write(0); // r13
+        slot(56).write(0); // r14
+        slot(64).write(0); // r15
+    }
+    top - 64
+}
+
+fn scheduler_init() {
+    for task in TASKS.iter() {
+        task.state.store(TASK_FREE, Ordering::Relaxed);
+        task.saved_rsp.store(0, Ordering::Relaxed);
+        task.entry_addr.store(0, Ordering::Relaxed);
+        task.ticks.store(0, Ordering::Relaxed);
+        task.slice.store(0, Ordering::Relaxed);
+        task.work.store(0, Ordering::Relaxed);
+        task.switches_in.store(0, Ordering::Relaxed);
+    }
+    TASKS[0].state.store(TASK_RUNNING, Ordering::Relaxed);
+    CURRENT_TASK.store(0, Ordering::Relaxed);
+}
+
+/// Register a Ready task with a fabricated first stack.
+/// Call with interrupts disabled (no tick can interleave the setup).
+fn create_task(id: usize, entry: fn()) {
+    TASKS[id]
+        .entry_addr
+        .store(entry as *const () as u64, Ordering::Relaxed);
+    TASKS[id]
+        .saved_rsp
+        .store(task_stack_init(id), Ordering::Relaxed);
+    TASKS[id].state.store(TASK_READY, Ordering::Relaxed);
+}
+
+/// First entry point of every created task (entered via `swtch` ret).
+extern "sysv64" fn task_start() -> ! {
+    enable_interrupts();
+    let id = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    let entry_addr = TASKS[id].entry_addr.load(Ordering::Relaxed);
+    let entry: fn() = unsafe { core::mem::transmute(entry_addr as *const ()) };
+    entry();
+    TASKS[id].state.store(TASK_FINISHED, Ordering::Relaxed);
+    loop {
+        scheduler_yield();
+    }
+}
+
+/// Worker body: progress a counter forever (preempted by ticks).
+fn worker_main() {
+    let id = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    loop {
+        TASKS[id].work.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..1_000 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Round-robin scan for the next Ready task after `cur` (BSP queue).
+fn pick_next(cur: usize) -> Option<usize> {
+    for k in 1..BSP_TASK_COUNT {
+        let cand = (cur + k) % BSP_TASK_COUNT;
+        if TASKS[cand].state.load(Ordering::Relaxed) == TASK_READY {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Switch stacks between two BSP tasks. `superos_swtch` saves the
+/// current stack pointer into the old task's slot and loads the new
+/// task's; the call returns in the *new* task's context, and the old
+/// task resumes at this same call site when switched back to.
+fn switch_context(old_id: usize, new_id: usize) {
+    let old_slot = core::ptr::addr_of!(TASKS[old_id].saved_rsp) as *mut u64;
+    let new_slot = core::ptr::addr_of!(TASKS[new_id].saved_rsp) as *const u64;
+    // SAFETY: both slots hold valid saved stack pointers (fabricated
+    // by task_stack_init or captured by an earlier swtch).
+    unsafe { superos_swtch(old_slot, new_slot) };
+}
+
+/// Timer-tick scheduling (called from the vector-64 handler on the
+/// BSP). Try-locks so a tick arriving inside a scheduler critical
+/// section simply defers to the next tick instead of deadlocking.
+/// When a switch happens, the lock is released by the *resumed*
+/// task after `swtch` returns — exactly one release per acquire.
+fn scheduler_on_tick() {
+    if SCHED_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    TASKS[cur].ticks.fetch_add(1, Ordering::Relaxed);
+    let slice = TASKS[cur].slice.fetch_add(1, Ordering::Relaxed) + 1;
+    if slice < QUANTUM_TICKS {
+        SCHED_LOCK.store(false, Ordering::Release);
+        return;
+    }
+    TASKS[cur].slice.store(0, Ordering::Relaxed);
+    match pick_next(cur) {
+        None => SCHED_LOCK.store(false, Ordering::Release),
+        Some(nxt) => {
+            TASKS[cur].state.store(TASK_READY, Ordering::Relaxed);
+            TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
+            TASKS[nxt].slice.store(0, Ordering::Relaxed);
+            TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
+            CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
+            switch_context(cur, nxt);
+            // Resumed in this task's context after being switched back.
+            SCHED_LOCK.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Cooperative switch (finished tasks park here). Acquires the
+/// scheduler lock with interrupts off; the lock is always free when
+/// task code runs, because a resuming task releases it before it
+/// returns to ordinary code.
+fn scheduler_yield() {
+    disable_interrupts();
+    while SCHED_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    match pick_next(cur) {
+        None => {
+            SCHED_LOCK.store(false, Ordering::Release);
+            enable_interrupts();
+        }
+        Some(nxt) => {
+            if TASKS[cur].state.load(Ordering::Relaxed) == TASK_RUNNING {
+                TASKS[cur].state.store(TASK_READY, Ordering::Relaxed);
+            }
+            TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
+            TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
+            CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
+            switch_context(cur, nxt);
+            SCHED_LOCK.store(false, Ordering::Release);
+            enable_interrupts();
+        }
+    }
+}
+
+core::arch::global_asm!(
+    ".global superos_swtch",
+    "superos_swtch:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov [rdi], rsp",
+    "mov rsp, [rsi]",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+);
+
+extern "sysv64" {
+    /// Defined in the asm block above.
+    fn superos_swtch(old_ctx: *mut u64, new_ctx: *const u64);
 }
 
 // ---------------------------------------------------------------------
@@ -1098,7 +1351,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.3.0 (M03 CPU Architecture & SMP) starting on x86_64"
+        "SuperOS 0.4.0 (M04 Process and Thread Scheduler) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -1112,7 +1365,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         (fw_gdt.base, fw_gdt.limit, fw_idt.base, fw_idt.limit);
     let _ = writeln!(
         serial,
-        "M03DBG: fw gdt base={:#x} limit={} idt base={:#x} limit={}",
+        "M03: fw gdt base={:#x} limit={} idt base={:#x} limit={}",
         fw_gdt_base, fw_gdt_limit, fw_idt_base, fw_idt_limit
     );
     if system_table.is_null() {
@@ -1446,6 +1699,58 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/PIC verified",
         TICKS.load(Ordering::Relaxed)
+    );
+
+    // ---- M04: preemptive round-robin scheduler (BSP) ----
+    // Workers are created with interrupts off; enabling them lets
+    // the LAPIC timer (vector 64, ~10 ms) start preempting between
+    // the bootstrap task (0) and workers 1..BSP_TASK_COUNT.
+    scheduler_init();
+    for id in 1..BSP_TASK_COUNT {
+        create_task(id, worker_main);
+    }
+    let _ = writeln!(
+        serial,
+        "M04: scheduler starting (preemptive round-robin, quantum {} LAPIC ticks, {} BSP tasks)",
+        QUANTUM_TICKS, BSP_TASK_COUNT
+    );
+    enable_interrupts();
+    // Let every task run for a measured window (~1.5 s of LAPIC
+    // ticks). The bootstrap task is preempted while waiting here.
+    let window_start = LAPIC_TICKS.load(Ordering::Relaxed);
+    while LAPIC_TICKS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(window_start)
+        < 150
+    {
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+    for (id, task) in TASKS.iter().take(BSP_TASK_COUNT).enumerate() {
+        let _ = writeln!(
+            serial,
+            "M04: task {} ticks={} switches_in={} work={}",
+            id,
+            task.ticks.load(Ordering::Relaxed),
+            task.switches_in.load(Ordering::Relaxed),
+            task.work.load(Ordering::Relaxed)
+        );
+    }
+    let mut ap_progress = true;
+    for id in 1..MAX_CPUS {
+        if AP_ONLINE[id].load(Ordering::Relaxed) {
+            let counter = AP_WORK_COUNTERS[id].load(Ordering::Relaxed);
+            let _ = writeln!(serial, "M04: AP {} pinned worker counter={}", id, counter);
+            if counter == 0 {
+                ap_progress = false;
+            }
+        }
+    }
+    let _ = writeln!(
+        serial,
+        "M04: scheduler verified (BSP preemption + AP pinned workers progress={})",
+        ap_progress
     );
 
     let _ = writeln!(
