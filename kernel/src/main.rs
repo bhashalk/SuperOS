@@ -1171,10 +1171,33 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
     );
 
+    // Hand the machine over: leave firmware boot services for good.
+    // The map key can go stale if firmware allocates in between, so
+    // re-fetch the map and retry a few times.
+    let mut exited = false;
+    for _ in 0..8 {
+        if let Some((_size, key, _desc)) =
+            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
+        {
+            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
+            if status == EFI_SUCCESS {
+                exited = true;
+                break;
+            }
+        }
+    }
+    if !exited {
+        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
+        hang_forever();
+    }
+    let _ = writeln!(serial, "boot services exited; kernel in control");
+
     // ---- M03: CPUID + LAPIC/IOAPIC init + SMP bring-up ----
-    // Our identity paging is live, so APIC MMIO at its physical
-    // address is directly reachable. The firmware is still in charge
-    // until ExitBootServices below, but APs never call into it.
+    // Runs after ExitBootServices on purpose: while firmware is alive
+    // its MpInitLib resets/manages APs during the exit path, which
+    // destroys APs we already placed in long mode (CI run 52701342059:
+    // AP executing firmware reset stub with IDT base 0). With firmware
+    // gone, APIC MMIO (identity-mapped) and INIT/SIPI are ours alone.
     let leaf0 = cpuid_count(0, 0);
     let max_leaf = leaf0.eax;
     let features = if max_leaf >= 1 {
@@ -1370,27 +1393,6 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             features.has_apic, ext_features.has_long_mode
         );
     }
-
-    // Hand the machine over: leave firmware boot services for good.
-    // The map key can go stale if firmware allocates in between, so
-    // re-fetch the map and retry a few times.
-    let mut exited = false;
-    for _ in 0..8 {
-        if let Some((_size, key, _desc)) =
-            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
-        {
-            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
-            if status == EFI_SUCCESS {
-                exited = true;
-                break;
-            }
-        }
-    }
-    if !exited {
-        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
-        hang_forever();
-    }
-    let _ = writeln!(serial, "boot services exited; kernel in control");
 
     // M02 self-test 1: the IDT/politics exception path. Our #BP handler
     // logs and returns, so execution resumes at the next instruction.

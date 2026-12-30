@@ -71,7 +71,9 @@ fi
 echo "BOOT TEST FAIL: marker not found; serial log follows" >&2
 cat "$LOG" >&2
 if [ -f "$QLOG" ]; then
-  echo "--- qemu interrupt log (tail: v= lines are exceptions/IRQs) ---" >&2
-  tail -n 80 "$QLOG" >&2
+  echo "--- qemu interrupt log: all exception/interrupt events ---" >&2
+  grep -E "v=[0-9a-f]+|Triple fault|check_exception" "$QLOG" >&2 | head -n 60
+  echo "--- qemu interrupt log (tail 40) ---" >&2
+  tail -n 40 "$QLOG" >&2
 fi
 exit 1
