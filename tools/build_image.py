@@ -50,6 +50,20 @@ VOLUME_ID = 0x5355_5052  # "SUPR"
 SUPEROS_TXT = b"SuperOS M08 storage and VFS self-test file.\n" * 32
 
 
+def _font_psf() -> bytes:
+    # M11: wrap the committed built-in glyph table in a PSF2
+    # header so the ESP carries the same font the kernel falls
+    # back to (single source of truth: assets/font16x20.bin).
+    glyphs = (Path(__file__).resolve().parent.parent / "assets" / "font16x20.bin").read_bytes()
+    if len(glyphs) != 95 * 40:
+        raise ValueError(f"font16x20.bin: expected 3800 bytes, got {len(glyphs)}")
+    header = struct.pack("<IIIIIIII", 0x864AB572, 0, 32, 0, 95, 40, 20, 16)
+    return header + glyphs
+
+
+FONT_PSF = _font_psf()
+
+
 def dos_datetime(dt: datetime.datetime) -> tuple[int, int]:
     date = ((dt.year - 1980) << 9) | (dt.month << 5) | dt.day
     time = (dt.hour << 11) | (dt.minute << 5) | (dt.second // 2)
@@ -190,12 +204,14 @@ class Fat32Volume:
         boot_cluster = self.alloc_chain(SECTOR)
         file_cluster = self.alloc_chain(len(efi_payload))
         txt_cluster = self.alloc_chain(len(SUPEROS_TXT))
+        font_cluster = self.alloc_chain(len(FONT_PSF))
         assert root_cluster == 2
 
         root = b"".join(
             [
                 dir_entry(b"SUPEROS    ", 0x08, 0, 0),  # volume label
                 dir_entry(name83("SUPEROS", "TXT"), 0x20, txt_cluster, len(SUPEROS_TXT)),
+                dir_entry(name83("FONT", "PSF"), 0x20, font_cluster, len(FONT_PSF)),
                 dir_entry(name83("EFI"), 0x10, efi_cluster, 0),
             ]
         )
@@ -220,6 +236,7 @@ class Fat32Volume:
         self.write_chain(boot_cluster, boot_dir)
         self.write_chain(file_cluster, efi_payload)
         self.write_chain(txt_cluster, SUPEROS_TXT)
+        self.write_chain(font_cluster, FONT_PSF)
 
         volume = bytearray(self.total_sectors * SECTOR)
         bs = self.boot_sector(hidden_sectors)
@@ -384,6 +401,9 @@ def verify_image(image: bytes, expected_payload: bytes) -> str:
     recovered_txt = chain(txt_cluster)[:txt_size]
     if recovered_txt != SUPEROS_TXT:
         raise ValueError("recovered SUPEROS.TXT does not match the expected content")
+    font_cluster, font_size = find(root_cluster, name83("FONT", "PSF"))
+    if chain(font_cluster)[:font_size] != FONT_PSF:
+        raise ValueError("recovered FONT.PSF does not match the expected content")
     return hashlib.sha256(recovered).hexdigest()
 
 

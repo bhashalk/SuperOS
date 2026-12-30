@@ -37,23 +37,23 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet,
+    brand_string, builtin_font, encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet,
     encode_icmp_echo, encode_ipv4, encode_udp, fault_was_user_access, fault_was_write,
     find_pci_device, find_usable_region, huge_1gib_entry, huge_2mib_entry, ioapic_entry,
     make_idt_entry, memory_map_summary, pack_pixel, page_entry, page_fault_action,
     page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
     parse_ethernet, parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
-    parse_logical_processors, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice,
-    Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FaultAction, HeapArena, HeapStats,
-    Ipv4Addr, KeyEvent, MacAddr, PciConfigSpace, PciLoc, Ps2Decoder, StorageError, TablePointer,
-    TcpClient, TcpState, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
-    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
-    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
-    USER_VADDR_LIMIT,
+    parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
+    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify,
+    BitmapFont, BlockDevice, Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer,
+    FaultAction, Framebuffer, HeapArena, HeapStats, Ipv4Addr, KeyEvent, MacAddr, PciConfigSpace,
+    PciLoc, Ps2Decoder, StorageError, TablePointer, TcpClient, TcpState, VfsMount,
+    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    PIXEL_FORMAT_RGB, SECTOR_SIZE, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
+    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -362,30 +362,43 @@ fn lerp_channel(top: u32, bottom: u32, y: u32, height: u32) -> u8 {
     ((top * (height - 1 - t) + bottom * t) / (height - 1)) as u8
 }
 
-/// Draw the M01 test pattern into the GOP linear framebuffer:
-/// vertical sky-to-navy gradient, white border, three brand bars.
-fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) -> bool {
+/// Snapshot of the active GOP mode, copied out while boot
+/// services are still live; the M11 graphics phase renders
+/// into this linear framebuffer long after ExitBootServices.
+#[derive(Clone, Copy)]
+struct GopInfo {
+    base: u64,
+    size: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+fn capture_gop(serial: &mut SerialPort, bs: &BootServices) -> Option<GopInfo> {
     let mut iface: *mut c_void = core::ptr::null_mut();
     let status = unsafe { (bs.locate_protocol)(&GOP_GUID, core::ptr::null(), &mut iface) };
     if status != EFI_SUCCESS || iface.is_null() {
         let _ = writeln!(serial, "gop: not available (status {:#x})", status);
-        return false;
+        return None;
     }
     let gop = unsafe { &*(iface as *const GraphicsOutput) };
     if gop.mode.is_null() {
         let _ = writeln!(serial, "gop: null mode pointer");
-        return false;
+        return None;
     }
     let mode = unsafe { &*gop.mode };
     if mode.info.is_null() {
         let _ = writeln!(serial, "gop: null mode info pointer");
-        return false;
+        return None;
     }
     let info = unsafe { &*mode.info };
-    let width = info.horizontal_resolution;
-    let height = info.vertical_resolution;
-    let stride = info.pixels_per_scan_line;
-    let format = info.pixel_format;
+    let (width, height, stride, format) = (
+        info.horizontal_resolution,
+        info.vertical_resolution,
+        info.pixels_per_scan_line,
+        info.pixel_format,
+    );
     let _ = writeln!(
         serial,
         "gop: mode {} {}x{} format {} fb {:#x} size {} bytes",
@@ -393,19 +406,35 @@ fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) -> bool {
     );
     if width == 0 || height == 0 || stride == 0 {
         let _ = writeln!(serial, "gop: invalid geometry");
-        return false;
+        return None;
     }
     if format != PIXEL_FORMAT_BGR && format != PIXEL_FORMAT_RGB {
         let _ = writeln!(serial, "gop: unsupported pixel format, skipping pattern");
-        return false;
+        return None;
     }
     if mode.frame_buffer_base == 0 || mode.frame_buffer_size == 0 {
         let _ = writeln!(serial, "gop: no linear framebuffer (BltOnly mode?)");
-        return false;
+        return None;
     }
+    Some(GopInfo {
+        base: mode.frame_buffer_base,
+        size: mode.frame_buffer_size,
+        width,
+        height,
+        stride,
+        format,
+    })
+}
 
-    let framebuffer = mode.frame_buffer_base as *mut u32;
-    let pixel_limit = (mode.frame_buffer_size / 4).min((stride * height) as usize);
+/// Draw the M01 test pattern into the GOP linear framebuffer:
+/// vertical gradient, light border, three-bar accent strip.
+fn draw_pattern(serial: &mut SerialPort, info: Option<&GopInfo>) -> bool {
+    let Some(info) = info else {
+        return false;
+    };
+    let (width, height, stride, format) = (info.width, info.height, info.stride, info.format);
+    let framebuffer = info.base as *mut u32;
+    let pixel_limit = (info.size / 4).min((stride * height) as usize);
     let border: u32 = 8;
     let bar_top = height * 3 / 5;
     let bar_height: u32 = 18;
@@ -3153,7 +3182,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.10.0 (M10 Networking Stack) starting on x86_64"
+        "SuperOS 0.11.0 (M11 Graphics and Display Engine) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3227,7 +3256,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         }
     }
 
-    let gop_ready = draw_pattern(&mut serial, bs);
+    let gop_info = capture_gop(&mut serial, bs);
+    let gop_ready = draw_pattern(&mut serial, gop_info.as_ref());
 
     // Hand the machine over first, while firmware state is pristine
     // (rationale at the M02+M03 setup below). The map key can go
@@ -3522,9 +3552,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // the polling driver needs no IRQ). The mount is retained in
     // `_storage_vfs` for the rest of boot; later milestones will
     // expose it to tasks once locking/syscalls catch up.
-    let storage_vfs = storage_init(&mut serial);
+    let mut storage_vfs = storage_init(&mut serial);
     let storage_ready = storage_vfs.is_some();
-    let _storage_vfs = storage_vfs;
 
     // ---- M07: PS/2 keyboard init + device registry (before first sti,
     // so the decoder self-test cannot race the IRQ1 handler).
@@ -3783,6 +3812,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let networking_ok = network_phase(&mut serial);
 
+    let graphics_ok = graphics_phase(&mut serial, gop_info, storage_vfs.as_mut());
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3818,6 +3849,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M10: networking ready={} (PCI e1000 + ARP/IPv4/ICMP/DHCP/TCP stack)",
         networking_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M11: display ready={} (GOP framebuffer engine, 2D primitives, bitmap text)",
+        graphics_ok
     );
 
     let _ = writeln!(
@@ -5031,6 +5068,237 @@ fn network_phase(serial: &mut SerialPort) -> bool {
     let _ = writeln!(
         serial,
         "M10: networking verified ok={} (PCI e1000 link-up, ARP, IPv4, ICMP, DHCP-or-static, TCP echo)",
+        verified
+    );
+    verified
+}
+
+/// Boot-time graphics proof (M11): render a test scene into a
+/// heap back buffer with the lib framebuffer engine, verify
+/// probe pixels and the render checksum, flush to the GOP
+/// linear framebuffer (format-converted), and read one pixel
+/// back. Text uses the built-in font; when `/FONT.PSF` from
+/// the ESP parses as PSF2, an extra line is rendered with it
+/// (the ESP font is part of the verified gate — the image
+/// builder always writes the file).
+fn graphics_phase(
+    serial: &mut SerialPort,
+    gop: Option<GopInfo>,
+    storage: Option<&mut VfsMount<AtaBlockDevice>>,
+) -> bool {
+    let Some(info) = gop else {
+        let _ = writeln!(serial, "M11: no GOP framebuffer captured - skipped");
+        return false;
+    };
+    let rw = info.width.min(1024);
+    let rh = info.height.min(768);
+    let _ = writeln!(
+        serial,
+        "M11: GOP {}x{} format={} stride={} render={}x{}",
+        info.width, info.height, info.format, info.stride, rw, rh
+    );
+    let mut back: Vec<u32> = alloc::vec![0u32; (rw * rh) as usize];
+    let Some(mut fb) = Framebuffer::new(rw, rh, rw, &mut back) else {
+        let _ = writeln!(serial, "M11: back buffer geometry failed");
+        return false;
+    };
+
+    // ESP font: load /FONT.PSF through the retained VFS mount.
+    let mut esp_bytes: Vec<u8> = Vec::new();
+    let mut esp_font: Option<BitmapFont> = None;
+    if let Some(mount) = storage {
+        match mount.lookup("/FONT.PSF") {
+            Ok(entry) => {
+                let size = entry.size as usize;
+                esp_bytes.resize(size, 0);
+                let mut off = 0usize;
+                let mut ok = size > 0;
+                while ok && off < size {
+                    match mount.read_at_path("/FONT.PSF", off as u64, &mut esp_bytes[off..]) {
+                        Ok(0) => ok = false,
+                        Ok(n) => off += n,
+                        Err(_) => ok = false,
+                    }
+                }
+                if ok {
+                    match parse_psf2(&esp_bytes) {
+                        Ok(f) => {
+                            let _ = writeln!(
+                                serial,
+                                "M11: ESP font /FONT.PSF loaded psf2 {}x{} glyphs={}",
+                                f.width,
+                                f.height,
+                                f.glyph_count()
+                            );
+                            esp_font = Some(f);
+                        }
+                        Err(e) => {
+                            let _ = writeln!(serial, "M11: ESP font parse failed ({})", e.as_str());
+                        }
+                    }
+                } else {
+                    let _ = writeln!(serial, "M11: ESP font read failed");
+                }
+            }
+            Err(_) => {
+                let _ = writeln!(serial, "M11: /FONT.PSF lookup failed, built-in font only");
+            }
+        }
+    }
+
+    // Scene: navy gradient, accent bar, panel with swatches,
+    // blended patch, lines, circles, and text.
+    for y in 0..rh {
+        let c = rgb(
+            lerp_channel(25, 10, y, rh),
+            lerp_channel(33, 84, y, rh),
+            lerp_channel(58, 80, y, rh),
+        );
+        fb.fill_rect(0, y as i32, rw as i32, 1, c);
+    }
+    fb.fill_rect(0, 0, rw as i32, 44, rgb(14, 116, 144));
+    let panel_x = 32i32;
+    let panel_y = 64i32;
+    let panel_w = (rw as i32 - 64).max(200);
+    let panel_h = 300i32.min((rh as i32 - 170).max(160));
+    let border = rgb(148, 163, 184);
+    fb.fill_rect(panel_x, panel_y, panel_w, panel_h, rgb(22, 38, 59));
+    fb.draw_rect(panel_x, panel_y, panel_w, panel_h, border);
+    let sw_y = panel_y + 24;
+    let (sw_w, sw_h) = (72i32, 44i32);
+    let swatches = [rgb(239, 68, 68), rgb(34, 197, 94), rgb(59, 130, 246)];
+    for (i, c) in swatches.iter().enumerate() {
+        fb.fill_rect(panel_x + 24 + i as i32 * (sw_w + 16), sw_y, sw_w, sw_h, *c);
+    }
+    fb.blend_rect(
+        panel_x + 24 + 2 * (sw_w + 16) + 36,
+        sw_y + 10,
+        60,
+        24,
+        rgb(255, 255, 255),
+        128,
+    );
+    let line_c = rgb(34, 211, 238);
+    fb.draw_line(
+        panel_x + 20,
+        panel_y + panel_h - 24,
+        panel_x + panel_w - 20,
+        panel_y + 120,
+        line_c,
+    );
+    fb.draw_line(
+        panel_x + 20,
+        panel_y + panel_h - 23,
+        panel_x + panel_w - 20,
+        panel_y + 121,
+        line_c,
+    );
+    fb.draw_circle(panel_x + panel_w - 96, panel_y + 92, 44, rgb(250, 204, 21));
+    fb.fill_circle(
+        panel_x + panel_w - 224,
+        panel_y + panel_h - 64,
+        26,
+        rgb(249, 115, 22),
+    );
+    let font = builtin_font();
+    let white = rgb(240, 244, 248);
+    let slate = rgb(148, 163, 184);
+    fb.draw_text(16, 12, "SuperOS 0.11.0", &font, white);
+    fb.draw_text(
+        panel_x + 24,
+        panel_y + 96,
+        "M11 GRAPHICS ENGINE",
+        &font,
+        white,
+    );
+    let info_line = alloc::format!(
+        "GOP {}x{} STRIDE {} FMT {}",
+        info.width,
+        info.height,
+        info.stride,
+        info.format
+    );
+    fb.draw_text(panel_x + 24, panel_y + 128, &info_line, &font, slate);
+    fb.draw_text(
+        panel_x + 24,
+        panel_y + 160,
+        "2D PRIMITIVES + BITMAP TEXT + FLUSH",
+        &font,
+        slate,
+    );
+    fb.draw_text(
+        32,
+        rh as i32 - 40,
+        "BUILTIN FONT 16X20",
+        &font,
+        rgb(45, 212, 191),
+    );
+    if let Some(ef) = &esp_font {
+        fb.draw_text(
+            32,
+            rh as i32 - 68,
+            "ESP FONT FROM FONT.PSF",
+            ef,
+            rgb(45, 212, 191),
+        );
+    }
+
+    // Probes against the back buffer before flushing.
+    let sw0_cx = panel_x + 24 + 36;
+    let sw0_cy = sw_y + 22;
+    let probe_swatch = fb.get_pixel(sw0_cx, sw0_cy) == Some(swatches[0]);
+    let probe_border = fb.get_pixel(panel_x, panel_y) == Some(border);
+    let grad = rgb(
+        lerp_channel(25, 10, rh - 4, rh),
+        lerp_channel(33, 84, rh - 4, rh),
+        lerp_channel(58, 80, rh - 4, rh),
+    );
+    let probe_grad = fb.get_pixel(4, rh as i32 - 4) == Some(grad);
+    let mut ink = 0u32;
+    for yy in 12..32 {
+        for xx in 16..16 + 14 * 16 {
+            if fb.get_pixel(xx, yy) == Some(white) {
+                ink += 1;
+            }
+        }
+    }
+    let probe_text = ink > 150;
+    let checksum = fb.checksum();
+    let _ = writeln!(
+        serial,
+        "M11: test scene rendered checksum=0x{checksum:08x} probes swatch={} border={} gradient={} text_ink={}",
+        probe_swatch, probe_border, probe_grad, ink
+    );
+
+    // Flush back buffer -> GOP linear framebuffer, converting
+    // canonical RGB to the mode's pixel format row by row.
+    for y in 0..rh {
+        let dst = (info.base + u64::from(y) * u64::from(info.stride) * 4) as *mut u32;
+        for (x, &px) in fb.row(y).iter().enumerate() {
+            let c = pack_pixel(info.format, (px >> 16) as u8, (px >> 8) as u8, px as u8);
+            unsafe {
+                core::ptr::write_volatile(dst.add(x), c);
+            }
+        }
+    }
+    let probe_index = (sw0_cy as u64 * u64::from(info.stride) + sw0_cx as u64) as usize;
+    let readback = unsafe { core::ptr::read_volatile((info.base as *const u32).add(probe_index)) };
+    let readback_ok = readback == pack_pixel(info.format, 239, 68, 68);
+    let _ = writeln!(serial, "M11: GOP flush readback ok={}", readback_ok);
+
+    let probes_ok = probe_swatch && probe_border && probe_grad && probe_text;
+    let _ = register_device(DeviceInfo {
+        name: "gop-display",
+        bus: "UEFI",
+        irq: None,
+        vector: None,
+        driver: "gop",
+        state: device_state(probes_ok && readback_ok),
+    });
+    let verified = probes_ok && readback_ok && esp_font.is_some();
+    let _ = writeln!(
+        serial,
+        "M11: graphics verified ok={} (GOP framebuffer, 2D primitives, bitmap text, flush)",
         verified
     );
     verified

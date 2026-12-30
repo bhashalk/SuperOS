@@ -74,8 +74,14 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
       # M10+ gate: the networking stack (DHCP/static IPv4, ARP,
       # ICMP, TCP echo round-trip over the e1000) must verify.
       if grep -q "M10: networking verified ok=true" "$LOG"; then
-        echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10 verifications found in serial log"
-        exit 0
+        # M11+ gate: the graphics engine must render + flush.
+        if grep -q "M11: graphics verified ok=true" "$LOG"; then
+          echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11 verifications found in serial log"
+          exit 0
+        fi
+        echo "BOOT TEST FAIL: M08/M09/M10 verified but M11 graphics verification missing" >&2
+        cat "$LOG" >&2
+        exit 1
       fi
       echo "BOOT TEST FAIL: M08/M09 verified but M10 networking verification missing" >&2
       cat "$LOG" >&2

@@ -3225,6 +3225,457 @@ impl TcpClient {
     }
 }
 
+// ---------------------------------------------------------------------
+// Graphics engine (M11) — canonical 0x00RRGGBB framebuffer with
+// clipped 2D primitives, alpha blending, blitting, bitmap-font
+// text rendering (built-in font + PSF2 files from the ESP), and
+// a pixel checksum the boot self-test can verify. The kernel
+// renders into a back buffer here; main.rs flushes it to the
+// GOP linear framebuffer with format conversion.
+// ---------------------------------------------------------------------
+
+/// Canonical pixel: `0x00RRGGBB`.
+pub type GfxColor = u32;
+
+/// Pack RGB channels into a canonical [`GfxColor`].
+pub const fn rgb(r: u8, g: u8, b: u8) -> GfxColor {
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// Graphics failure modes (font parsing, bad geometry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GfxError {
+    Truncated,
+    BadMagic,
+    Unsupported,
+    InvalidDimensions,
+    InvalidArgument,
+}
+
+impl GfxError {
+    /// Stable lowercase name for boot logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GfxError::Truncated => "truncated",
+            GfxError::BadMagic => "bad-magic",
+            GfxError::Unsupported => "unsupported",
+            GfxError::InvalidDimensions => "invalid-dimensions",
+            GfxError::InvalidArgument => "invalid-argument",
+        }
+    }
+}
+
+/// A clipped, stride-aware 2D surface over canonical pixels.
+pub struct Framebuffer<'a> {
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: &'a mut [u32],
+}
+
+impl<'a> Framebuffer<'a> {
+    /// Wrap `pixels`; `stride` is pixels per scanline (>= width).
+    pub fn new(width: u32, height: u32, stride: u32, pixels: &'a mut [u32]) -> Option<Self> {
+        if width == 0 || height == 0 || stride < width {
+            return None;
+        }
+        let needed = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if (pixels.len() as u32) < needed {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            stride,
+            pixels,
+        })
+    }
+
+    /// Visible width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Visible height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Pixels per scanline (including padding).
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    /// One visible row of pixels.
+    pub fn row(&self, y: u32) -> &[u32] {
+        let start = y as usize * self.stride as usize;
+        &self.pixels[start..start + self.width as usize]
+    }
+
+    fn index(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
+            return None;
+        }
+        Some(y as usize * self.stride as usize + x as usize)
+    }
+
+    /// Pixel at `(x, y)`, `None` off-surface.
+    pub fn get_pixel(&self, x: i32, y: i32) -> Option<GfxColor> {
+        self.index(x, y).map(|i| self.pixels[i])
+    }
+
+    /// Set a pixel; off-surface coordinates are ignored.
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: GfxColor) {
+        if let Some(i) = self.index(x, y) {
+            self.pixels[i] = color;
+        }
+    }
+
+    /// Fill the visible area with `color`.
+    pub fn clear(&mut self, color: GfxColor) {
+        for y in 0..self.height as usize {
+            let start = y * self.stride as usize;
+            for px in &mut self.pixels[start..start + self.width as usize] {
+                *px = color;
+            }
+        }
+    }
+
+    /// Blend `src` over the pixel at `(x, y)` with `alpha`
+    /// (0 = keep destination, 255 = replace).
+    pub fn blend_pixel(&mut self, x: i32, y: i32, src: GfxColor, alpha: u8) {
+        if let Some(i) = self.index(x, y) {
+            let dst = self.pixels[i];
+            let a = u32::from(alpha);
+            let mix = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+            let r = mix((src >> 16) & 0xFF, (dst >> 16) & 0xFF);
+            let g = mix((src >> 8) & 0xFF, (dst >> 8) & 0xFF);
+            let b = mix(src & 0xFF, dst & 0xFF);
+            self.pixels[i] = (r << 16) | (g << 8) | b;
+        }
+    }
+
+    /// Filled rectangle, clipped to the surface.
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: GfxColor) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for yy in y0..y1 {
+            let start = yy as usize * self.stride as usize;
+            for px in &mut self.pixels[start + x0 as usize..start + x1 as usize] {
+                *px = color;
+            }
+        }
+    }
+
+    /// Alpha-blended filled rectangle, clipped.
+    pub fn blend_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: GfxColor, alpha: u8) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                self.blend_pixel(xx, yy, color, alpha);
+            }
+        }
+    }
+
+    /// One-pixel outline rectangle, clipped.
+    pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: GfxColor) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y + h - 1, w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x + w - 1, y, 1, h, color);
+    }
+
+    /// Straight line (Bresenham), clipped per pixel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: GfxColor) {
+        let mut x = x0;
+        let mut y = y0;
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set_pixel(x, y, color);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// Midpoint circle outline centred at `(cx, cy)`.
+    pub fn draw_circle(&mut self, cx: i32, cy: i32, r: u32, color: GfxColor) {
+        let r = r as i32;
+        let mut x = r;
+        let mut y = 0i32;
+        let mut err = 1 - r;
+        while x >= y {
+            for (dx, dy) in [
+                (x, y),
+                (y, x),
+                (-y, x),
+                (-x, y),
+                (-x, -y),
+                (-y, -x),
+                (y, -x),
+                (x, -y),
+            ] {
+                self.set_pixel(cx + dx, cy + dy, color);
+            }
+            y += 1;
+            if err < 0 {
+                err += 2 * y + 1;
+            } else {
+                x -= 1;
+                err += 2 * (y - x) + 1;
+            }
+        }
+    }
+
+    fn isqrt(n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let mut x = n;
+        let mut y = (x + 1) / 2;
+        while y < x {
+            x = y;
+            y = (x + n / x) / 2;
+        }
+        x
+    }
+
+    /// Filled circle centred at `(cx, cy)`.
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: u32, color: GfxColor) {
+        let r = r as i32;
+        for dy in -r..=r {
+            let rem = r * r - dy * dy;
+            if rem < 0 {
+                continue;
+            }
+            let dx = Self::isqrt(rem as u32) as i32;
+            self.fill_rect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
+        }
+    }
+
+    /// Copy `src` so its (0,0) lands at `(dx, dy)`, clipped.
+    pub fn blit(&mut self, src: &Framebuffer, dx: i32, dy: i32) {
+        self.blit_impl(src, dx, dy, None);
+    }
+
+    /// Like [`Self::blit`], skipping `key`-coloured pixels.
+    pub fn blit_key(&mut self, src: &Framebuffer, dx: i32, dy: i32, key: GfxColor) {
+        self.blit_impl(src, dx, dy, Some(key));
+    }
+
+    fn blit_impl(&mut self, src: &Framebuffer, dx: i32, dy: i32, key: Option<GfxColor>) {
+        for sy in 0..src.height as i32 {
+            let ty = dy + sy;
+            if ty < 0 || ty >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..src.width as i32 {
+                let tx = dx + sx;
+                if tx < 0 || tx >= self.width as i32 {
+                    continue;
+                }
+                let px = src.pixels[sy as usize * src.stride as usize + sx as usize];
+                if Some(px) == key {
+                    continue;
+                }
+                self.set_pixel(tx, ty, px);
+            }
+        }
+    }
+
+    /// Draw one glyph with its top-left at `(x, y)`.
+    pub fn draw_glyph(&mut self, x: i32, y: i32, glyph: &[u8], font: &BitmapFont, color: GfxColor) {
+        let bpr = font.bytes_per_row();
+        for row in 0..font.height as usize {
+            let Some(bytes) = glyph.get(row * bpr..(row + 1) * bpr) else {
+                break;
+            };
+            for col in 0..font.width as usize {
+                if bytes[col / 8] & (0x80 >> (col % 8)) != 0 {
+                    self.set_pixel(x + col as i32, y + row as i32, color);
+                }
+            }
+        }
+    }
+
+    /// Draw monospace text; returns the x just past the last
+    /// cell. Unsupported bytes render as '?' when available.
+    pub fn draw_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        font: &BitmapFont,
+        color: GfxColor,
+    ) -> i32 {
+        let mut cx = x;
+        for &byte in text.as_bytes() {
+            let glyph = font
+                .glyph(u32::from(byte))
+                .or_else(|| font.glyph(u32::from(b'?')));
+            if let Some(g) = glyph {
+                self.draw_glyph(cx, y, g, font, color);
+            }
+            cx += font.width as i32;
+        }
+        cx
+    }
+
+    /// FNV-1a checksum over the visible pixels (deterministic
+    /// across boots for identical renders).
+    pub fn checksum(&self) -> u32 {
+        let mut hash: u32 = 0x811C_9DC5;
+        for y in 0..self.height as usize {
+            let start = y * self.stride as usize;
+            for &px in &self.pixels[start..start + self.width as usize] {
+                for byte in px.to_le_bytes() {
+                    hash ^= u32::from(byte);
+                    hash = hash.wrapping_mul(0x0100_0193);
+                }
+            }
+        }
+        hash
+    }
+}
+
+/// A monospace bitmap font: row-major glyphs, MSB = leftmost
+/// pixel, `ceil(width/8)` bytes per row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BitmapFont<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub first_codepoint: u32,
+    pub glyphs: &'a [u8],
+}
+
+impl<'a> BitmapFont<'a> {
+    /// Bytes per glyph row.
+    pub fn bytes_per_row(&self) -> usize {
+        ((self.width + 7) / 8) as usize
+    }
+
+    /// Bytes per glyph.
+    pub fn glyph_size(&self) -> usize {
+        self.bytes_per_row() * self.height as usize
+    }
+
+    /// Number of whole glyphs present.
+    pub fn glyph_count(&self) -> usize {
+        let size = self.glyph_size();
+        if size == 0 {
+            0
+        } else {
+            self.glyphs.len() / size
+        }
+    }
+
+    /// Glyph bitmap for `codepoint`, if covered.
+    pub fn glyph(&self, codepoint: u32) -> Option<&'a [u8]> {
+        let idx = codepoint.checked_sub(self.first_codepoint)? as usize;
+        let size = self.glyph_size();
+        if size == 0 {
+            return None;
+        }
+        self.glyphs.get(idx * size..(idx + 1) * size)
+    }
+}
+
+/// Built-in font geometry: 16x20 cells, codepoints 32..127.
+pub const BUILTIN_FONT_WIDTH: u32 = 16;
+pub const BUILTIN_FONT_HEIGHT: u32 = 20;
+
+/// Built-in glyphs (95 x 40 bytes), extracted from DejaVu Sans
+/// Mono at build time by `scripts/make-font.py` — that script's
+/// output is this committed binary, the single source of truth
+/// shared with the ESP PSF2 file. DejaVu fonts are freely
+/// redistributable under their permissive licence.
+pub const BUILTIN_FONT_DATA: &[u8] = include_bytes!("../../assets/font16x20.bin");
+
+/// The always-available fallback font.
+pub fn builtin_font() -> BitmapFont<'static> {
+    BitmapFont {
+        width: BUILTIN_FONT_WIDTH,
+        height: BUILTIN_FONT_HEIGHT,
+        first_codepoint: 32,
+        glyphs: BUILTIN_FONT_DATA,
+    }
+}
+
+/// Parse a PSF2 console font (magic 0x864AB572, version 0).
+pub fn parse_psf2(data: &[u8]) -> Result<BitmapFont<'_>, GfxError> {
+    if data.len() < 32 {
+        return Err(GfxError::Truncated);
+    }
+    let rd = |off: usize| -> u32 {
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+    };
+    if rd(0) != 0x864A_B572 {
+        return Err(GfxError::BadMagic);
+    }
+    if rd(4) != 0 {
+        return Err(GfxError::Unsupported);
+    }
+    let header_size = rd(8) as usize;
+    let glyph_count = rd(16) as usize;
+    let char_size = rd(20) as usize;
+    let height = rd(24);
+    let width = rd(28);
+    if width == 0 || height == 0 || char_size == 0 {
+        return Err(GfxError::InvalidDimensions);
+    }
+    let expect = ((width + 7) / 8) as usize * height as usize;
+    if char_size != expect {
+        return Err(GfxError::InvalidArgument);
+    }
+    if header_size < 32 {
+        return Err(GfxError::InvalidArgument);
+    }
+    let total = header_size
+        .checked_add(
+            glyph_count
+                .checked_mul(char_size)
+                .ok_or(GfxError::InvalidArgument)?,
+        )
+        .ok_or(GfxError::InvalidArgument)?;
+    if total > data.len() {
+        return Err(GfxError::Truncated);
+    }
+    Ok(BitmapFont {
+        width,
+        height,
+        first_codepoint: 0,
+        glyphs: &data[header_size..total],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5088,5 +5539,199 @@ mod tests {
             client2.on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit2),
             Err(NetError::BadChecksum)
         );
+    }
+    // ---------------- M11 graphics ----------------
+
+    #[test]
+    fn framebuffer_geometry_and_clipped_pixels() {
+        let mut px = [0u32; 64];
+        assert!(Framebuffer::new(8, 8, 7, &mut px).is_none()); // stride < width
+        assert!(Framebuffer::new(0, 8, 8, &mut px).is_none());
+        assert!(Framebuffer::new(8, 8, 8, &mut [0u32; 10]).is_none());
+        let mut fb = Framebuffer::new(8, 8, 8, &mut px).unwrap();
+        fb.set_pixel(2, 3, 0xAABBCC);
+        fb.set_pixel(-1, 0, 0xFF0000); // ignored
+        fb.set_pixel(8, 8, 0xFF0000); // ignored
+        assert_eq!(fb.get_pixel(2, 3), Some(0xAABBCC));
+        assert_eq!(fb.get_pixel(-5, 9), None);
+        fb.clear(0x112233);
+        assert_eq!(fb.get_pixel(7, 7), Some(0x112233));
+        assert_eq!(fb.row(0).len(), 8);
+    }
+
+    #[test]
+    fn fill_rect_clips_negative_and_overflow() {
+        let mut px = [0u32; 64];
+        let mut fb = Framebuffer::new(8, 8, 8, &mut px).unwrap();
+        fb.fill_rect(-2, -2, 5, 5, 0xFF0000); // covers (0..3, 0..3)
+        assert_eq!(fb.get_pixel(0, 0), Some(0xFF0000));
+        assert_eq!(fb.get_pixel(2, 2), Some(0xFF0000));
+        assert_eq!(fb.get_pixel(3, 0), Some(0));
+        assert_eq!(fb.get_pixel(0, 3), Some(0));
+        fb.fill_rect(6, 6, 10, 10, 0x00FF00); // covers (6..8, 6..8)
+        assert_eq!(fb.get_pixel(7, 7), Some(0x00FF00));
+        fb.fill_rect(0, 0, 0, 4, 0xFFFFFF); // zero width: no-op
+        fb.fill_rect(0, 0, -3, 4, 0xFFFFFF); // negative width: no-op
+        assert_eq!(fb.get_pixel(0, 0), Some(0xFF0000));
+    }
+
+    #[test]
+    fn draw_rect_outline_only_touches_border() {
+        let mut px = [0u32; 100];
+        let mut fb = Framebuffer::new(10, 10, 10, &mut px).unwrap();
+        fb.draw_rect(2, 2, 5, 4, 0x00FF00);
+        assert_eq!(fb.get_pixel(2, 2), Some(0x00FF00));
+        assert_eq!(fb.get_pixel(6, 5), Some(0x00FF00));
+        assert_eq!(fb.get_pixel(4, 2), Some(0x00FF00));
+        assert_eq!(fb.get_pixel(3, 3), Some(0)); // interior untouched
+    }
+
+    #[test]
+    fn blend_pixel_alpha_endpoints_and_midpoint() {
+        let mut px = [0xFFFFFFu32; 4];
+        let mut fb = Framebuffer::new(2, 2, 2, &mut px).unwrap();
+        fb.blend_pixel(0, 0, 0x000000, 0);
+        assert_eq!(fb.get_pixel(0, 0), Some(0xFFFFFF));
+        fb.blend_pixel(1, 0, 0x000000, 255);
+        assert_eq!(fb.get_pixel(1, 0), Some(0x000000));
+        fb.blend_pixel(0, 1, 0x000000, 128);
+        assert_eq!(fb.get_pixel(0, 1), Some(0x7F7F7F));
+        fb.blend_pixel(1, 1, 0xFF0000, 128);
+        assert_eq!(fb.get_pixel(1, 1), Some(0xFF7F7F));
+    }
+
+    #[test]
+    fn draw_line_horizontal_vertical_diagonal() {
+        let mut px = [0u32; 100];
+        let mut fb = Framebuffer::new(10, 10, 10, &mut px).unwrap();
+        fb.draw_line(0, 0, 9, 0, 1);
+        fb.draw_line(0, 9, 0, 2, 2);
+        fb.draw_line(2, 2, 5, 5, 3);
+        assert_eq!(fb.get_pixel(9, 0), Some(1));
+        assert_eq!(fb.get_pixel(5, 0), Some(1));
+        assert_eq!(fb.get_pixel(0, 5), Some(2));
+        assert_eq!(fb.get_pixel(3, 3), Some(3));
+        assert_eq!(fb.get_pixel(5, 5), Some(3));
+        assert_eq!(fb.get_pixel(4, 5), Some(0)); // off the diagonal
+    }
+
+    #[test]
+    fn circles_outline_and_filled() {
+        let mut px = [0u32; 121];
+        let mut fb = Framebuffer::new(11, 11, 11, &mut px).unwrap();
+        fb.draw_circle(5, 5, 4, 0xFF0000);
+        assert_eq!(fb.get_pixel(9, 5), Some(0xFF0000));
+        assert_eq!(fb.get_pixel(1, 5), Some(0xFF0000));
+        assert_eq!(fb.get_pixel(5, 5), Some(0)); // centre hollow
+        fb.fill_circle(5, 5, 2, 0x00FF00);
+        assert_eq!(fb.get_pixel(5, 5), Some(0x00FF00));
+        assert_eq!(fb.get_pixel(7, 5), Some(0x00FF00));
+        assert_eq!(fb.get_pixel(8, 5), Some(0)); // outside fill radius
+    }
+
+    #[test]
+    fn blit_with_clipping_and_color_key() {
+        let mut src_px = [0xAA0000u32; 4];
+        src_px[1] = 0x00FF00; // key pixel
+        src_px[2] = 0x0000AA;
+        let src = Framebuffer::new(2, 2, 2, &mut src_px).unwrap();
+        let mut dst_px = [0u32; 64];
+        let mut dst = Framebuffer::new(8, 8, 8, &mut dst_px).unwrap();
+        dst.blit(&src, 3, 3);
+        assert_eq!(dst.get_pixel(3, 3), Some(0xAA0000));
+        assert_eq!(dst.get_pixel(4, 4), Some(0xAA0000));
+        dst.clear(0);
+        dst.blit_key(&src, 0, 0, 0x00FF00);
+        assert_eq!(dst.get_pixel(1, 0), Some(0)); // key skipped
+        assert_eq!(dst.get_pixel(0, 1), Some(0x0000AA));
+        dst.blit(&src, -1, -1); // clipped: only (0,0) from src(1,1)
+        assert_eq!(dst.get_pixel(0, 0), Some(0xAA0000));
+    }
+
+    fn count_color(fb: &Framebuffer, color: u32, x0: i32, y0: i32, w: i32, h: i32) -> usize {
+        let mut n = 0;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                if fb.get_pixel(x, y) == Some(color) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn builtin_font_metrics_and_text_rendering() {
+        let font = builtin_font();
+        assert_eq!(font.width, 16);
+        assert_eq!(font.height, 20);
+        assert_eq!(font.glyph_count(), 95);
+        assert_eq!(font.glyph_size(), 40);
+        assert!(font.glyph(u32::from(b'A')).is_some());
+        assert!(font.glyph(31).is_none());
+        assert!(font.glyph(127).is_none());
+
+        let mut px = [0u32; 64 * 24];
+        let mut fb = Framebuffer::new(64, 24, 64, &mut px).unwrap();
+        let next = fb.draw_text(0, 0, "A", &font, 0xFFFFFF);
+        assert_eq!(next, 16);
+        assert!(count_color(&fb, 0xFFFFFF, 0, 0, 16, 20) > 20);
+        fb.clear(0);
+        fb.draw_text(0, 0, " ", &font, 0xFFFFFF);
+        assert_eq!(count_color(&fb, 0xFFFFFF, 0, 0, 16, 20), 0);
+        // Unsupported byte renders as '?'.
+        fb.draw_text(0, 0, "\u{1}", &font, 0xFFFFFF);
+        let qmark = count_color(&fb, 0xFFFFFF, 0, 0, 16, 20);
+        fb.clear(0);
+        fb.draw_text(0, 0, "?", &font, 0xFFFFFF);
+        assert_eq!(qmark, count_color(&fb, 0xFFFFFF, 0, 0, 16, 20));
+        assert!(qmark > 0);
+    }
+
+    #[test]
+    fn psf2_parse_roundtrip_and_rejects() {
+        let mut data = [0u8; 32 + 128 * 8];
+        let put = |d: &mut [u8], off: usize, v: u32| {
+            d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut data, 0, 0x864A_B572);
+        put(&mut data, 4, 0);
+        put(&mut data, 8, 32);
+        put(&mut data, 16, 128);
+        put(&mut data, 20, 8);
+        put(&mut data, 24, 8);
+        put(&mut data, 28, 8);
+        for b in &mut data[32 + 65 * 8..32 + 66 * 8] {
+            *b = 0xFF;
+        }
+        let font = parse_psf2(&data).unwrap();
+        assert_eq!((font.width, font.height), (8, 8));
+        assert_eq!(font.first_codepoint, 0);
+        assert_eq!(font.glyph_count(), 128);
+        assert_eq!(font.glyph(65), Some(&[0xFFu8; 8][..]));
+        assert!(font.glyph(200).is_none());
+
+        let mut bad = data;
+        bad[0] = 0;
+        assert_eq!(parse_psf2(&bad), Err(GfxError::BadMagic));
+        assert_eq!(parse_psf2(&data[..40]), Err(GfxError::Truncated));
+        let mut v1 = data;
+        v1[4] = 1;
+        assert_eq!(parse_psf2(&v1), Err(GfxError::Unsupported));
+        let mut cs = data;
+        cs[20] = 9; // charsize != ceil(8/8)*8
+        assert_eq!(parse_psf2(&cs), Err(GfxError::InvalidArgument));
+    }
+
+    #[test]
+    fn checksum_deterministic_and_sensitive() {
+        let mut a = [0u32; 16];
+        let mut b = [0u32; 16];
+        let fa = Framebuffer::new(4, 4, 4, &mut a).unwrap();
+        let fb = Framebuffer::new(4, 4, 4, &mut b).unwrap();
+        assert_eq!(fa.checksum(), fb.checksum());
+        b[5] = 0xFF0000;
+        let fb2 = Framebuffer::new(4, 4, 4, &mut b).unwrap();
+        assert_ne!(fa.checksum(), fb2.checksum());
     }
 }
