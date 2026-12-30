@@ -64,8 +64,15 @@ rc=$?
 echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
 
 if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
-  echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK found in serial log"
-  exit 0
+  # M08+ gate: the boot marker alone is not enough — the ATA/GPT/
+  # FAT32/VFS self-test must also have verified against the ESP.
+  if grep -q "M08: storage+vfs verified ok=true" "$LOG"; then
+    echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08 storage/VFS verification found in serial log"
+    exit 0
+  fi
+  echo "BOOT TEST FAIL: SUPEROS_BOOT_OK found but M08 storage/VFS verification missing" >&2
+  cat "$LOG" >&2
+  exit 1
 fi
 
 echo "BOOT TEST FAIL: marker not found; serial log follows" >&2

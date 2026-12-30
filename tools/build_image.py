@@ -44,6 +44,10 @@ ESP_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 DISK_GUID = uuid.uuid5(uuid.NAMESPACE_URL, "https://superos.dev/disk/v1")
 PART_GUID = uuid.uuid5(uuid.NAMESPACE_URL, "https://superos.dev/esp/v1")
 VOLUME_ID = 0x5355_5052  # "SUPR"
+# M08 kernel self-test file at the volume root: 32 repetitions of
+# a 44-byte phrase (1408 bytes, three 512-byte clusters). The
+# kernel recomputes the same pattern and compares byte-for-byte.
+SUPEROS_TXT = b"SuperOS M08 storage and VFS self-test file.\n" * 32
 
 
 def dos_datetime(dt: datetime.datetime) -> tuple[int, int]:
@@ -185,11 +189,13 @@ class Fat32Volume:
         efi_cluster = self.alloc_chain(SECTOR)
         boot_cluster = self.alloc_chain(SECTOR)
         file_cluster = self.alloc_chain(len(efi_payload))
+        txt_cluster = self.alloc_chain(len(SUPEROS_TXT))
         assert root_cluster == 2
 
         root = b"".join(
             [
                 dir_entry(b"SUPEROS    ", 0x08, 0, 0),  # volume label
+                dir_entry(name83("SUPEROS", "TXT"), 0x20, txt_cluster, len(SUPEROS_TXT)),
                 dir_entry(name83("EFI"), 0x10, efi_cluster, 0),
             ]
         )
@@ -213,6 +219,7 @@ class Fat32Volume:
         )
         self.write_chain(boot_cluster, boot_dir)
         self.write_chain(file_cluster, efi_payload)
+        self.write_chain(txt_cluster, SUPEROS_TXT)
 
         volume = bytearray(self.total_sectors * SECTOR)
         bs = self.boot_sector(hidden_sectors)
@@ -373,6 +380,10 @@ def verify_image(image: bytes, expected_payload: bytes) -> str:
     recovered = chain(file_cluster)[:file_size]
     if recovered != expected_payload:
         raise ValueError("recovered BOOTX64.EFI does not match the source payload")
+    txt_cluster, txt_size = find(root_cluster, name83("SUPEROS", "TXT"))
+    recovered_txt = chain(txt_cluster)[:txt_size]
+    if recovered_txt != SUPEROS_TXT:
+        raise ValueError("recovered SUPEROS.TXT does not match the expected content")
     return hashlib.sha256(recovered).hexdigest()
 
 

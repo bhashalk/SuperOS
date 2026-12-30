@@ -982,6 +982,1047 @@ pub fn brand_string(leaves: [[u32; 4]; 3]) -> [u8; 48] {
     brand
 }
 
+// ---------------------------------------------------------------------
+// Storage and VFS (M08) — block-device abstraction, GPT partition
+// discovery, ATA IDENTIFY parsing, and a read-oriented FAT32/VFS
+// implementation. All type/CRC/chain logic lives here so it can be
+// tested on the host against in-memory disk images; the kernel
+// binary supplies the only hardware driver (ATA PIO in main.rs).
+// ---------------------------------------------------------------------
+
+/// Sector size in bytes. The M08 FAT32 driver supports the
+/// ubiquitous 512-byte sector (the ATA PIO driver's unit and the
+/// image builder's choice); other BPB sector sizes are rejected
+/// at mount time rather than handled half-way.
+pub const SECTOR_SIZE: usize = 512;
+
+/// Failure modes shared by the block layer, GPT/FAT32 parsing and
+/// the VFS operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    /// The underlying block device reported an I/O error or the
+    /// device timed out / was absent.
+    Io,
+    /// A request was malformed (empty buffer, non-sector-multiple
+    /// length, invalid partition range, bad path component).
+    InvalidArgument,
+    /// A requested LBA range lies outside the device/partition.
+    OutOfRange,
+    /// GPT header signature is not "EFI PART".
+    BadGptSignature,
+    /// GPT header fields are inconsistent (sizes, LBA bounds).
+    BadGptHeader,
+    /// GPT header or entries CRC32 mismatch.
+    BadGptCrc,
+    /// No partition carries the ESP type GUID.
+    NoEspPartition,
+    /// FAT boot sector is structurally invalid.
+    BadBootSector,
+    /// The volume is not FAT32 (cluster count, root-entry count
+    /// or FAT-size encoding says otherwise).
+    NotFat32,
+    /// BPB sector size is not the supported 512 bytes.
+    UnsupportedSectorSize,
+    /// A cluster number fell outside the volume's data region.
+    ClusterOutOfRange,
+    /// A FAT chain is broken, cyclic beyond the cluster count,
+    /// or ends before the directory/file size is satisfied.
+    BadClusterChain,
+    /// A path component or file does not exist.
+    NotFound,
+    /// A component expected to be a directory is a file.
+    NotDirectory,
+    /// A file content read was attempted on a directory.
+    IsDirectory,
+}
+
+impl StorageError {
+    /// Stable lowercase name for boot logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageError::Io => "io",
+            StorageError::InvalidArgument => "invalid-argument",
+            StorageError::OutOfRange => "out-of-range",
+            StorageError::BadGptSignature => "bad-gpt-signature",
+            StorageError::BadGptHeader => "bad-gpt-header",
+            StorageError::BadGptCrc => "bad-gpt-crc",
+            StorageError::NoEspPartition => "no-esp-partition",
+            StorageError::BadBootSector => "bad-boot-sector",
+            StorageError::NotFat32 => "not-fat32",
+            StorageError::UnsupportedSectorSize => "unsupported-sector-size",
+            StorageError::ClusterOutOfRange => "cluster-out-of-range",
+            StorageError::BadClusterChain => "bad-cluster-chain",
+            StorageError::NotFound => "not-found",
+            StorageError::NotDirectory => "not-directory",
+            StorageError::IsDirectory => "is-directory",
+        }
+    }
+}
+
+/// A 512-byte-sector random-access block device.
+/// Implementations must reject destinations whose length is not
+/// a whole number of sectors.
+pub trait BlockDevice {
+    /// Total addressable sectors.
+    fn sector_count(&self) -> u64;
+    /// Read `dest.len() / 512` sectors starting at `lba` into
+    /// `dest` (little-endian sector bytes).
+    fn read_sectors(&self, lba: u64, dest: &mut [u8]) -> Result<(), StorageError>;
+    /// Read exactly one sector into `dest`.
+    fn read_sector(&self, lba: u64, dest: &mut [u8; SECTOR_SIZE]) -> Result<(), StorageError> {
+        self.read_sectors(lba, dest)
+    }
+}
+
+/// Block device over a contiguous in-memory image. Used by the
+/// host tests and handy for a future RAM-disk fallback.
+pub struct SliceBlockDevice<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> SliceBlockDevice<'a> {
+    /// Wrap `data`; a trailing partial sector is unreachable.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+}
+
+impl BlockDevice for SliceBlockDevice<'_> {
+    fn sector_count(&self) -> u64 {
+        (self.data.len() / SECTOR_SIZE) as u64
+    }
+
+    fn read_sectors(&self, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+        if dest.is_empty() || dest.len() % SECTOR_SIZE != 0 {
+            return Err(StorageError::InvalidArgument);
+        }
+        let start = lba
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or(StorageError::OutOfRange)? as usize;
+        let end = start
+            .checked_add(dest.len())
+            .ok_or(StorageError::OutOfRange)?;
+        if end > self.data.len() {
+            return Err(StorageError::OutOfRange);
+        }
+        dest.copy_from_slice(&self.data[start..end]);
+        Ok(())
+    }
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([buf[offset], buf[offset + 1]])
+}
+
+/// IEEE CRC-32 (`0xEDB88320`, reflected) with incremental
+/// updates, as used by both GPT header/entries CRCs and the
+/// boot-time file-content checksums.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    /// Start a fresh checksum.
+    pub const fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    /// Fold `data` into the running checksum.
+    pub fn update(&mut self, data: &[u8]) {
+        let mut state = self.state;
+        for &byte in data {
+            state ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (state & 1).wrapping_neg();
+                state = (state >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        self.state = state;
+    }
+
+    /// Final checksum value (post-conditioned).
+    pub fn finish(self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One-shot CRC-32 of `data`.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finish()
+}
+
+/// A contiguous GPT partition range (inclusive LBAs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GptPartition {
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+impl GptPartition {
+    /// Number of sectors in the partition.
+    pub fn sector_count(self) -> u64 {
+        self.last_lba - self.first_lba + 1
+    }
+}
+
+/// EFI System Partition type GUID
+/// `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` in on-disk
+/// (little-endian field) byte order.
+pub const ESP_TYPE_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBC, 0xEB, 0x00, 0xA0, 0xC9, 0x3E, 0xC6, 0x3B,
+];
+
+const GPT_HEADER_LBA: u64 = 1;
+const GPT_MIN_HEADER_SIZE: usize = 92;
+
+/// Locate the first EFI System Partition on a GPT disk.
+///
+/// Reads and CRC-verifies the primary header (LBA 1) and the
+/// partition-entry array, then returns the first entry whose
+/// type GUID is the ESP GUID. Entry sizes above 512 bytes are
+/// rejected (the spec allows up to 4 KiB; our images use 128).
+pub fn find_esp_partition<D: BlockDevice>(dev: &D) -> Result<GptPartition, StorageError> {
+    if dev.sector_count() <= GPT_HEADER_LBA {
+        return Err(StorageError::OutOfRange);
+    }
+    let mut buf = [0u8; SECTOR_SIZE];
+    dev.read_sector(GPT_HEADER_LBA, &mut buf)?;
+    if &buf[0..8] != b"EFI PART" {
+        return Err(StorageError::BadGptSignature);
+    }
+    let header_size = read_u32_le(&buf, 12) as usize;
+    if !(GPT_MIN_HEADER_SIZE..=SECTOR_SIZE).contains(&header_size) {
+        return Err(StorageError::BadGptHeader);
+    }
+    let stored_header_crc = read_u32_le(&buf, 16);
+    buf[16..20].copy_from_slice(&0u32.to_le_bytes());
+    if crc32(&buf[..header_size]) != stored_header_crc {
+        return Err(StorageError::BadGptCrc);
+    }
+    if read_u64_le(&buf, 24) != GPT_HEADER_LBA {
+        return Err(StorageError::BadGptHeader);
+    }
+    let entries_lba = read_u64_le(&buf, 72);
+    let num_entries = u64::from(read_u32_le(&buf, 80));
+    let entry_size = read_u32_le(&buf, 84) as usize;
+    let stored_entries_crc = read_u32_le(&buf, 88);
+    if num_entries == 0
+        || num_entries > 4096
+        || !(128..=SECTOR_SIZE).contains(&entry_size)
+        || !entry_size.is_power_of_two()
+        || entries_lba == 0
+        || entries_lba >= dev.sector_count()
+    {
+        return Err(StorageError::BadGptHeader);
+    }
+    let total_bytes = num_entries * entry_size as u64;
+    let entries_sectors = total_bytes.div_ceil(SECTOR_SIZE as u64);
+    if entries_lba + entries_sectors > dev.sector_count() {
+        return Err(StorageError::BadGptHeader);
+    }
+    // Entries CRC, streamed sector by sector (no big buffer).
+    let mut entries_crc = Crc32::new();
+    let mut remaining = total_bytes;
+    let mut lba = entries_lba;
+    while remaining > 0 {
+        dev.read_sector(lba, &mut buf)?;
+        let take = core::cmp::min(remaining, SECTOR_SIZE as u64) as usize;
+        entries_crc.update(&buf[..take]);
+        remaining -= take as u64;
+        lba += 1;
+    }
+    if entries_crc.finish() != stored_entries_crc {
+        return Err(StorageError::BadGptCrc);
+    }
+    // Scan entries. Entries never straddle a sector here because
+    // the entry size is a power of two dividing 512.
+    for index in 0..num_entries {
+        let offset = index * entry_size as u64;
+        dev.read_sector(entries_lba + offset / SECTOR_SIZE as u64, &mut buf)?;
+        let within = (offset % SECTOR_SIZE as u64) as usize;
+        let entry = &buf[within..within + entry_size];
+        if entry[0..16] == ESP_TYPE_GUID {
+            let first_lba = read_u64_le(entry, 32);
+            let last_lba = read_u64_le(entry, 40);
+            if first_lba > last_lba || last_lba >= dev.sector_count() {
+                return Err(StorageError::BadGptHeader);
+            }
+            return Ok(GptPartition {
+                first_lba,
+                last_lba,
+            });
+        }
+    }
+    Err(StorageError::NoEspPartition)
+}
+
+/// Decoded ATA `IDENTIFY DRIVE` fields the storage stack uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtaIdentify {
+    /// Model string, byte-swapped out of the identify words and
+    /// right-trimmed; `model_len` is its meaningful length.
+    pub model: [u8; 40],
+    pub model_len: usize,
+    /// Total user-addressable sectors, LBA28 view (words 60-61).
+    pub sectors_28: u32,
+    /// Total user-addressable sectors, LBA48 view (words 100-103).
+    pub sectors_48: u64,
+    /// Word 83 bit 10: 48-bit address feature supported.
+    pub lba48_supported: bool,
+}
+
+impl AtaIdentify {
+    /// Model string as text (empty if not valid UTF-8/ASCII).
+    pub fn model_str(&self) -> &str {
+        core::str::from_utf8(&self.model[..self.model_len]).unwrap_or("")
+    }
+
+    /// Best available total-sectors figure: LBA28 when nonzero,
+    /// else the LBA48 count when that feature is present.
+    pub fn total_sectors(&self) -> u64 {
+        if self.sectors_28 > 0 {
+            u64::from(self.sectors_28)
+        } else if self.lba48_supported {
+            self.sectors_48
+        } else {
+            0
+        }
+    }
+}
+
+/// Decode a raw 256-word ATA IDENTIFY block.
+pub fn parse_ata_identify(words: &[u16; 256]) -> AtaIdentify {
+    let mut model = [0u8; 40];
+    for (i, slot) in model.iter_mut().enumerate() {
+        let word = words[27 + i / 2];
+        *slot = if i % 2 == 0 {
+            (word >> 8) as u8
+        } else {
+            word as u8
+        };
+    }
+    let mut model_len = model.len();
+    while model_len > 0 && (model[model_len - 1] == b' ' || model[model_len - 1] == 0) {
+        model_len -= 1;
+    }
+    AtaIdentify {
+        model,
+        model_len,
+        sectors_28: u32::from(words[60]) | (u32::from(words[61]) << 16),
+        sectors_48: u64::from(words[100])
+            | (u64::from(words[101]) << 16)
+            | (u64::from(words[102]) << 32)
+            | (u64::from(words[103]) << 48),
+        lba48_supported: words[83] & 0x0400 != 0,
+    }
+}
+
+/// Directory attribute: volume-label entry.
+pub const FAT_ATTR_VOLUME_ID: u8 = 0x08;
+/// Directory attribute: subdirectory.
+pub const FAT_ATTR_DIRECTORY: u8 = 0x10;
+/// Directory attribute: long-file-name entry (skipped by M08,
+/// which speaks 8.3 names only).
+pub const FAT_ATTR_LFN: u8 = 0x0F;
+
+const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
+const FAT32_BAD_CLUSTER: u32 = 0x0FFF_FFF7;
+const FAT_ENTRY_MASK: u32 = 0x0FFF_FFFF;
+const DIR_ENTRY_SIZE: usize = 32;
+const DIR_FIRST_END: u8 = 0x00;
+const DIR_FIRST_DELETED: u8 = 0xE5;
+
+/// One parsed FAT directory entry (8.3 names only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    /// Display name (`BOOTX64.EFI`), NUL/space padded past
+    /// `name_len`.
+    pub name: [u8; 12],
+    pub name_len: usize,
+    pub attr: u8,
+    pub first_cluster: u32,
+    pub size: u32,
+}
+
+impl DirEntryInfo {
+    /// True for subdirectories (including `.`/`..`).
+    pub fn is_directory(&self) -> bool {
+        self.attr & FAT_ATTR_DIRECTORY != 0
+    }
+
+    /// Display name as text.
+    pub fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+    }
+}
+
+/// Format a raw 11-byte 8.3 name into display form
+/// (`name_buf` holds up to 12 bytes: 8 + dot + 3).
+fn format_name83(raw: &[u8; 11]) -> ([u8; 12], usize) {
+    let mut out = [0u8; 12];
+    let mut base_end = 8;
+    while base_end > 0 && raw[base_end - 1] == b' ' {
+        base_end -= 1;
+    }
+    let mut ext_end = 11;
+    while ext_end > 8 && raw[ext_end - 1] == b' ' {
+        ext_end -= 1;
+    }
+    out[..base_end].copy_from_slice(&raw[..base_end]);
+    let mut len = base_end;
+    if ext_end > 8 {
+        out[len] = b'.';
+        len += 1;
+        let ext_len = ext_end - 8;
+        out[len..len + ext_len].copy_from_slice(&raw[8..ext_end]);
+        len += ext_len;
+    }
+    (out, len)
+}
+
+/// Convert one path component to its raw 11-byte 8.3 encoding.
+/// Names are matched case-insensitively by upper-casing; the
+/// base must be 1..=8 chars and the extension 0..=3 chars from
+/// `[A-Za-z0-9_-]`. `.` and `..` map to the dot entries the
+/// formatter writes into every subdirectory.
+pub fn name83_from_component(component: &str) -> Result<[u8; 11], StorageError> {
+    let mut out = [b' '; 11];
+    if component == "." {
+        out[0] = b'.';
+        return Ok(out);
+    }
+    if component == ".." {
+        out[0] = b'.';
+        out[1] = b'.';
+        return Ok(out);
+    }
+    if component.is_empty() {
+        return Err(StorageError::InvalidArgument);
+    }
+    let (base, ext) = match component.split_once('.') {
+        Some((base, ext)) => {
+            if ext.contains('.') {
+                return Err(StorageError::InvalidArgument);
+            }
+            (base, ext)
+        }
+        None => (component, ""),
+    };
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return Err(StorageError::InvalidArgument);
+    }
+    for (slot, &byte) in out.iter_mut().take(8).zip(base.as_bytes()) {
+        *slot = upper_name_byte(byte)?;
+    }
+    for (slot, &byte) in out[8..].iter_mut().zip(ext.as_bytes()) {
+        *slot = upper_name_byte(byte)?;
+    }
+    Ok(out)
+}
+
+fn upper_name_byte(byte: u8) -> Result<u8, StorageError> {
+    match byte {
+        b'a'..=b'z' => Ok(byte - b'a' + b'A'),
+        b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => Ok(byte),
+        _ => Err(StorageError::InvalidArgument),
+    }
+}
+
+/// Parse one 32-byte directory entry slice into `DirEntryInfo`.
+fn parse_dir_entry(raw: &[u8]) -> DirEntryInfo {
+    let mut raw_name = [b' '; 11];
+    raw_name.copy_from_slice(&raw[0..11]);
+    let (name, name_len) = format_name83(&raw_name);
+    DirEntryInfo {
+        name,
+        name_len,
+        attr: raw[11],
+        first_cluster: (u32::from(read_u16_le(raw, 20)) << 16) | u32::from(read_u16_le(raw, 26)),
+        size: read_u32_le(raw, 28),
+    }
+}
+
+/// An opened file or directory plus sequential-read cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFile {
+    pub first_cluster: u32,
+    pub size: u32,
+    pub is_directory: bool,
+    /// Cluster the sequential cursor currently sits in.
+    pub current_cluster: u32,
+    /// Sequential cursor position in bytes from file start.
+    pub offset: u64,
+}
+
+impl OpenFile {
+    fn from_entry(entry: &DirEntryInfo) -> Self {
+        Self {
+            first_cluster: entry.first_cluster,
+            size: entry.size,
+            is_directory: entry.is_directory(),
+            current_cluster: entry.first_cluster,
+            offset: 0,
+        }
+    }
+
+    /// Reset the sequential cursor to the start of the file.
+    pub fn seek_start(&mut self) {
+        self.current_cluster = self.first_cluster;
+        self.offset = 0;
+    }
+
+    /// Current sequential cursor position.
+    pub fn position(&self) -> u64 {
+        self.offset
+    }
+}
+
+/// A mounted FAT32 volume on top of a `BlockDevice`.
+///
+/// The volume owns one scratch sector used for FAT and
+/// directory reads; data reads stream sector-by-sector through
+/// it into the caller's buffer. All operations take `&mut
+/// self`, which serialises access without locking — the M08
+/// boot-time callers are single-threaded with interrupts off,
+/// and later milestones must add a lock before sharing a mount
+/// between tasks.
+pub struct Fat32Volume<D: BlockDevice> {
+    dev: D,
+    partition: GptPartition,
+    reserved_sectors: u16,
+    sectors_per_cluster: u8,
+    num_fats: u8,
+    fat_size_sectors: u32,
+    total_sectors: u32,
+    root_cluster: u32,
+    cluster_count: u32,
+    label: [u8; 11],
+    scratch: [u8; SECTOR_SIZE],
+}
+
+impl<D: BlockDevice> Fat32Volume<D> {
+    /// Parse and validate the BPB at `partition.first_lba` and
+    /// mount the volume.
+    pub fn mount(dev: D, partition: GptPartition) -> Result<Self, StorageError> {
+        if partition.first_lba > partition.last_lba {
+            return Err(StorageError::InvalidArgument);
+        }
+        let mut boot = [0u8; SECTOR_SIZE];
+        dev.read_sector(partition.first_lba, &mut boot)?;
+        if boot[510] != 0x55 || boot[511] != 0xAA {
+            return Err(StorageError::BadBootSector);
+        }
+        if read_u16_le(&boot, 11) as usize != SECTOR_SIZE {
+            return Err(StorageError::UnsupportedSectorSize);
+        }
+        let spc = boot[13];
+        if spc == 0 || !spc.is_power_of_two() {
+            return Err(StorageError::BadBootSector);
+        }
+        let reserved = u64::from(read_u16_le(&boot, 14));
+        let num_fats = boot[16];
+        let fat_size = read_u64_le(&boot, 36);
+        if reserved == 0 || num_fats == 0 {
+            return Err(StorageError::BadBootSector);
+        }
+        // FAT32-only encodings: no FAT16-size field, no fixed
+        // root-directory area.
+        if fat_size == 0 || read_u16_le(&boot, 17) != 0 {
+            return Err(StorageError::NotFat32);
+        }
+        let total32 = read_u32_le(&boot, 32);
+        let total = if total32 > 0 {
+            u64::from(total32)
+        } else {
+            u64::from(read_u16_le(&boot, 19))
+        };
+        if total == 0 || total > partition.sector_count() {
+            return Err(StorageError::OutOfRange);
+        }
+        let overhead = reserved + u64::from(num_fats) * fat_size;
+        if overhead >= total {
+            return Err(StorageError::BadBootSector);
+        }
+        let clusters = (total - overhead) / u64::from(spc);
+        // Microsoft's FAT-type determination: fewer than 65525
+        // clusters is not FAT32, whatever the BPB claims.
+        if clusters < 65525 {
+            return Err(StorageError::NotFat32);
+        }
+        let root_cluster = read_u32_le(&boot, 44);
+        if root_cluster < 2 || u64::from(root_cluster) >= clusters + 2 {
+            return Err(StorageError::BadBootSector);
+        }
+        let mut volume = Self {
+            dev,
+            partition,
+            reserved_sectors: reserved as u16,
+            sectors_per_cluster: spc,
+            num_fats,
+            fat_size_sectors: fat_size as u32,
+            total_sectors: total as u32,
+            root_cluster,
+            cluster_count: clusters as u32,
+            label: [b' '; 11],
+            scratch: [0u8; SECTOR_SIZE],
+        };
+        // Best-effort volume label from the root directory's
+        // volume entry; a volume without one still mounts.
+        let _ = volume.scan_label();
+        Ok(volume)
+    }
+
+    /// The GPT partition this volume was mounted from.
+    pub fn partition(&self) -> GptPartition {
+        self.partition
+    }
+
+    /// Volume label from the root directory (space-trimmed).
+    pub fn label(&self) -> &str {
+        let mut end = self.label.len();
+        while end > 0 && self.label[end - 1] == b' ' {
+            end -= 1;
+        }
+        core::str::from_utf8(&self.label[..end]).unwrap_or("")
+    }
+
+    /// First cluster of the root directory.
+    pub fn root_cluster(&self) -> u32 {
+        self.root_cluster
+    }
+
+    /// Number of data clusters (the FAT32 type criterion).
+    pub fn cluster_count(&self) -> u32 {
+        self.cluster_count
+    }
+
+    /// Sectors per cluster from the BPB.
+    pub fn sectors_per_cluster(&self) -> u8 {
+        self.sectors_per_cluster
+    }
+
+    /// Total sectors in the volume, per the BPB.
+    pub fn total_sectors(&self) -> u32 {
+        self.total_sectors
+    }
+
+    /// Bytes in one cluster.
+    pub fn cluster_size_bytes(&self) -> u32 {
+        u32::from(self.sectors_per_cluster) * SECTOR_SIZE as u32
+    }
+
+    fn fat_start_lba(&self) -> u64 {
+        self.partition.first_lba + u64::from(self.reserved_sectors)
+    }
+
+    fn data_start_lba(&self) -> u64 {
+        self.fat_start_lba() + u64::from(self.num_fats) * u64::from(self.fat_size_sectors)
+    }
+
+    fn cluster_lba(&self, cluster: u32) -> Result<u64, StorageError> {
+        if cluster < 2 || cluster as u64 >= u64::from(self.cluster_count) + 2 {
+            return Err(StorageError::ClusterOutOfRange);
+        }
+        Ok(self.data_start_lba() + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster))
+    }
+
+    fn read_fat_entry(&mut self, cluster: u32) -> Result<u32, StorageError> {
+        if cluster < 2 || cluster as u64 >= u64::from(self.cluster_count) + 2 {
+            return Err(StorageError::ClusterOutOfRange);
+        }
+        let offset = u64::from(cluster) * 4;
+        let fat_start = self.fat_start_lba();
+        self.dev
+            .read_sector(fat_start + offset / SECTOR_SIZE as u64, &mut self.scratch)?;
+        let within = (offset % SECTOR_SIZE as u64) as usize;
+        Ok(read_u32_le(&self.scratch, within) & FAT_ENTRY_MASK)
+    }
+
+    /// Next cluster in a chain, or `None` at end-of-chain.
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, StorageError> {
+        let value = self.read_fat_entry(cluster)?;
+        if value >= FAT32_EOC_MIN {
+            Ok(None)
+        } else if value == FAT32_BAD_CLUSTER || value < 2 {
+            Err(StorageError::BadClusterChain)
+        } else {
+            Ok(Some(value))
+        }
+    }
+
+    fn scan_label(&mut self) -> Result<(), StorageError> {
+        let lba = self.cluster_lba(self.root_cluster)?;
+        self.dev.read_sector(lba, &mut self.scratch)?;
+        let mut label = [b' '; 11];
+        for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+            let first = self.scratch[off];
+            if first == DIR_FIRST_END {
+                break;
+            }
+            if self.scratch[off + 11] == FAT_ATTR_VOLUME_ID {
+                label.copy_from_slice(&self.scratch[off..off + 11]);
+                break;
+            }
+        }
+        self.label = label;
+        Ok(())
+    }
+
+    /// Find a raw 11-byte name in one directory cluster chain.
+    fn find_in_dir(
+        &mut self,
+        dir_cluster: u32,
+        want: &[u8; 11],
+    ) -> Result<DirEntryInfo, StorageError> {
+        let mut cluster = dir_cluster;
+        let mut steps = 0u32;
+        loop {
+            if steps > self.cluster_count + 1 {
+                return Err(StorageError::BadClusterChain);
+            }
+            steps += 1;
+            let base = self.cluster_lba(cluster)?;
+            for s in 0..u32::from(self.sectors_per_cluster) {
+                self.dev
+                    .read_sector(base + u64::from(s), &mut self.scratch)?;
+                for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+                    let first = self.scratch[off];
+                    if first == DIR_FIRST_END {
+                        return Err(StorageError::NotFound);
+                    }
+                    if first == DIR_FIRST_DELETED {
+                        continue;
+                    }
+                    let attr = self.scratch[off + 11];
+                    if attr == FAT_ATTR_LFN || attr & FAT_ATTR_VOLUME_ID != 0 {
+                        continue;
+                    }
+                    let mut raw_name = [b' '; 11];
+                    raw_name.copy_from_slice(&self.scratch[off..off + 11]);
+                    if raw_name == *want {
+                        return Ok(parse_dir_entry(&self.scratch[off..off + DIR_ENTRY_SIZE]));
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => return Err(StorageError::NotFound),
+            }
+        }
+    }
+
+    /// Resolve an absolute or relative `/`-separated path
+    /// (`/EFI/BOOT/BOOTX64.EFI`, case-insensitive). `/` alone
+    /// resolves to a synthetic root-directory entry. `..` in a
+    /// first-level directory maps cluster 0 back to the root,
+    /// per the FAT convention for parent-of-root.
+    pub fn lookup(&mut self, path: &str) -> Result<DirEntryInfo, StorageError> {
+        let mut components = path.split('/').filter(|c| !c.is_empty()).peekable();
+        if components.peek().is_none() {
+            return Ok(DirEntryInfo {
+                name: [b'/'; 12],
+                name_len: 1,
+                attr: FAT_ATTR_DIRECTORY,
+                first_cluster: self.root_cluster,
+                size: 0,
+            });
+        }
+        let mut dir_cluster = self.root_cluster;
+        loop {
+            let Some(component) = components.next() else {
+                return Err(StorageError::InvalidArgument);
+            };
+            let is_last = components.peek().is_none();
+            let want = name83_from_component(component)?;
+            let entry = self.find_in_dir(dir_cluster, &want)?;
+            if is_last {
+                return Ok(entry);
+            }
+            if !entry.is_directory() {
+                return Err(StorageError::NotDirectory);
+            }
+            if component == ".." && entry.first_cluster == 0 {
+                dir_cluster = self.root_cluster;
+            } else if entry.first_cluster >= 2 {
+                dir_cluster = entry.first_cluster;
+            } else {
+                return Err(StorageError::BadClusterChain);
+            }
+        }
+    }
+
+    /// Open `path` for sequential or random reads.
+    pub fn open(&mut self, path: &str) -> Result<OpenFile, StorageError> {
+        let entry = self.lookup(path)?;
+        Ok(OpenFile::from_entry(&entry))
+    }
+
+    /// List one directory chain, invoking `callback` for each
+    /// live entry (volume-label, LFN and deleted entries are
+    /// skipped). The callback returns `false` to stop early.
+    /// Returns the number of reported entries.
+    pub fn list_directory(
+        &mut self,
+        first_cluster: u32,
+        callback: &mut dyn FnMut(&DirEntryInfo) -> bool,
+    ) -> Result<usize, StorageError> {
+        let mut cluster = first_cluster;
+        let mut count = 0usize;
+        let mut steps = 0u32;
+        'chain: loop {
+            if steps > self.cluster_count + 1 {
+                return Err(StorageError::BadClusterChain);
+            }
+            steps += 1;
+            let base = self.cluster_lba(cluster)?;
+            for s in 0..u32::from(self.sectors_per_cluster) {
+                self.dev
+                    .read_sector(base + u64::from(s), &mut self.scratch)?;
+                for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+                    let first = self.scratch[off];
+                    if first == DIR_FIRST_END {
+                        break 'chain;
+                    }
+                    if first == DIR_FIRST_DELETED {
+                        continue;
+                    }
+                    let attr = self.scratch[off + 11];
+                    if attr == FAT_ATTR_LFN || attr & FAT_ATTR_VOLUME_ID != 0 {
+                        continue;
+                    }
+                    let info = parse_dir_entry(&self.scratch[off..off + DIR_ENTRY_SIZE]);
+                    count += 1;
+                    if !callback(&info) {
+                        return Ok(count);
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        Ok(count)
+    }
+
+    /// List the directory at `path` (the root for `/`).
+    pub fn list_path(
+        &mut self,
+        path: &str,
+        callback: &mut dyn FnMut(&DirEntryInfo) -> bool,
+    ) -> Result<usize, StorageError> {
+        let entry = self.lookup(path)?;
+        if !entry.is_directory() {
+            return Err(StorageError::NotDirectory);
+        }
+        let cluster = if entry.name_str() == ".." && entry.first_cluster == 0 {
+            self.root_cluster
+        } else {
+            entry.first_cluster
+        };
+        self.list_directory(cluster, callback)
+    }
+
+    /// Copy bytes from one sector of the file's cluster chain
+    /// into `buf[done..done+take]`, where `file_offset` gives
+    /// the absolute file position of the sector copy start.
+    fn copy_from_file_sector(
+        &mut self,
+        cluster: u32,
+        file_offset: u64,
+        buf: &mut [u8],
+        done: usize,
+        take: usize,
+    ) -> Result<(), StorageError> {
+        let cluster_bytes = u64::from(self.cluster_size_bytes());
+        let in_cluster = file_offset % cluster_bytes;
+        let lba = self.cluster_lba(cluster)? + in_cluster / SECTOR_SIZE as u64;
+        let in_sector = (in_cluster % SECTOR_SIZE as u64) as usize;
+        self.dev.read_sector(lba, &mut self.scratch)?;
+        buf[done..done + take].copy_from_slice(&self.scratch[in_sector..in_sector + take]);
+        Ok(())
+    }
+
+    fn sector_take(&self, file_offset: u64, remaining: usize) -> usize {
+        let in_sector = (file_offset % SECTOR_SIZE as u64) as usize;
+        core::cmp::min(SECTOR_SIZE - in_sector, remaining)
+    }
+
+    /// Random-access read: bytes at `offset` (0 at EOF; short
+    /// at EOF). The chain is walked from the first cluster —
+    /// cheap for the small header reads this exists for; bulk
+    /// streaming should use [`Fat32Volume::read`].
+    pub fn read_at(
+        &mut self,
+        file: &OpenFile,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        if file.is_directory {
+            return Err(StorageError::IsDirectory);
+        }
+        if buf.is_empty() || offset >= u64::from(file.size) {
+            return Ok(0);
+        }
+        let want = core::cmp::min(buf.len() as u64, u64::from(file.size) - offset) as usize;
+        let cluster_bytes = u64::from(self.cluster_size_bytes());
+        let mut cluster = file.first_cluster;
+        for _ in 0..(offset / cluster_bytes) {
+            cluster = match self.next_cluster(cluster)? {
+                Some(next) => next,
+                None => return Err(StorageError::BadClusterChain),
+            };
+        }
+        let mut done = 0usize;
+        let mut pos = offset;
+        while done < want {
+            let take = self.sector_take(pos, want - done);
+            self.copy_from_file_sector(cluster, pos, buf, done, take)?;
+            done += take;
+            pos += take as u64;
+            if done < want && pos % cluster_bytes == 0 {
+                cluster = match self.next_cluster(cluster)? {
+                    Some(next) => next,
+                    None => return Err(StorageError::BadClusterChain),
+                };
+            }
+        }
+        Ok(done)
+    }
+
+    /// Sequential read from the file's cursor, advancing it.
+    /// Returns 0 at EOF. The cursor must have been produced by
+    /// `open`/`seek_start`/previous `read` calls.
+    pub fn read(&mut self, file: &mut OpenFile, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if file.is_directory {
+            return Err(StorageError::IsDirectory);
+        }
+        if buf.is_empty() || file.offset >= u64::from(file.size) {
+            return Ok(0);
+        }
+        let want = core::cmp::min(buf.len() as u64, u64::from(file.size) - file.offset) as usize;
+        let cluster_bytes = u64::from(self.cluster_size_bytes());
+        let mut done = 0usize;
+        while done < want {
+            if file.current_cluster < 2 {
+                return Err(StorageError::BadClusterChain);
+            }
+            let take = self.sector_take(file.offset, want - done);
+            self.copy_from_file_sector(file.current_cluster, file.offset, buf, done, take)?;
+            done += take;
+            file.offset += take as u64;
+            if done < want && file.offset % cluster_bytes == 0 {
+                file.current_cluster = match self.next_cluster(file.current_cluster)? {
+                    Some(next) => next,
+                    None => return Err(StorageError::BadClusterChain),
+                };
+            }
+        }
+        Ok(done)
+    }
+}
+
+/// The boot-facing VFS: one mounted FAT32 volume discovered via
+/// the disk's GPT. Path strings are the only namespace in M08;
+/// the syscall layer arrives in later milestones.
+pub struct VfsMount<D: BlockDevice> {
+    volume: Fat32Volume<D>,
+}
+
+impl<D: BlockDevice> VfsMount<D> {
+    /// Find the ESP on `dev` and mount its FAT32 volume.
+    pub fn mount(dev: D) -> Result<Self, StorageError> {
+        let partition = find_esp_partition(&dev)?;
+        Ok(Self {
+            volume: Fat32Volume::mount(dev, partition)?,
+        })
+    }
+
+    /// Underlying volume (for the boot self-test's raw edges).
+    pub fn volume(&mut self) -> &mut Fat32Volume<D> {
+        &mut self.volume
+    }
+
+    /// GPT partition hosting this mount.
+    pub fn partition(&self) -> GptPartition {
+        self.volume.partition()
+    }
+
+    /// Root-directory volume label.
+    pub fn label(&self) -> &str {
+        self.volume.label()
+    }
+
+    /// Data-cluster count of the volume.
+    pub fn cluster_count(&self) -> u32 {
+        self.volume.cluster_count()
+    }
+
+    /// First cluster of the root directory.
+    pub fn root_cluster(&self) -> u32 {
+        self.volume.root_cluster()
+    }
+
+    /// Sectors per cluster of the mounted volume.
+    pub fn sectors_per_cluster(&self) -> u8 {
+        self.volume.sectors_per_cluster()
+    }
+
+    /// Resolve `path` to its directory entry.
+    pub fn lookup(&mut self, path: &str) -> Result<DirEntryInfo, StorageError> {
+        self.volume.lookup(path)
+    }
+
+    /// Open `path` (file or directory) for reading.
+    pub fn open(&mut self, path: &str) -> Result<OpenFile, StorageError> {
+        self.volume.open(path)
+    }
+
+    /// Random-access read from an open file.
+    pub fn read_at(
+        &mut self,
+        file: &OpenFile,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        self.volume.read_at(file, offset, buf)
+    }
+
+    /// Sequential read from an open file's cursor.
+    pub fn read(&mut self, file: &mut OpenFile, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.volume.read(file, buf)
+    }
+
+    /// List the directory at `path` (`/` for the root).
+    pub fn list_path(
+        &mut self,
+        path: &str,
+        callback: &mut dyn FnMut(&DirEntryInfo) -> bool,
+    ) -> Result<usize, StorageError> {
+        self.volume.list_path(path, callback)
+    }
+
+    /// Convenience: open `path` and random-access-read at once.
+    pub fn read_at_path(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        let file = self.volume.open(path)?;
+        self.volume.read_at(&file, offset, buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +2712,522 @@ mod tests {
                 pressed: true
             })
         ); // state recovered
+    }
+    // ----- M08 storage/VFS test fixtures -----
+    //
+    // A synthetic GPT+FAT32 image mirroring tools/build_image.py:
+    // partition at LBA 2048, 70000 sectors, 1 sector/cluster,
+    // reserved 32, two FATs. SUPEROS.TXT occupies a deliberately
+    // fragmented chain (20 -> 9 -> 30); BOOTX64.EFI a 3-cluster
+    // chain (40 -> 41 -> 42). Root also carries a volume label,
+    // a deleted entry and an LFN entry that listings must skip.
+
+    const T_PART_FIRST: u64 = 2048;
+    const T_PART_SECTORS: u64 = 70_000;
+    const T_TXT_CLUSTERS: [u32; 3] = [20, 9, 30];
+    const T_EFI_CLUSTERS: [u32; 3] = [40, 41, 42];
+    const T_TXT_PHRASE: &[u8] = b"SuperOS M08 storage and VFS self-test file.\n";
+
+    fn t_fat_sectors() -> u32 {
+        let mut fat_sectors: u64 = 1;
+        for _ in 0..16 {
+            let data = T_PART_SECTORS - 32 - 2 * fat_sectors;
+            let clusters = data; // 1 sector per cluster
+            let needed = (clusters + 2) * 4 / 512 + u64::from((clusters + 2) * 4 % 512 > 0);
+            if needed == fat_sectors {
+                break;
+            }
+            fat_sectors = needed;
+        }
+        fat_sectors as u32
+    }
+
+    fn t_part_off() -> usize {
+        T_PART_FIRST as usize * SECTOR_SIZE
+    }
+
+    fn t_data_off(cluster: u32) -> usize {
+        let fat = t_fat_sectors() as usize;
+        t_part_off() + (32 + 2 * fat) * SECTOR_SIZE + (cluster - 2) as usize * SECTOR_SIZE
+    }
+
+    fn t_put_u16(img: &mut [u8], off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn t_put_u32(img: &mut [u8], off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn t_put_u64(img: &mut [u8], off: usize, v: u64) {
+        img[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn t_name83(base: &str, ext: &str) -> [u8; 11] {
+        let mut out = [b' '; 11];
+        out[..base.len()].copy_from_slice(base.as_bytes());
+        out[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
+        out
+    }
+
+    fn t_dir_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[0..11].copy_from_slice(name);
+        e[11] = attr;
+        t_put_u16(&mut e, 20, (cluster >> 16) as u16);
+        t_put_u16(&mut e, 26, cluster as u16);
+        t_put_u32(&mut e, 28, size);
+        e
+    }
+
+    fn t_set_fat(img: &mut [u8], fat_size: u32, cluster: u32, value: u32) {
+        let fat1 = t_part_off() + 32 * SECTOR_SIZE;
+        let fat2 = fat1 + fat_size as usize * SECTOR_SIZE;
+        t_put_u32(img, fat1 + cluster as usize * 4, value);
+        t_put_u32(img, fat2 + cluster as usize * 4, value);
+    }
+
+    fn t_write_dir(img: &mut [u8], cluster: u32, entries: &[[u8; 32]]) {
+        let base = t_data_off(cluster);
+        for (i, entry) in entries.iter().enumerate() {
+            img[base + i * 32..base + i * 32 + 32].copy_from_slice(entry);
+        }
+    }
+
+    fn t_write_chain(img: &mut [u8], clusters: &[u32], content: &[u8]) {
+        let mut offset = 0usize;
+        for &cluster in clusters {
+            if offset >= content.len() {
+                break;
+            }
+            let base = t_data_off(cluster);
+            let n = core::cmp::min(SECTOR_SIZE, content.len() - offset);
+            img[base..base + n].copy_from_slice(&content[offset..offset + n]);
+            offset += n;
+        }
+    }
+
+    fn t_txt_expected() -> Vec<u8> {
+        T_TXT_PHRASE.repeat(32)
+    }
+
+    fn t_efi_byte(i: usize) -> u8 {
+        ((i as u32 * 31 + 7) & 0xFF) as u8
+    }
+
+    fn t_efi_expected() -> Vec<u8> {
+        (0..1300).map(t_efi_byte).collect()
+    }
+
+    fn build_test_image(with_esp: bool) -> Vec<u8> {
+        let total_sectors = (T_PART_FIRST + T_PART_SECTORS + 34) as usize;
+        let mut img = vec![0u8; total_sectors * SECTOR_SIZE];
+        let fat_size = t_fat_sectors();
+        // Protective MBR + GPT entries (LBA 2).
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        let entries_base = 2 * SECTOR_SIZE;
+        if with_esp {
+            img[entries_base..entries_base + 16].copy_from_slice(&ESP_TYPE_GUID);
+        }
+        img[entries_base + 16..entries_base + 32].copy_from_slice(b"SuperOS-ESP-GUID");
+        t_put_u64(&mut img, entries_base + 32, T_PART_FIRST);
+        t_put_u64(
+            &mut img,
+            entries_base + 40,
+            T_PART_FIRST + T_PART_SECTORS - 1,
+        );
+        let entries_crc = crc32(&img[entries_base..entries_base + 128 * 128]);
+        // GPT header (LBA 1).
+        let h = SECTOR_SIZE;
+        img[h..h + 8].copy_from_slice(b"EFI PART");
+        t_put_u32(&mut img, h + 8, 0x0001_0000);
+        t_put_u32(&mut img, h + 12, 92);
+        t_put_u64(&mut img, h + 24, 1);
+        t_put_u64(&mut img, h + 32, total_sectors as u64 - 1);
+        t_put_u64(&mut img, h + 40, 34);
+        t_put_u64(&mut img, h + 48, T_PART_FIRST + T_PART_SECTORS - 1);
+        t_put_u64(&mut img, h + 72, 2);
+        t_put_u32(&mut img, h + 80, 128);
+        t_put_u32(&mut img, h + 84, 128);
+        t_put_u32(&mut img, h + 88, entries_crc);
+        let header_crc = crc32(&img[h..h + 92]);
+        t_put_u32(&mut img, h + 16, header_crc);
+        // FAT32 boot sector.
+        let p = t_part_off();
+        img[p..p + 3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        img[p + 3..p + 11].copy_from_slice(b"SUPEROS ");
+        t_put_u16(&mut img, p + 11, SECTOR_SIZE as u16);
+        img[p + 13] = 1;
+        t_put_u16(&mut img, p + 14, 32);
+        img[p + 16] = 2;
+        img[p + 21] = 0xF8;
+        t_put_u32(&mut img, p + 28, T_PART_FIRST as u32);
+        t_put_u32(&mut img, p + 32, T_PART_SECTORS as u32);
+        t_put_u32(&mut img, p + 36, fat_size);
+        t_put_u32(&mut img, p + 44, 2);
+        t_put_u16(&mut img, p + 48, 1);
+        t_put_u16(&mut img, p + 50, 6);
+        img[p + 66] = 0x29;
+        img[p + 71..p + 82].copy_from_slice(b"SUPEROS    ");
+        img[p + 82..p + 90].copy_from_slice(b"FAT32   ");
+        img[p + 510] = 0x55;
+        img[p + 511] = 0xAA;
+        // FSInfo + backup boot sector (realism; parser reads BPB).
+        t_put_u32(&mut img, p + SECTOR_SIZE, 0x4161_5252);
+        t_put_u32(&mut img, p + SECTOR_SIZE + 484, 0x6141_7272);
+        t_put_u32(&mut img, p + SECTOR_SIZE + 508, 0xAA55_0000);
+        img.copy_within(p..p + SECTOR_SIZE, p + 6 * SECTOR_SIZE);
+        // FAT chains.
+        t_set_fat(&mut img, fat_size, 0, 0x0FFF_FFF8);
+        t_set_fat(&mut img, fat_size, 1, 0xFFFF_FFFF);
+        t_set_fat(&mut img, fat_size, 2, 0x0FFF_FFFF);
+        t_set_fat(&mut img, fat_size, 3, 0x0FFF_FFFF);
+        t_set_fat(&mut img, fat_size, 4, 0x0FFF_FFFF);
+        t_set_fat(&mut img, fat_size, T_TXT_CLUSTERS[0], T_TXT_CLUSTERS[1]);
+        t_set_fat(&mut img, fat_size, T_TXT_CLUSTERS[1], T_TXT_CLUSTERS[2]);
+        t_set_fat(&mut img, fat_size, T_TXT_CLUSTERS[2], 0x0FFF_FFFF);
+        t_set_fat(&mut img, fat_size, T_EFI_CLUSTERS[0], T_EFI_CLUSTERS[1]);
+        t_set_fat(&mut img, fat_size, T_EFI_CLUSTERS[1], T_EFI_CLUSTERS[2]);
+        t_set_fat(&mut img, fat_size, T_EFI_CLUSTERS[2], 0x0FFF_FFFF);
+        // Root directory: label, deleted, LFN, TXT, EFI, EMPTY.
+        let mut deleted = t_dir_entry(&t_name83("DELETED", "TXT"), 0x20, 50, 10);
+        deleted[0] = 0xE5;
+        let lfn = t_dir_entry(b"LONGFI~1TXT", FAT_ATTR_LFN, 0, 0);
+        t_write_dir(
+            &mut img,
+            2,
+            &[
+                t_dir_entry(b"SUPEROS    ", FAT_ATTR_VOLUME_ID, 0, 0),
+                deleted,
+                lfn,
+                t_dir_entry(
+                    &t_name83("SUPEROS", "TXT"),
+                    0x20,
+                    T_TXT_CLUSTERS[0],
+                    t_txt_expected().len() as u32,
+                ),
+                t_dir_entry(&t_name83("EFI", ""), FAT_ATTR_DIRECTORY, 3, 0),
+                t_dir_entry(&t_name83("EMPTY", "TXT"), 0x20, 0, 0),
+            ],
+        );
+        t_write_dir(
+            &mut img,
+            3,
+            &[
+                t_dir_entry(&t_name83(".", ""), FAT_ATTR_DIRECTORY, 3, 0),
+                t_dir_entry(&t_name83("..", ""), FAT_ATTR_DIRECTORY, 0, 0),
+                t_dir_entry(&t_name83("BOOT", ""), FAT_ATTR_DIRECTORY, 4, 0),
+            ],
+        );
+        t_write_dir(
+            &mut img,
+            4,
+            &[
+                t_dir_entry(&t_name83(".", ""), FAT_ATTR_DIRECTORY, 4, 0),
+                t_dir_entry(&t_name83("..", ""), FAT_ATTR_DIRECTORY, 3, 0),
+                t_dir_entry(
+                    &t_name83("BOOTX64", "EFI"),
+                    0x20,
+                    T_EFI_CLUSTERS[0],
+                    t_efi_expected().len() as u32,
+                ),
+            ],
+        );
+        t_write_chain(&mut img, &T_TXT_CLUSTERS, &t_txt_expected());
+        t_write_chain(&mut img, &T_EFI_CLUSTERS, &t_efi_expected());
+        img
+    }
+
+    fn test_image() -> &'static [u8] {
+        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        IMAGE.get_or_init(|| build_test_image(true))
+    }
+
+    fn test_mount() -> VfsMount<SliceBlockDevice<'static>> {
+        let img = test_image();
+        // SAFETY of the fixture: the OnceLock image lives for the
+        // whole test process, hence 'static.
+        let dev = SliceBlockDevice::new(img);
+        VfsMount::mount(dev).expect("test image mounts")
+    }
+
+    #[test]
+    fn crc32_matches_standard_vector_and_incremental() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let mut crc = Crc32::new();
+        crc.update(b"1234");
+        crc.update(b"56789");
+        assert_eq!(crc.finish(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn ata_identify_parses_model_and_capacities() {
+        let mut words = [0u16; 256];
+        let model = b"QEMU HARDDISK                           ";
+        // Word k holds chars (2k, 2k+1), first char in high byte.
+        for k in 0..20 {
+            words[27 + k] = (u16::from(model[2 * k]) << 8) | u16::from(model[2 * k + 1]);
+        }
+        words[60] = 0x5678;
+        words[61] = 0x1234;
+        words[83] |= 0x0400;
+        words[100] = 0x0001;
+        words[101] = 0x0002;
+        words[102] = 0x0003;
+        words[103] = 0x0004;
+        let id = parse_ata_identify(&words);
+        assert_eq!(id.model_str(), "QEMU HARDDISK");
+        assert_eq!(id.sectors_28, 0x1234_5678);
+        assert_eq!(id.sectors_48, 0x0004_0003_0002_0001);
+        assert!(id.lba48_supported);
+        assert_eq!(id.total_sectors(), 0x1234_5678);
+        words[60] = 0;
+        words[61] = 0;
+        let id48 = parse_ata_identify(&words);
+        assert_eq!(id48.total_sectors(), 0x0004_0003_0002_0001);
+    }
+
+    #[test]
+    fn name83_component_encoding_rules() {
+        assert_eq!(
+            &name83_from_component("BOOTX64.EFI").unwrap(),
+            b"BOOTX64 EFI"
+        );
+        assert_eq!(&name83_from_component("efi").unwrap(), b"EFI        ");
+        assert_eq!(&name83_from_component(".").unwrap(), b".          ");
+        assert_eq!(&name83_from_component("..").unwrap(), b"..         ");
+        assert!(name83_from_component("").is_err());
+        assert!(name83_from_component("TOOLONGNAME.TXT").is_err());
+        assert!(name83_from_component("A.TOOLONG").is_err());
+        assert!(name83_from_component("A.B.C").is_err());
+        assert!(name83_from_component("BAD$.TXT").is_err());
+        assert!(name83_from_component("a-b_c.1").is_ok());
+    }
+
+    #[test]
+    fn gpt_finds_esp_and_rejects_corruption() {
+        let dev = SliceBlockDevice::new(test_image());
+        let part = find_esp_partition(&dev).expect("ESP present");
+        assert_eq!(part.first_lba, T_PART_FIRST);
+        assert_eq!(part.last_lba, T_PART_FIRST + T_PART_SECTORS - 1);
+
+        let no_esp = build_test_image(false);
+        assert_eq!(
+            find_esp_partition(&SliceBlockDevice::new(&no_esp)),
+            Err(StorageError::NoEspPartition)
+        );
+
+        let mut bad_sig = build_test_image(true);
+        bad_sig[SECTOR_SIZE] = b'X';
+        assert_eq!(
+            find_esp_partition(&SliceBlockDevice::new(&bad_sig)),
+            Err(StorageError::BadGptSignature)
+        );
+
+        let mut bad_hcrc = build_test_image(true);
+        bad_hcrc[SECTOR_SIZE + 40] ^= 0xFF; // inside header CRC range
+        assert_eq!(
+            find_esp_partition(&SliceBlockDevice::new(&bad_hcrc)),
+            Err(StorageError::BadGptCrc)
+        );
+
+        let mut bad_ecrc = build_test_image(true);
+        bad_ecrc[2 * SECTOR_SIZE + 100] ^= 0xFF; // entries CRC range
+        assert_eq!(
+            find_esp_partition(&SliceBlockDevice::new(&bad_ecrc)),
+            Err(StorageError::BadGptCrc)
+        );
+    }
+
+    #[test]
+    fn fat_mount_reads_label_and_geometry() {
+        let vfs = test_mount();
+        assert_eq!(vfs.label(), "SUPEROS");
+        assert_eq!(vfs.root_cluster(), 2);
+        let fat = t_fat_sectors() as u64;
+        assert_eq!(
+            u64::from(vfs.cluster_count()),
+            T_PART_SECTORS - 32 - 2 * fat
+        );
+        assert!(vfs.cluster_count() >= 65525);
+        assert_eq!(vfs.partition().first_lba, T_PART_FIRST);
+    }
+
+    #[test]
+    fn fat_mount_rejects_bad_boot_sectors() {
+        let part = GptPartition {
+            first_lba: T_PART_FIRST,
+            last_lba: T_PART_FIRST + T_PART_SECTORS - 1,
+        };
+        let mut bad_sig = build_test_image(true);
+        bad_sig[t_part_off() + 511] = 0;
+        assert_eq!(
+            Fat32Volume::mount(SliceBlockDevice::new(&bad_sig), part).err(),
+            Some(StorageError::BadBootSector)
+        );
+        let mut fat16 = build_test_image(true);
+        t_put_u16(&mut fat16, t_part_off() + 17, 512); // fixed root area
+        assert_eq!(
+            Fat32Volume::mount(SliceBlockDevice::new(&fat16), part).err(),
+            Some(StorageError::NotFat32)
+        );
+        let mut big_sector = build_test_image(true);
+        t_put_u16(&mut big_sector, t_part_off() + 11, 1024);
+        assert_eq!(
+            Fat32Volume::mount(SliceBlockDevice::new(&big_sector), part).err(),
+            Some(StorageError::UnsupportedSectorSize)
+        );
+    }
+
+    #[test]
+    fn vfs_root_listing_skips_special_entries() {
+        let mut vfs = test_mount();
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: Vec<(bool, u32)> = Vec::new();
+        let count = vfs
+            .list_path("/", &mut |e| {
+                names.push(e.name_str().to_string());
+                seen.push((e.is_directory(), e.size));
+                true
+            })
+            .expect("root lists");
+        assert_eq!(count, 3);
+        assert_eq!(names, ["SUPEROS.TXT", "EFI", "EMPTY.TXT"]);
+        assert_eq!(seen[0], (false, 1408));
+        assert_eq!(seen[1], (true, 0));
+        assert_eq!(seen[2], (false, 0));
+    }
+
+    #[test]
+    fn vfs_lookup_nested_case_insensitive_and_dotdot() {
+        let mut vfs = test_mount();
+        let efi = vfs.lookup("/efi/boot/bootx64.efi").expect("nested file");
+        assert_eq!(efi.size, 1300);
+        assert_eq!(efi.first_cluster, T_EFI_CLUSTERS[0]);
+        assert!(!efi.is_directory());
+        let root = vfs.lookup("/").expect("root");
+        assert!(root.is_directory());
+        assert_eq!(root.first_cluster, 2);
+        let via_dotdot = vfs.lookup("/EFI/../SUPEROS.TXT").expect("dotdot to root");
+        assert_eq!(via_dotdot.size, 1408);
+        assert_eq!(
+            vfs.lookup("/SUPEROS.TXT/CHILD"),
+            Err(StorageError::NotDirectory)
+        );
+        assert_eq!(vfs.lookup("/NOPE.TXT"), Err(StorageError::NotFound));
+        assert_eq!(
+            vfs.lookup("/TOOLONGNAME.TXT"),
+            Err(StorageError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn vfs_read_at_spans_fragmented_chain() {
+        let mut vfs = test_mount();
+        let file = vfs.open("/SUPEROS.TXT").expect("open txt");
+        let expected = t_txt_expected();
+        let mut buf = [0u8; 600];
+        let n = vfs.read_at(&file, 500, &mut buf).expect("read_at");
+        assert_eq!(n, 600);
+        assert_eq!(&buf, &expected[500..1100]);
+        let mut tail = [0u8; 100];
+        let n = vfs.read_at(&file, 1400, &mut tail).expect("tail read");
+        assert_eq!(n, 8);
+        assert_eq!(&tail[..8], &expected[1400..1408]);
+        let mut end = [0u8; 4];
+        assert_eq!(vfs.read_at(&file, 1408, &mut end).expect("eof read"), 0);
+    }
+
+    #[test]
+    fn vfs_sequential_reads_whole_fragmented_file() {
+        let mut vfs = test_mount();
+        let mut file = vfs.open("/SUPEROS.TXT").expect("open txt");
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 100];
+        loop {
+            let n = vfs.read(&mut file, &mut buf).expect("sequential read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, t_txt_expected());
+        assert_eq!(file.position(), 1408);
+        // Rewind and spot-check the cursor reset.
+        file.seek_start();
+        let mut head = [0u8; 10];
+        assert_eq!(vfs.read(&mut file, &mut head).expect("reread"), 10);
+        assert_eq!(&head, &T_TXT_PHRASE[..10]);
+        // Empty file: immediate EOF on both access styles.
+        let mut empty = vfs.open("/EMPTY.TXT").expect("open empty");
+        let mut one = [0u8; 1];
+        assert_eq!(vfs.read(&mut empty, &mut one).expect("empty read"), 0);
+        assert_eq!(vfs.read_at(&empty, 0, &mut one).expect("empty read_at"), 0);
+    }
+
+    #[test]
+    fn vfs_sequential_reads_nested_file_chain() {
+        let mut vfs = test_mount();
+        let mut file = vfs.open("/EFI/BOOT/BOOTX64.EFI").expect("open efi");
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 333];
+        loop {
+            let n = vfs.read(&mut file, &mut buf).expect("sequential read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, t_efi_expected());
+    }
+
+    #[test]
+    fn vfs_nested_listing_and_directory_read_errors() {
+        let mut vfs = test_mount();
+        let mut names: Vec<String> = Vec::new();
+        let count = vfs
+            .list_path("/EFI/BOOT", &mut |e| {
+                names.push(e.name_str().to_string());
+                true
+            })
+            .expect("boot dir lists");
+        assert_eq!(count, 3);
+        assert_eq!(names, [".", "..", "BOOTX64.EFI"]);
+        let mut dir = vfs.open("/EFI").expect("open dir");
+        let mut buf = [0u8; 8];
+        assert_eq!(vfs.read(&mut dir, &mut buf), Err(StorageError::IsDirectory));
+        assert_eq!(
+            vfs.read_at(&dir, 0, &mut buf),
+            Err(StorageError::IsDirectory)
+        );
+        assert_eq!(
+            vfs.list_path("/SUPEROS.TXT", &mut |_| true),
+            Err(StorageError::NotDirectory)
+        );
+    }
+
+    #[test]
+    fn vfs_directory_chain_loop_is_bounded() {
+        let mut img = build_test_image(true);
+        // Fill the root sector with live entries (no end
+        // marker), then make its FAT chain point at itself:
+        // listing must error out after cluster_count steps,
+        // never spin forever.
+        let filler = t_dir_entry(&t_name83("SUPEROS", "TXT"), 0x20, 20, 1408);
+        let root_base = t_data_off(2);
+        for i in 0..16 {
+            img[root_base + i * 32..root_base + i * 32 + 32].copy_from_slice(&filler);
+        }
+        t_set_fat(&mut img, t_fat_sectors(), 2, 2);
+        let mut vfs = VfsMount::mount(SliceBlockDevice::new(&img)).expect("mount still works");
+        let mut reported = 0usize;
+        let result = vfs.list_path("/", &mut |_| {
+            reported += 1;
+            true
+        });
+        assert_eq!(result, Err(StorageError::BadClusterChain));
+        assert!(reported > 0);
     }
 }

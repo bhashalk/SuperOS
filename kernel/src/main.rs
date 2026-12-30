@@ -16,6 +16,8 @@
 //!    Ring-3 tasks enter via SYSCALL; IPC mailboxes connect tasks (M05).
 //!    Heap arena is carved from UEFI conventional memory (M06).
 //!    M07: IOAPIC routes IRQ0/IRQ1, PS/2 keyboard driver, device registry.
+//!    M08: ATA PIO block driver mounts the GPT ESP FAT32 volume
+//!    through the VFS and self-tests lookup + chain reads.
 //! 6. Self-tests: heap allocation (M06); driver framework (M07); `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
 //! 7. Emit the boot-success marker on serial and halt.
@@ -35,13 +37,14 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
     brand_string, find_usable_region, huge_1gib_entry, ioapic_entry, make_idt_entry,
-    memory_map_summary, pack_pixel, parse_address_sizes, parse_extended_leaf, parse_leaf1,
-    parse_logical_processors, syscall_star_msr, tss_descriptor_pair, DeviceInfo, DeviceRegistry,
-    DeviceState, HeapArena, HeapStats, KeyEvent, Ps2Decoder, TablePointer, AP_TRAMPOLINE_ADDR,
-    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE,
-    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    memory_map_summary, pack_pixel, parse_address_sizes, parse_ata_identify, parse_extended_leaf,
+    parse_leaf1, parse_logical_processors, syscall_star_msr, tss_descriptor_pair, AtaIdentify,
+    BlockDevice, Crc32, DeviceInfo, DeviceRegistry, DeviceState, HeapArena, HeapStats, KeyEvent,
+    Ps2Decoder, StorageError, TablePointer, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
+    BOOT_OK_MARKER, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
+    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    PIXEL_FORMAT_RGB, SECTOR_SIZE, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
 
 extern crate alloc;
@@ -1356,6 +1359,7 @@ fn driver_framework_init(
     ioapic_ready: bool,
     gop_ready: bool,
     ps2_ready: bool,
+    storage_ready: bool,
 ) {
     let devices = [
         DeviceInfo {
@@ -1406,6 +1410,22 @@ fn driver_framework_init(
             driver: "gop",
             state: device_state(gop_ready),
         },
+        DeviceInfo {
+            name: "ata0",
+            bus: "ATA",
+            irq: None,
+            vector: None,
+            driver: "ata-pio",
+            state: device_state(storage_ready),
+        },
+        DeviceInfo {
+            name: "esp-fat32",
+            bus: "ATA",
+            irq: None,
+            vector: None,
+            driver: "fat32",
+            state: device_state(storage_ready),
+        },
     ];
     for device in devices {
         let _ = register_device(device);
@@ -1425,6 +1445,418 @@ fn driver_framework_init(
                 device.state.as_str()
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// ATA PIO block driver + storage/VFS boot self-test (M08)
+//
+// The boot disk is the QEMU/real IDE primary master. After
+// ExitBootServices the firmware no longer drives it, so the
+// kernel polls it directly over the legacy task-file ports.
+// Every wait is bounded (the M07 lesson: an unbounded port
+// poll can eat the whole boot window on a missing device),
+// and reads are sector-at-a-time LBA28 PIO — slow but ample
+// for boot-time filesystem verification, and identical in
+// behaviour on QEMU and hardware. The GPT/FAT32/VFS logic
+// itself lives in lib.rs and is host-tested; this layer is
+// only IDENTIFY, sector transport, and the boot self-test
+// that exercises lookup + chain reads against the ESP.
+// ---------------------------------------------------------------------
+
+const ATA_BASE_PRIMARY: u16 = 0x1F0;
+const ATA_REG_DATA: u16 = 0;
+const ATA_REG_FEATURES: u16 = 1;
+const ATA_REG_SECTOR_COUNT: u16 = 2;
+const ATA_REG_LBA_LO: u16 = 3;
+const ATA_REG_LBA_MID: u16 = 4;
+const ATA_REG_LBA_HI: u16 = 5;
+const ATA_REG_DRIVE_HEAD: u16 = 6;
+const ATA_REG_STATUS: u16 = 7;
+const ATA_REG_COMMAND: u16 = 7;
+const ATA_REG_CONTROL: u16 = 6; // offset from base: alternate status
+
+const ATA_CMD_READ_SECTORS: u8 = 0x20;
+const ATA_CMD_IDENTIFY: u8 = 0xEC;
+
+const ATA_SR_BSY: u8 = 0x80;
+const ATA_SR_DRDY: u8 = 0x40;
+const ATA_SR_DF: u8 = 0x20;
+const ATA_SR_DRQ: u8 = 0x08;
+const ATA_SR_ERR: u8 = 0x01;
+
+/// Bound for every status poll below. QEMU answers in a
+/// handful of polls; a missing device surfaces as a timeout
+/// (error return) instead of a hung boot.
+const ATA_POLL_LIMIT: u32 = 1_000_000;
+
+unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+/// 400 ns delay after drive select: four reads of the
+/// alternate-status register (the canonical no-side-effect
+/// delay on the legacy bus).
+fn ata_delay_400ns(base: u16) {
+    for _ in 0..4 {
+        let _ = unsafe { inb(base + ATA_REG_CONTROL) };
+    }
+}
+
+fn ata_wait_not_busy(base: u16) -> Result<(), StorageError> {
+    for _ in 0..ATA_POLL_LIMIT {
+        let status = unsafe { inb(base + ATA_REG_STATUS) };
+        if status & (ATA_SR_ERR | ATA_SR_DF) != 0 {
+            return Err(StorageError::Io);
+        }
+        if status & ATA_SR_BSY == 0 {
+            return Ok(());
+        }
+    }
+    Err(StorageError::Io)
+}
+
+fn ata_wait_drq(base: u16) -> Result<(), StorageError> {
+    for _ in 0..ATA_POLL_LIMIT {
+        let status = unsafe { inb(base + ATA_REG_STATUS) };
+        if status & (ATA_SR_ERR | ATA_SR_DF) != 0 {
+            return Err(StorageError::Io);
+        }
+        if status & ATA_SR_BSY == 0 && status & ATA_SR_DRQ != 0 {
+            return Ok(());
+        }
+    }
+    Err(StorageError::Io)
+}
+
+/// Read one 512-byte sector (256 words) from the data port.
+fn ata_read_sector_words(base: u16, dest: &mut [u8]) {
+    debug_assert_eq!(dest.len(), SECTOR_SIZE);
+    for i in 0..SECTOR_SIZE / 2 {
+        let word = unsafe { inw(base + ATA_REG_DATA) };
+        dest[2 * i] = word as u8;
+        dest[2 * i + 1] = (word >> 8) as u8;
+    }
+}
+
+/// Sector-at-a-time LBA28 PIO reads of the primary master.
+fn ata_read_sectors_pio(base: u16, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+    if dest.is_empty() || dest.len() % SECTOR_SIZE != 0 {
+        return Err(StorageError::InvalidArgument);
+    }
+    for (index, chunk) in dest.chunks_mut(SECTOR_SIZE).enumerate() {
+        let sector = lba + index as u64;
+        ata_wait_not_busy(base)?;
+        unsafe {
+            // LBA mode (bit 6), master (bit 4 = 0), top LBA bits.
+            outb(
+                base + ATA_REG_DRIVE_HEAD,
+                0xE0 | ((sector >> 24) as u8 & 0x0F),
+            );
+            ata_delay_400ns(base);
+            outb(base + ATA_REG_FEATURES, 0);
+            outb(base + ATA_REG_SECTOR_COUNT, 1);
+            outb(base + ATA_REG_LBA_LO, sector as u8);
+            outb(base + ATA_REG_LBA_MID, (sector >> 8) as u8);
+            outb(base + ATA_REG_LBA_HI, (sector >> 16) as u8);
+            outb(base + ATA_REG_COMMAND, ATA_CMD_READ_SECTORS);
+        }
+        ata_wait_drq(base)?;
+        ata_read_sector_words(base, chunk);
+    }
+    Ok(())
+}
+
+/// Polled ATA PIO block device for the primary master.
+/// `sectors` is the LBA28-addressable capacity.
+#[derive(Debug, Clone, Copy)]
+struct AtaBlockDevice {
+    base: u16,
+    sectors: u64,
+}
+
+impl BlockDevice for AtaBlockDevice {
+    fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read_sectors(&self, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+        if dest.is_empty() || dest.len() % SECTOR_SIZE != 0 {
+            return Err(StorageError::InvalidArgument);
+        }
+        let count = (dest.len() / SECTOR_SIZE) as u64;
+        let end = lba
+            .checked_add(count)
+            .ok_or(StorageError::InvalidArgument)?;
+        if end > self.sectors || lba > 0x0FFF_FFFF {
+            return Err(StorageError::OutOfRange);
+        }
+        ata_read_sectors_pio(self.base, lba, dest)
+    }
+}
+
+/// Probe the primary master with IDENTIFY DRIVE. Returns the
+/// device (bounded to its LBA28 capacity) plus the decoded
+/// identify block. Every failure path logs and returns None —
+/// storage is probed before the scheduler starts, and an
+/// absent disk degrades boot instead of hanging it.
+fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
+    let base = ATA_BASE_PRIMARY;
+    unsafe { outb(base + ATA_REG_DRIVE_HEAD, 0xA0) }; // master, CHS bits don't care
+    ata_delay_400ns(base);
+    let status = unsafe { inb(base + ATA_REG_STATUS) };
+    if status == 0xFF {
+        let _ = writeln!(serial, "M08: ATA primary master absent (floating bus)");
+        return None;
+    }
+    if ata_wait_not_busy(base).is_err() {
+        let _ = writeln!(serial, "M08: ATA primary master not ready (busy/error)");
+        return None;
+    }
+    unsafe {
+        outb(base + ATA_REG_SECTOR_COUNT, 0);
+        outb(base + ATA_REG_LBA_LO, 0);
+        outb(base + ATA_REG_LBA_MID, 0);
+        outb(base + ATA_REG_LBA_HI, 0);
+        outb(base + ATA_REG_COMMAND, ATA_CMD_IDENTIFY);
+    }
+    if ata_wait_not_busy(base).is_err() || ata_wait_drq(base).is_err() {
+        let _ = writeln!(serial, "M08: ATA IDENTIFY failed (not an ATA disk?)");
+        return None;
+    }
+    let mut words = [0u16; 256];
+    for slot in words.iter_mut() {
+        *slot = unsafe { inw(base + ATA_REG_DATA) };
+    }
+    let identify = parse_ata_identify(&words);
+    let total = identify.total_sectors();
+    if total == 0 {
+        let _ = writeln!(serial, "M08: ATA IDENTIFY reports zero capacity");
+        return None;
+    }
+    // Transport is LBA28 PIO in M08; clamp the advertised
+    // capacity to what that addressing can reach.
+    let sectors = if identify.sectors_28 > 0 {
+        u64::from(identify.sectors_28)
+    } else {
+        core::cmp::min(total, 0x1000_0000)
+    };
+    let _ = writeln!(
+        serial,
+        "M08: ATA model='{}' sectors28={} sectors48={} lba48={}",
+        identify.model_str(),
+        identify.sectors_28,
+        identify.sectors_48,
+        identify.lba48_supported
+    );
+    Some((AtaBlockDevice { base, sectors }, identify))
+}
+
+/// Expected content of the ESP's /SUPEROS.TXT test file. The
+/// image builder (tools/build_image.py) writes exactly 32
+/// repetitions of this 44-byte phrase (1408 bytes, spanning
+/// three 512-byte clusters), so the kernel can verify the
+/// bytes it reads back without trusting the writer.
+const M08_TXT_PHRASE: &[u8] = b"SuperOS M08 storage and VFS self-test file.\n";
+const M08_TXT_REPEATS: u64 = 32;
+
+/// Boot storage bring-up: probe ATA, mount the GPT ESP's
+/// FAT32 volume through the VFS, then prove the whole stack
+/// by listing the root directory, streaming /SUPEROS.TXT
+/// (byte-exact pattern check), and reading
+/// /EFI/BOOT/BOOTX64.EFI (MZ + PE/x86-64 header checks and a
+/// full-content CRC32 over its FAT chain). Returns the live
+/// mount on success so the caller can retain it; `None` on
+/// any failure (boot continues degraded, CI gates on the
+/// `ok=true` line).
+fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
+    let _ = writeln!(serial, "M08: probing ATA primary master (PIO)...");
+    let (dev, _identify) = ata_probe(serial)?;
+    let mut vfs = match VfsMount::mount(dev) {
+        Ok(vfs) => vfs,
+        Err(err) => {
+            let _ = writeln!(serial, "M08: VFS mount failed error={}", err.as_str());
+            return None;
+        }
+    };
+    let part = vfs.partition();
+    let _ = writeln!(
+        serial,
+        "M08: GPT ESP LBA {}..{} mounted fat32 label='{}' clusters={} root_cluster={} spc={}",
+        part.first_lba,
+        part.last_lba,
+        vfs.label(),
+        vfs.cluster_count(),
+        vfs.root_cluster(),
+        vfs.sectors_per_cluster()
+    );
+    let mut ok = true;
+
+    // Root listing: expect the volume label skipped, leaving
+    // SUPEROS.TXT, EFI and EMPTY.TXT.
+    let mut root_count = 0usize;
+    let mut saw_txt = false;
+    let mut saw_efi = false;
+    let mut saw_empty = false;
+    match vfs.list_path("/", &mut |entry| {
+        let _ = writeln!(
+            serial,
+            "M08: root entry '{}' {} size={} cluster={}",
+            entry.name_str(),
+            if entry.is_directory() { "dir" } else { "file" },
+            entry.size,
+            entry.first_cluster
+        );
+        match entry.name_str() {
+            "SUPEROS.TXT" => saw_txt = true,
+            "EFI" => saw_efi = true,
+            "EMPTY.TXT" => saw_empty = true,
+            _ => {}
+        }
+        true
+    }) {
+        Ok(count) => root_count = count,
+        Err(err) => {
+            let _ = writeln!(serial, "M08: root listing failed error={}", err.as_str());
+            ok = false;
+        }
+    }
+    ok &= saw_txt && saw_efi && saw_empty && root_count == 3;
+
+    // /SUPEROS.TXT: size, byte-exact phrase repetitions, CRC.
+    let mut txt_ok = false;
+    match vfs.open("/SUPEROS.TXT") {
+        Ok(mut file) => {
+            let expected_size = (M08_TXT_PHRASE.len() as u64 * M08_TXT_REPEATS) as u32;
+            let mut crc = Crc32::new();
+            let mut pos = 0u64;
+            let mut good = file.size == expected_size && !file.is_directory;
+            let mut buf = [0u8; 100];
+            loop {
+                match vfs.read(&mut file, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        crc.update(&buf[..n]);
+                        for &byte in &buf[..n] {
+                            if byte != M08_TXT_PHRASE[(pos % M08_TXT_PHRASE.len() as u64) as usize]
+                            {
+                                good = false;
+                            }
+                            pos += 1;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            serial,
+                            "M08: SUPEROS.TXT read failed error={}",
+                            err.as_str()
+                        );
+                        good = false;
+                        break;
+                    }
+                }
+            }
+            txt_ok = good && pos == u64::from(file.size);
+            let _ = writeln!(
+                serial,
+                "M08: file /SUPEROS.TXT size={} crc32={:#010x} content_ok={}",
+                file.size,
+                crc.finish(),
+                txt_ok
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(
+                serial,
+                "M08: open /SUPEROS.TXT failed error={}",
+                err.as_str()
+            );
+        }
+    }
+    ok &= txt_ok;
+
+    // /EFI/BOOT/BOOTX64.EFI: nested lookup, MZ/PE/x86-64
+    // header validation, then a full sequential CRC32 pass
+    // over the file's FAT chain.
+    let mut efi_ok = false;
+    match vfs.open("/EFI/BOOT/BOOTX64.EFI") {
+        Ok(mut file) => {
+            let mut header_ok = file.size >= 4096 && !file.is_directory;
+            let mut hdr = [0u8; 64];
+            let n = vfs.read_at(&file, 0, &mut hdr).unwrap_or(0);
+            header_ok &= n == 64 && &hdr[0..2] == b"MZ";
+            let pe_off = if n >= 64 {
+                u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]])
+            } else {
+                0
+            };
+            header_ok &= pe_off > 0 && u64::from(pe_off) + 6 <= u64::from(file.size);
+            let mut sig = [0u8; 6];
+            let sn = if header_ok {
+                vfs.read_at(&file, u64::from(pe_off), &mut sig).unwrap_or(0)
+            } else {
+                0
+            };
+            let machine = if sn == 6 {
+                u16::from_le_bytes([sig[4], sig[5]])
+            } else {
+                0
+            };
+            header_ok &= sn == 6 && &sig[0..4] == b"PE\0\0" && machine == 0x8664;
+            let mut crc = Crc32::new();
+            let mut total = 0u64;
+            let mut good = header_ok;
+            let mut buf = [0u8; SECTOR_SIZE];
+            loop {
+                match vfs.read(&mut file, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        crc.update(&buf[..n]);
+                        total += n as u64;
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            serial,
+                            "M08: BOOTX64.EFI read failed error={}",
+                            err.as_str()
+                        );
+                        good = false;
+                        break;
+                    }
+                }
+            }
+            good &= total == u64::from(file.size);
+            efi_ok = good;
+            let _ = writeln!(
+                serial,
+                "M08: file /EFI/BOOT/BOOTX64.EFI size={} crc32={:#010x} mz_pe_x64={} chain_ok={}",
+                file.size,
+                crc.finish(),
+                header_ok,
+                total == u64::from(file.size)
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(
+                serial,
+                "M08: open /EFI/BOOT/BOOTX64.EFI failed error={}",
+                err.as_str()
+            );
+        }
+    }
+    ok &= efi_ok;
+
+    let _ = writeln!(
+        serial,
+        "M08: storage+vfs verified ok={} (ATA PIO + GPT ESP + FAT32 + VFS lookup/read)",
+        ok
+    );
+    if ok {
+        Some(vfs)
+    } else {
+        None
     }
 }
 
@@ -2484,7 +2916,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.7.0 (M07 Driver Framework) starting on x86_64"
+        "SuperOS 0.8.0 (M08 Storage and VFS) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -2849,6 +3281,14 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         );
     }
 
+    // ---- M08: ATA PIO + GPT/FAT32/VFS mount (interrupts still off;
+    // the polling driver needs no IRQ). The mount is retained in
+    // `_storage_vfs` for the rest of boot; later milestones will
+    // expose it to tasks once locking/syscalls catch up.
+    let storage_vfs = storage_init(&mut serial);
+    let storage_ready = storage_vfs.is_some();
+    let _storage_vfs = storage_vfs;
+
     // ---- M07: PS/2 keyboard init + device registry (before first sti,
     // so the decoder self-test cannot race the IRQ1 handler).
     let ps2_ready = ps2_init(&mut serial);
@@ -2873,6 +3313,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         ioapic_route_ok,
         gop_ready,
         ps2_ready,
+        storage_ready,
     );
     let ps2_decoder_ok = if ps2_ready {
         ps2_decoder_self_test(&mut serial)
@@ -3096,6 +3537,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         device_registry_initialized_count(),
         device_registry_count(),
         ps2_decoder_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M08: storage+vfs ready={} (ATA PIO disk, FAT32 ESP mounted via VFS)",
+        storage_ready
     );
 
     let _ = writeln!(
