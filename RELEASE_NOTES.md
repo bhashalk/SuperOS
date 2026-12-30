@@ -1,19 +1,21 @@
-# SuperOS 0.19.0-alpha — Release Notes
+# SuperOS 0.20.0-beta — Release Notes
 
-**M19 Alpha Release.** The first packaged SuperOS artifact:
-a versioned, checksummed, host-verified boot image produced
-by [`scripts/build-release.sh`](scripts/build-release.sh) and
-CI (see below). Version identity lives in lib constants
-(`SUPEROS_VERSION_*` in `kernel/src/lib.rs`, mirrored by
-`kernel/Cargo.toml`) and is shown by the boot banner, the
-terminal `ver` command, and the About window.
+**M20 Beta Release.** Builds on the M19 alpha artifact
+(versioned, checksummed, host-verified) with a writable
+system: the VFS creates and deletes real files on the ESP,
+`/SUPEROS.CFG` provisioning configures the shell user, and
+a GUI Install app drives the system installer. Version
+identity lives in lib constants (`SUPEROS_VERSION_*` in
+`kernel/src/lib.rs`, mirrored by `kernel/Cargo.toml`) and
+is shown by the boot banner, the terminal `ver` command,
+window titles, and the About window.
 
 ## Running it
 
 ```bash
 scripts/build-release.sh        # or use the CI artifact
 qemu-system-x86_64 \
-  -drive file=artifacts/super-os-0.19.0-alpha.img,format=raw,if=ide,index=0 \
+  -drive file=artifacts/super-os-0.20.0-beta.img,format=raw,if=ide,index=0 \
   -bios /usr/share/OVMF/OVMF_CODE_4M.fd \
   -m 256M -smp 4 -display default
 ```
@@ -22,10 +24,10 @@ CI proves the image twice per run: it boots the source image
 and installs onto a blank disk (M17), byte-verifies the
 installed copy host-side, then boots the installed disk —
 every run ending in a real ACPI S5 power-off. The boot-test
-gate requires the full M08–M19 verification chain
-(`M19: release verified ok=true`, subsystems 14/14).
+gate requires the full M08–M20 verification chain
+(`M20: beta verified ok=true`, subsystems 17/17).
 
-## What's in the alpha
+## What's in the beta
 
 - **Boot & kernel core (M01–M06):** UEFI-first Rust `no_std`
   kernel; GDT/IDT, identity paging, PIC/PIT + LAPIC
@@ -37,6 +39,15 @@ gate requires the full M08–M19 verification chain
   streams the ESP payload across; backup-GPT recovery when
   the primary header is lost. From the desktop, the
   Terminal `install` command runs the same installer (M19).
+- **Beta features (M20):** in-place FAT32 file writes via
+  the Terminal (`note <text>` creates/overwrites
+  `/NOTE.TXT`, `del` removes it; chains freed/reallocated
+  in both FATs, FSInfo maintained); `/SUPEROS.CFG`
+  (`user=…`, `accent=…`) shipped on the ESP, copied by the
+  installer, and applied to the shell user shown in About;
+  a GUI Install app (start menu + desktop icon) whose
+  button runs the same M17 installer phase and reports
+  status on the window.
 - **Processes (M05, M09):** ring-3 tasks in per-task page
   tables, SYSCALL ABI (write/yield/getpid/IPC/exit), mailbox
   IPC, fault containment for bad user pointers.
@@ -52,23 +63,25 @@ gate requires the full M08–M19 verification chain
 - **Integration (M18):** aggregated subsystem report,
   live input-ring session, ring-3 service app IPC rounds.
 
-## Known limitations (alpha)
+## Known limitations (beta)
 
 - The desktop is exercised by scripted CI sessions plus the
   live ring path; there is no persistent user session model,
-  window content beyond the three built-in apps, or bundled
-  third-party applications.
+  window content beyond the four built-in apps, or bundled
+  third-party applications. File writes are single-file
+  create/overwrite/delete (no rename, no directories).
 - Storage is a single ESP on the primary IDE channel
   (LBA28 PIO); the installer triggers on target-disk
   presence or the Terminal `install` command.
 - Networking is kernel-side polling (no user socket API);
   audio output devices are PC speaker + AC'97 only.
-- No writable system configuration store, package system,
-  or multi-user support yet (post-alpha roadmap).
+- `/SUPEROS.CFG` is read-only provisioning (no settings
+  GUI yet); no package system or multi-user support yet
+  (post-beta roadmap).
 
 ## Verification
 
-- 128 host unit tests (`cargo test -p superos-kernel --lib`),
+- 132 host unit tests (`cargo test -p superos-kernel --lib`),
   clippy `-D warnings` on the UEFI target, `cargo fmt` —
   all in CI on every push.
 - Boot proof is CI-only (QEMU/OVMF): source boot, install,

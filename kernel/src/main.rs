@@ -54,17 +54,18 @@ use superos_kernel::{
     tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
     write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite, Crc32,
     Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo,
-    Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr,
-    KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect,
-    StorageError, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
-    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
-    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS,
-    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME,
-    SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
-    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind,
+    InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc,
+    Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
+    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
+    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
+    M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR,
+    TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
+    USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -1916,7 +1917,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     );
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1931,6 +1932,9 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.installer,
         report.recovery,
         report.desktop_installer,
+        report.install_app,
+        report.vfs_write,
+        report.config,
         report.live_session,
         report.user_app
     );
@@ -1947,6 +1951,13 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         all_ok,
         SUPEROS_VERSION_STR,
         SUPEROS_CODENAME,
+        report.ok_count(),
+        report.total()
+    );
+    let _ = writeln!(
+        serial,
+        "M20: beta verified ok={} (config + install app + vfs write lifecycle, subsystems {}/{})",
+        all_ok,
         report.ok_count(),
         report.total()
     );
@@ -2113,6 +2124,7 @@ fn install_to_target(
     )?;
     copy_esp_file(serial, source, &mut writer, "/SUPEROS.TXT", "SUPEROS.TXT")?;
     copy_esp_file(serial, source, &mut writer, "/FONT.PSF", "FONT.PSF")?;
+    copy_esp_file(serial, source, &mut writer, "/SUPEROS.CFG", "SUPEROS.CFG")?;
     writer.finalize()?;
     let _ = writeln!(
         serial,
@@ -2161,7 +2173,12 @@ fn verify_installed(
     let mut check = VfsMount::mount(*target)?;
     let mut efi_bytes = 0u64;
     let mut all_ok = true;
-    for path in ["/EFI/BOOT/BOOTX64.EFI", "/SUPEROS.TXT", "/FONT.PSF"] {
+    for path in [
+        "/EFI/BOOT/BOOTX64.EFI",
+        "/SUPEROS.TXT",
+        "/FONT.PSF",
+        "/SUPEROS.CFG",
+    ] {
         let want = source.lookup(path)?;
         let got = check.lookup(path)?;
         if want.size != got.size {
@@ -4359,8 +4376,15 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let windows_ok = window_phase(&mut serial, gop_info);
 
-    let (desktop_ok, applications_ok, session_ok, installer_cmd_ok) =
-        desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
+    let (
+        desktop_ok,
+        applications_ok,
+        session_ok,
+        installer_cmd_ok,
+        install_app_ok,
+        vfs_write_ok,
+        config_ok,
+    ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
 
@@ -4383,6 +4407,9 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             installer: installer_ok,
             recovery: recovery_ok,
             desktop_installer: installer_cmd_ok,
+            install_app: install_app_ok,
+            vfs_write: vfs_write_ok,
+            config: config_ok,
             live_session: session_ok,
             user_app: false,
         },
@@ -7015,6 +7042,7 @@ fn app_default_rect(app: AppKind) -> Rect {
         AppKind::Terminal => Rect::new(96, 72, 460, 270),
         AppKind::Files => Rect::new(430, 170, 420, 260),
         AppKind::About => Rect::new(150, 330, 380, 210),
+        AppKind::Install => Rect::new(120, 110, 360, 220),
     }
 }
 
@@ -7035,6 +7063,23 @@ fn pointer_click(desk: &mut Desktop, x: i32, y: i32, sw: i32, sh: i32) -> Deskto
 
 /// List a directory on the ESP via the VFS (prepends the ".."
 /// pseudo-entry outside the root).
+/// Read a whole ESP file into memory (small provisioning
+/// files only; used for /SUPEROS.CFG and the /NOTE.TXT
+/// read-back proof in the M20 beta session).
+fn esp_read_all(m: &mut VfsMount<AtaBlockDevice>, path: &str) -> Option<Vec<u8>> {
+    let mut f = m.open(path).ok()?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; SECTOR_SIZE];
+    loop {
+        let n = m.read(&mut f, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Some(out)
+}
+
 fn esp_list(m: &mut VfsMount<AtaBlockDevice>, path: &str) -> Vec<FilesEntry> {
     let mut out: Vec<FilesEntry> = Vec::new();
     if path != "/" {
@@ -7093,16 +7138,16 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return (false, false, false, false);
+        return (false, false, false, false, false, false, false);
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return (false, false, false, false);
+        return (false, false, false, false, false, false, false);
     };
     let sw = rw as i32;
     let sh = rh as i32;
@@ -7119,6 +7164,17 @@ fn desktop_phase(
     let saw_font = cur_entries.iter().any(|e| e.name_str() == "FONT.PSF");
     let saw_efi = cur_entries.iter().any(|e| e.name_str() == "EFI");
     let esp_ok = saw_txt && saw_font && saw_efi && !cur_entries.is_empty();
+
+    // -- M20 provisioning: /SUPEROS.CFG loaded from the ESP
+    //    (written by the image builder, copied by the
+    //    installer); parsed values configure the shell.
+    let (config, config_ok) = match storage.as_mut() {
+        Some(m) => match esp_read_all(m, "/SUPEROS.CFG") {
+            Some(bytes) => (SuperOsConfig::parse(&bytes), true),
+            None => (SuperOsConfig::DEFAULT, false),
+        },
+        None => (SuperOsConfig::DEFAULT, false),
+    };
     let _ = writeln!(
         serial,
         "M13: ESP listing entries={} saw_txt={} saw_font={} saw_efi={}",
@@ -7145,7 +7201,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.19.0 kernel",
+        "SuperOS 0.20.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7187,7 +7243,7 @@ fn desktop_phase(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return (false, false, false, false);
+            return (false, false, false, false, false, false, false);
         }
     };
 
@@ -7277,7 +7333,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.19.0 (M19 Alpha Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.20.0 (M19 Alpha Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7534,7 +7590,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("0.19.0") {
+                if line.contains("0.20.0") {
                     saw_version = true;
                 }
             }
@@ -7587,6 +7643,98 @@ fn desktop_phase(
             "M19: desktop installer verified ok={} (terminal install command -> installer phase)",
             ok
         );
+        ok
+    };
+
+    // -- M20 beta session: provisioning applied, the Install
+    //    app button drives the installer phase, and the
+    //    `note`/`del` terminal commands run the VFS write
+    //    lifecycle on the ESP (create + read-back + delete).
+    desk.set_user_name(&config.user[..config.user_len]);
+    let _ = writeln!(
+        serial,
+        "M20: config loaded ok={} user={}",
+        config_ok,
+        config.user_str()
+    );
+    let install_app_ok = {
+        let rect = Rect::new(120, 110, 360, 220);
+        let opened = desk.open_app(AppKind::Install, rect).is_some();
+        let btn = Desktop::install_button_rect(&rect);
+        let (cx, cy) = (btn.x + btn.w / 2, btn.y + btn.h / 2);
+        desk.pointer_down(cx, cy);
+        let act = desk.pointer_up(cx, cy, sw, sh);
+        let mut ok = opened && act == DesktopAction::InstallRequest;
+        if ok {
+            let (inst_ok, _rec_ok) = match storage.as_mut() {
+                Some(m) => installer_phase(serial, Some(&mut **m)),
+                None => installer_phase(serial, None),
+            };
+            desk.set_install_status(inst_ok);
+            ok = inst_ok && desk.install_status() == InstallStatus::Done;
+        }
+        let _ = writeln!(serial, "M20: install app verified ok={}", ok);
+        ok
+    };
+    let vfs_write_ok = {
+        // Refocus the Terminal (the Install app took focus).
+        let trect = desk
+            .wm()
+            .get(term_id)
+            .map(|w| w.rect)
+            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+        desk.pointer_down(trect.x + 30, trect.y + 40);
+        desk.pointer_up(trect.x + 30, trect.y + 40, sw, sh);
+        let type_line = |desk: &mut Desktop, text: &[u8]| {
+            for &ch in text {
+                desk.key_event(KeyEvent {
+                    ascii: ch,
+                    pressed: true,
+                });
+            }
+            desk.key_event(KeyEvent {
+                ascii: b'\n',
+                pressed: true,
+            })
+        };
+        let mut ok;
+        // `note beta-ready`: write /NOTE.TXT and read it back.
+        let act = type_line(&mut desk, b"note beta-ready");
+        ok = act == DesktopAction::NoteRequest;
+        if ok {
+            let payload: Vec<u8> = desk.pending_note().to_vec();
+            let written = match storage.as_mut() {
+                Some(m) => {
+                    m.write_file_create("/NOTE.TXT", &payload).is_ok()
+                        && esp_read_all(m, "/NOTE.TXT").as_deref() == Some(payload.as_slice())
+                }
+                None => false,
+            };
+            desk.term_push_line(if written {
+                "note: written and verified"
+            } else {
+                "note: write failed"
+            });
+            ok = written;
+        }
+        // `del`: remove /NOTE.TXT and confirm it is gone.
+        if ok {
+            let act = type_line(&mut desk, b"del");
+            ok = act == DesktopAction::DeleteNoteRequest;
+            if ok {
+                let deleted = match storage.as_mut() {
+                    Some(m) => m.delete_file("/NOTE.TXT").is_ok() && m.lookup("/NOTE.TXT").is_err(),
+                    None => false,
+                };
+                desk.term_push_line(if deleted {
+                    "del: NOTE.TXT removed"
+                } else {
+                    "del: remove failed"
+                });
+                ok = deleted;
+            }
+        }
+        let _ = writeln!(serial, "M20: vfs write verified ok={}", ok);
         ok
     };
 
@@ -7737,7 +7885,15 @@ fn desktop_phase(
         "M14: applications verified ok={} (terminal commands, files navigation, pointer drag, live input, flush readback)",
         verified
     );
-    (verified13, verified, session_ok, installer_cmd_ok)
+    (
+        verified13,
+        verified,
+        session_ok,
+        installer_cmd_ok,
+        install_app_ok,
+        vfs_write_ok,
+        config_ok,
+    )
 }
 
 // ---------------------------------------------------------------------

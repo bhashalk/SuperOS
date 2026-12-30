@@ -21,11 +21,11 @@ pub const SUPEROS_VERSION_MAJOR: u32 = 0;
 pub const SUPEROS_VERSION_MINOR: u32 = 19;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "0.19.0";
+pub const SUPEROS_VERSION_STR: &str = "0.20.0";
 /// Release codename (Alpha until 1.0 Stable).
-pub const SUPEROS_CODENAME: &str = "Alpha";
+pub const SUPEROS_CODENAME: &str = "Beta";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.19.0 (M19 Alpha Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.20.0 (M19 Alpha Release)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -2896,6 +2896,12 @@ pub struct SystemReport {
     /// Terminal `install` command drove the installer phase
     /// from the desktop shell (M19).
     pub desktop_installer: bool,
+    /// Install app window button drove the installer (M20).
+    pub install_app: bool,
+    /// VFS write lifecycle proven (note write/read-back/del) (M20).
+    pub vfs_write: bool,
+    /// /SUPEROS.CFG loaded and parsed (M20).
+    pub config: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2907,7 +2913,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        14
+        17
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2925,6 +2931,9 @@ impl SystemReport {
             self.installer,
             self.recovery,
             self.desktop_installer,
+            self.install_app,
+            self.vfs_write,
+            self.config,
             self.live_session,
             self.user_app,
         ]
@@ -2941,7 +2950,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 14] = [
+        const NAMES: [&str; 17] = [
             "storage",
             "isolation",
             "networking",
@@ -2954,6 +2963,9 @@ impl SystemReport {
             "installer",
             "recovery",
             "desktop_installer",
+            "install_app",
+            "vfs_write",
+            "config",
             "live_session",
             "user_app",
         ];
@@ -2970,6 +2982,9 @@ impl SystemReport {
             self.installer,
             self.recovery,
             self.desktop_installer,
+            self.install_app,
+            self.vfs_write,
+            self.config,
             self.live_session,
             self.user_app,
         ];
@@ -3065,6 +3080,512 @@ pub fn m18_response_valid(resp: &M18AppResponse, want_op: u32, want_arg: u32) ->
                 && m18_app_checksum(resp.op, resp.pid, resp.arg, resp.value) == resp.checksum
         }
         None => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Beta provisioning primitives (M20): /SUPEROS.CFG parsing and
+// in-place FAT32 file create/delete on a mounted volume.
+// ---------------------------------------------------------------------
+
+/// Parsed `/SUPEROS.CFG` provisioning file (written by the
+/// image builder and copied by the installer): `key=value`
+/// lines; unknown keys are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperOsConfig {
+    pub user: [u8; 16],
+    pub user_len: usize,
+    pub accent: u32,
+}
+
+impl SuperOsConfig {
+    /// Defaults when the file or a key is absent.
+    pub const DEFAULT: Self = Self {
+        user: [b'u', b's', b'e', b'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        user_len: 4,
+        accent: 0,
+    };
+
+    /// Parse `key=value` lines (`user=…`, `accent=<decimal>`).
+    /// Values are truncated to fit; malformed lines are skipped.
+    pub fn parse(bytes: &[u8]) -> Self {
+        let mut cfg = Self::DEFAULT;
+        for raw in bytes.split(|b| *b == b'\n') {
+            let line = match raw.last() {
+                Some(b'\r') => &raw[..raw.len() - 1],
+                _ => raw,
+            };
+            if let Some(v) = line.strip_prefix(b"user=".as_slice()) {
+                cfg.user = [0; 16];
+                let n = core::cmp::min(v.len(), 15);
+                cfg.user[..n].copy_from_slice(&v[..n]);
+                cfg.user_len = n;
+            } else if let Some(v) = line.strip_prefix(b"accent=".as_slice()) {
+                let mut acc: u32 = 0;
+                let mut any = false;
+                for &c in v {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    any = true;
+                    acc = acc.wrapping_mul(10).wrapping_add(u32::from(c - b'0'));
+                }
+                if any {
+                    cfg.accent = acc;
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Configured user name as UTF-8 ("" when unset).
+    pub fn user_str(&self) -> &str {
+        let end = self.user_len.min(self.user.len());
+        core::str::from_utf8(&self.user[..end]).unwrap_or("")
+    }
+}
+
+/// Outcome of the most recent installer run launched from the
+/// desktop Install app (M20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStatus {
+    NotRun,
+    Done,
+    Failed,
+}
+
+/// One located directory slot on a FAT32 volume (M20 writes).
+struct DirSlot {
+    lba: u64,
+    off: usize,
+    first: u32,
+    attr: u8,
+}
+
+impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
+    fn fat_lba(&self, fat_index: u32, sector_in_fat: u32) -> u64 {
+        self.fat_start_lba()
+            + u64::from(fat_index) * u64::from(self.fat_size_sectors)
+            + u64::from(sector_in_fat)
+    }
+
+    /// Read-modify-write one FAT entry in every FAT copy.
+    fn set_fat_entry(&mut self, cluster: u32, value: u32) -> Result<(), StorageError> {
+        for fat in 0..u32::from(self.num_fats) {
+            let off = (cluster * 4) as usize;
+            let lba = self.fat_lba(fat, (off / SECTOR_SIZE) as u32);
+            let within = off % SECTOR_SIZE;
+            let mut sec = [0u8; SECTOR_SIZE];
+            self.dev.read_sector(lba, &mut sec)?;
+            sec[within..within + 4].copy_from_slice(&value.to_le_bytes());
+            self.dev.write_sectors(lba, &sec)?;
+        }
+        Ok(())
+    }
+
+    /// Allocate one free cluster (entry 0), marked end-of-chain
+    /// in every FAT. Sector-wise scan.
+    fn alloc_cluster(&mut self) -> Result<u32, StorageError> {
+        let max_cluster = self.cluster_count + 1;
+        let mut sector = 0u32;
+        while (sector as usize * SECTOR_SIZE) / 4 <= max_cluster as usize {
+            let mut sec = [0u8; SECTOR_SIZE];
+            self.dev.read_sector(self.fat_lba(0, sector), &mut sec)?;
+            for i in 0..SECTOR_SIZE / 4 {
+                let cluster = (sector as usize * SECTOR_SIZE) / 4 + i;
+                if cluster < 2 || cluster > max_cluster as usize {
+                    continue;
+                }
+                let v = u32::from_le_bytes(sec[i * 4..i * 4 + 4].try_into().unwrap());
+                if v & FAT_ENTRY_MASK == 0 {
+                    let cluster = cluster as u32;
+                    self.set_fat_entry(cluster, FAT_EOC)?;
+                    return Ok(cluster);
+                }
+            }
+            sector += 1;
+        }
+        Err(StorageError::OutOfRange)
+    }
+
+    /// Zero a whole FAT chain in every FAT; returns the number
+    /// of clusters freed.
+    fn free_chain(&mut self, first: u32) -> Result<u32, StorageError> {
+        let mut freed = 0u32;
+        let mut cluster = first;
+        let mut guard = 0u32;
+        while (2..FAT32_EOC_MIN).contains(&cluster) {
+            if guard > self.cluster_count {
+                return Err(StorageError::BadClusterChain);
+            }
+            guard += 1;
+            let next = self.read_fat_entry(cluster)?;
+            self.set_fat_entry(cluster, 0)?;
+            freed += 1;
+            if next >= FAT32_EOC_MIN {
+                break;
+            }
+            cluster = next;
+        }
+        Ok(freed)
+    }
+
+    /// Locate a directory slot by 8.3 name. Returns
+    /// (slot_lba, slot_off, first_cluster, size, attr).
+    fn find_slot(
+        &mut self,
+        dir_cluster: u32,
+        name11: &[u8; 11],
+    ) -> Result<Option<DirSlot>, StorageError> {
+        let mut cluster = dir_cluster;
+        let mut guard = 0u32;
+        loop {
+            if !(2..FAT32_EOC_MIN).contains(&cluster) || guard > self.cluster_count {
+                return Ok(None);
+            }
+            guard += 1;
+            for s in 0..u32::from(self.sectors_per_cluster) {
+                let lba = self.cluster_lba(cluster)? + u64::from(s);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lba, &mut sec)?;
+                for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+                    if sec[off] == 0x00 {
+                        return Ok(None);
+                    }
+                    if sec[off] == 0xE5 {
+                        continue;
+                    }
+                    if &sec[off..off + 11] == name11 {
+                        let hi = u16::from_le_bytes(
+                            sec[off + 20..off + 22]
+                                .try_into()
+                                .map_err(|_| StorageError::Io)?,
+                        );
+                        let lo = u16::from_le_bytes(
+                            sec[off + 26..off + 28]
+                                .try_into()
+                                .map_err(|_| StorageError::Io)?,
+                        );
+                        return Ok(Some(DirSlot {
+                            lba,
+                            off,
+                            first: (u32::from(hi) << 16) | u32::from(lo),
+                            attr: sec[off + 11],
+                        }));
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// First free (0x00/0xE5) slot in a directory chain,
+    /// extending the chain by one zeroed cluster when full.
+    fn alloc_slot(&mut self, dir_cluster: u32) -> Result<(u64, usize), StorageError> {
+        let mut cluster = dir_cluster;
+        let mut guard = 0u32;
+        loop {
+            if !(2..FAT32_EOC_MIN).contains(&cluster) || guard > self.cluster_count {
+                return Err(StorageError::BadClusterChain);
+            }
+            guard += 1;
+            for s in 0..u32::from(self.sectors_per_cluster) {
+                let lba = self.cluster_lba(cluster)? + u64::from(s);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lba, &mut sec)?;
+                for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+                    if sec[off] == 0x00 || sec[off] == 0xE5 {
+                        return Ok((lba, off));
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => {
+                    // Extend: append a fresh zeroed cluster.
+                    let new_cluster = self.alloc_cluster()?;
+                    self.set_fat_entry(cluster, new_cluster)?;
+                    let zero = [0u8; SECTOR_SIZE];
+                    for s in 0..u32::from(self.sectors_per_cluster) {
+                        self.dev
+                            .write_sectors(self.cluster_lba(new_cluster)? + u64::from(s), &zero)?;
+                    }
+                    return Ok((self.cluster_lba(new_cluster)?, 0));
+                }
+            }
+        }
+    }
+
+    fn write_entry(
+        &mut self,
+        slot_lba: u64,
+        slot_off: usize,
+        name11: &[u8; 11],
+        first: u32,
+        size: u32,
+    ) -> Result<(), StorageError> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        self.dev.read_sector(slot_lba, &mut sec)?;
+        let entry = &mut sec[slot_off..slot_off + DIR_ENTRY_SIZE];
+        entry.fill(0);
+        entry[0..11].copy_from_slice(name11);
+        entry[11] = 0x20; // archive
+        entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+        self.dev.write_sectors(slot_lba, &sec)
+    }
+
+    fn mark_deleted(&mut self, slot_lba: u64, slot_off: usize) -> Result<(), StorageError> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        self.dev.read_sector(slot_lba, &mut sec)?;
+        sec[slot_off] = 0xE5;
+        self.dev.write_sectors(slot_lba, &sec)
+    }
+
+    /// Adjust the FSInfo free-cluster count (primary + backup
+    /// copies) by `delta`. Best-effort: locations without a
+    /// valid FSInfo signature are skipped.
+    fn adjust_fsinfo(&mut self, delta: i64) -> Result<(), StorageError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        for rel in [1u64, 7u64] {
+            let lba = self.partition.first_lba + rel;
+            let mut sec = [0u8; SECTOR_SIZE];
+            self.dev.read_sector(lba, &mut sec)?;
+            if u32::from_le_bytes(sec[0..4].try_into().unwrap()) != 0x4161_5252 {
+                continue;
+            }
+            let free = u32::from_le_bytes(sec[488..492].try_into().unwrap());
+            let updated = (i64::from(free) + delta).clamp(0, i64::from(u32::MAX)) as u32;
+            sec[488..492].copy_from_slice(&updated.to_le_bytes());
+            self.dev.write_sectors(lba, &sec)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve `path` to (parent directory cluster, 8.3 name).
+    fn resolve_parent(&mut self, path: &str) -> Result<(u32, [u8; 11]), StorageError> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument);
+        }
+        let (parent, name) = match trimmed.rfind('/') {
+            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+            None => ("", trimmed),
+        };
+        if name.is_empty() {
+            return Err(StorageError::InvalidArgument);
+        }
+        let name11 = fat_name11(name)?;
+        if parent.is_empty() {
+            return Ok((self.root_cluster, name11));
+        }
+        let info = self.lookup(parent)?;
+        if info.attr & FAT_ATTR_DIRECTORY == 0 {
+            return Err(StorageError::NotDirectory);
+        }
+        let dir_cluster = if info.first_cluster == 0 {
+            self.root_cluster
+        } else {
+            info.first_cluster
+        };
+        Ok((dir_cluster, name11))
+    }
+
+    /// Create or overwrite a regular file with `data`:
+    /// truncates any existing file (freeing its chain), writes
+    /// the new chain, and publishes one directory entry.
+    /// Best-effort failure handling: a failed write frees the
+    /// partial chain and drops the slot rather than leaving a
+    /// corrupt entry.
+    pub fn write_file_create(&mut self, path: &str, data: &[u8]) -> Result<(), StorageError> {
+        let (dir_cluster, name11) = self.resolve_parent(path)?;
+        let mut delta: i64 = 0;
+        let (slot_lba, slot_off) = match self.find_slot(dir_cluster, &name11)? {
+            Some(slot) => {
+                if slot.attr & FAT_ATTR_DIRECTORY != 0 {
+                    return Err(StorageError::IsDirectory);
+                }
+                delta += i64::from(self.free_chain(slot.first)?);
+                (slot.lba, slot.off)
+            }
+            None => self.alloc_slot(dir_cluster)?,
+        };
+        let cluster_bytes = u64::from(self.sectors_per_cluster) * SECTOR_SIZE as u64;
+        let mut first = 0u32;
+        let mut prev = 0u32;
+        let mut allocated: u32 = 0;
+        let mut written = 0usize;
+        let mut result: Result<(), StorageError> = Ok(());
+        while written < data.len() {
+            let cl = match self.alloc_cluster() {
+                Ok(cl) => cl,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            allocated += 1;
+            delta -= 1;
+            if first == 0 {
+                first = cl;
+            }
+            if prev != 0 {
+                if let Err(e) = self.set_fat_entry(prev, cl) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            prev = cl;
+            let take_total = core::cmp::min(data.len() - written, cluster_bytes as usize);
+            let mut done = 0usize;
+            let mut s = 0u32;
+            let mut cluster_err: Option<StorageError> = None;
+            while done < take_total {
+                let mut sec = [0u8; SECTOR_SIZE];
+                let take = core::cmp::min(SECTOR_SIZE, take_total - done);
+                sec[..take].copy_from_slice(&data[written + done..written + done + take]);
+                match self
+                    .dev
+                    .write_sectors(self.cluster_lba(cl)? + u64::from(s), &sec)
+                {
+                    Ok(()) => {}
+                    Err(e) => {
+                        cluster_err = Some(e);
+                        break;
+                    }
+                }
+                done += take;
+                s += 1;
+            }
+            if let Some(e) = cluster_err {
+                result = Err(e);
+                break;
+            }
+            written += take_total;
+        }
+        if result.is_ok() {
+            let size = u32::try_from(data.len()).map_err(|_| StorageError::OutOfRange)?;
+            result = self.write_entry(slot_lba, slot_off, &name11, first, size);
+        }
+        if result.is_err() {
+            if first != 0 {
+                if let Ok(freed) = self.free_chain(first) {
+                    delta += i64::from(freed);
+                }
+            }
+            let _ = self.mark_deleted(slot_lba, slot_off);
+            let _ = allocated;
+        }
+        let _ = self.adjust_fsinfo(delta);
+        result
+    }
+
+    /// Delete a regular file: frees its chain and marks the
+    /// directory slot deleted (0xE5).
+    pub fn delete_file(&mut self, path: &str) -> Result<(), StorageError> {
+        let (dir_cluster, name11) = self.resolve_parent(path)?;
+        let slot = self
+            .find_slot(dir_cluster, &name11)?
+            .ok_or(StorageError::NotFound)?;
+        if slot.attr & FAT_ATTR_DIRECTORY != 0 {
+            return Err(StorageError::IsDirectory);
+        }
+        let freed = self.free_chain(slot.first)?;
+        self.mark_deleted(slot.lba, slot.off)?;
+        self.adjust_fsinfo(i64::from(freed))?;
+        Ok(())
+    }
+}
+
+impl<D: BlockDevice + BlockDeviceWrite> VfsMount<D> {
+    /// Create or overwrite a file on the mounted ESP (M20).
+    pub fn write_file_create(&mut self, path: &str, data: &[u8]) -> Result<(), StorageError> {
+        self.volume.write_file_create(path, data)
+    }
+
+    /// Delete a regular file from the mounted ESP (M20).
+    pub fn delete_file(&mut self, path: &str) -> Result<(), StorageError> {
+        self.volume.delete_file(path)
+    }
+}
+
+impl Desktop {
+    /// Button rectangle of the Install app window (single
+    /// source for both rendering and hit-testing).
+    pub fn install_button_rect(win: &Rect) -> Rect {
+        Rect::new(win.x + 20, win.y + TITLE_BAR_H + 64, 220, 36)
+    }
+
+    /// Record the outcome of an installer run launched from
+    /// the Install app.
+    pub fn set_install_status(&mut self, ok: bool) {
+        self.install_status = if ok {
+            InstallStatus::Done
+        } else {
+            InstallStatus::Failed
+        };
+    }
+
+    /// Current Install-app outcome.
+    pub fn install_status(&self) -> InstallStatus {
+        self.install_status
+    }
+
+    /// Bytes of the pending `note` request text (valid after a
+    /// `NoteRequest` action until the next `note` command).
+    pub fn pending_note(&self) -> &[u8] {
+        &self.pending_note[..self.pending_note_len]
+    }
+
+    /// Set the configured user name shown by About (M20).
+    pub fn set_user_name(&mut self, user: &[u8]) {
+        self.sys.set_user(user);
+    }
+
+    fn draw_install(&self, fb: &mut Framebuffer, win: &Window, font: &BitmapFont, clip: Rect) {
+        let body = AppKind::Install.body_color();
+        let text_x = win.rect.x + 10;
+        let mut y = win.rect.y + TITLE_BAR_H + 10;
+        fb.draw_text_clipped(
+            text_x,
+            y,
+            "Install SuperOS onto a target disk.",
+            font,
+            body,
+            clip,
+        );
+        y += CONTENT_PITCH;
+        fb.draw_text_clipped(
+            text_x,
+            y,
+            "Needs a second disk on the primary slave channel.",
+            font,
+            body,
+            clip,
+        );
+        let btn = Self::install_button_rect(&win.rect);
+        fb.fill_rect(btn.x, btn.y, btn.w, btn.h, rgb(14, 116, 144));
+        fb.draw_rect(btn.x, btn.y, btn.w, btn.h, rgb(240, 244, 248));
+        fb.draw_text_clipped(
+            btn.x + 18,
+            btn.y + 12,
+            "Install SuperOS",
+            font,
+            rgb(240, 244, 248),
+            clip,
+        );
+        let status = match self.install_status {
+            InstallStatus::NotRun => "Not installed yet.",
+            InstallStatus::Done => "Installed (see serial log).",
+            InstallStatus::Failed => "Install failed (see serial log).",
+        };
+        fb.draw_text_clipped(text_x, btn.y + btn.h + 14, status, font, body, clip);
     }
 }
 
@@ -5310,6 +5831,7 @@ pub enum AppKind {
     Terminal,
     Files,
     About,
+    Install,
 }
 
 impl AppKind {
@@ -5319,6 +5841,7 @@ impl AppKind {
             AppKind::Terminal => "Terminal",
             AppKind::Files => "Files",
             AppKind::About => "About SuperOS",
+            AppKind::Install => "SuperOS Installer",
         }
     }
 
@@ -5328,6 +5851,7 @@ impl AppKind {
             AppKind::Terminal => rgb(15, 23, 42),
             AppKind::Files => rgb(30, 41, 59),
             AppKind::About => rgb(59, 40, 78),
+            AppKind::Install => rgb(20, 184, 166),
         }
     }
 }
@@ -5371,6 +5895,13 @@ pub enum DesktopAction {
     /// shell should run the installer phase and report back
     /// by pushing a result line into the terminal (M19).
     InstallRequest,
+    /// The Terminal `note <text>` command was entered; the
+    /// host shell should write the pending note text to
+    /// /NOTE.TXT on the ESP and report back (M20).
+    NoteRequest,
+    /// The Terminal `del` command was entered; the host shell
+    /// should delete /NOTE.TXT and report back (M20).
+    DeleteNoteRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -5877,6 +6408,10 @@ pub struct SystemInfo {
     pub devices_total: usize,
     /// Ring-3 user tasks.
     pub tasks: usize,
+    /// Configured user name (from /SUPEROS.CFG, M20).
+    pub user: [u8; 16],
+    /// Valid user byte count.
+    pub user_len: u8,
 }
 
 impl SystemInfo {
@@ -5890,6 +6425,8 @@ impl SystemInfo {
         devices_ready: 0,
         devices_total: 0,
         tasks: 0,
+        user: [0; 16],
+        user_len: 0,
     };
 
     /// Build from plain values (strings truncated to fit).
@@ -5927,6 +6464,20 @@ impl SystemInfo {
     pub fn cpu_str(&self) -> &str {
         let end = (self.cpu_len as usize).min(self.cpu.len());
         core::str::from_utf8(&self.cpu[..end]).unwrap_or("")
+    }
+
+    /// Set the configured user name (truncated to fit).
+    pub fn set_user(&mut self, user: &[u8]) {
+        self.user = [0; 16];
+        let n = user.len().min(15);
+        self.user[..n].copy_from_slice(&user[..n]);
+        self.user_len = n as u8;
+    }
+
+    /// Configured user name as UTF-8 ("" when unset).
+    pub fn user_str(&self) -> &str {
+        let end = (self.user_len as usize).min(self.user.len());
+        core::str::from_utf8(&self.user[..end]).unwrap_or("")
     }
 }
 
@@ -6003,6 +6554,11 @@ pub struct Desktop {
     drag_last_y: i32,
     press_close: Option<u32>,
     install_requested: bool,
+    install_status: InstallStatus,
+    pending_note: [u8; TERM_INPUT_MAX],
+    pending_note_len: usize,
+    note_requested: bool,
+    del_requested: bool,
 }
 
 impl Default for Desktop {
@@ -6044,6 +6600,11 @@ impl Desktop {
             drag_last_y: 0,
             press_close: None,
             install_requested: false,
+            install_status: InstallStatus::NotRun,
+            pending_note: [0; TERM_INPUT_MAX],
+            pending_note_len: 0,
+            note_requested: false,
+            del_requested: false,
         }
     }
 
@@ -6251,6 +6812,11 @@ impl Desktop {
                             return action;
                         }
                     }
+                    if self.app_of_window(id) == Some(AppKind::Install)
+                        && Self::install_button_rect(&w.rect).contains(x, y)
+                    {
+                        return DesktopAction::InstallRequest;
+                    }
                     return DesktopAction::FocusWindow(id);
                 }
             }
@@ -6285,7 +6851,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.19.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.20.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -6300,6 +6866,13 @@ impl Desktop {
             },
         );
         self.about_push(&line);
+
+        if sys.user_len > 0 {
+            line = [0; CONTENT_LINE_MAX];
+            pos = 0;
+            line_put(&mut line, &mut pos, sys.user_str());
+            self.about_push(&line);
+        }
 
         line = [0; CONTENT_LINE_MAX];
         pos = 0;
@@ -6427,6 +7000,14 @@ impl Desktop {
                         self.install_requested = false;
                         return DesktopAction::InstallRequest;
                     }
+                    if self.note_requested {
+                        self.note_requested = false;
+                        return DesktopAction::NoteRequest;
+                    }
+                    if self.del_requested {
+                        self.del_requested = false;
+                        return DesktopAction::DeleteNoteRequest;
+                    }
                 }
                 DesktopAction::None
             }
@@ -6492,6 +7073,7 @@ impl Desktop {
         if cmd == b"help" {
             self.term_push_line("cmds: help echo ip ls ver uptime devices clear");
             self.term_push_line("install - install SuperOS to a target disk");
+            self.term_push_line("note <text> / del - NOTE.TXT file ops");
         } else if cmd == b"echo" {
             let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
             self.term_push_line(arg_text);
@@ -6522,6 +7104,19 @@ impl Desktop {
         } else if cmd == b"install" {
             self.install_requested = true;
             self.term_push_line("install: starting installer...");
+        } else if cmd == b"note" {
+            if arg_len == 0 {
+                self.term_push_line("note: usage: note <text>");
+            } else {
+                self.pending_note = [0; TERM_INPUT_MAX];
+                self.pending_note[..arg_len].copy_from_slice(&arg[..arg_len]);
+                self.pending_note_len = arg_len;
+                self.note_requested = true;
+                self.term_push_line("note: writing NOTE.TXT...");
+            }
+        } else if cmd == b"del" {
+            self.del_requested = true;
+            self.term_push_line("del: removing NOTE.TXT...");
         } else if cmd == b"ver" {
             self.term_push_line(SUPEROS_VERSION_LINE);
         } else if cmd == b"uptime" {
@@ -6784,6 +7379,7 @@ impl Desktop {
             AppKind::Terminal => (&self.terminal_lines, self.terminal_count, rgb(74, 222, 128)),
             AppKind::Files => (&self.view_lines[..0], 0, rgb(226, 232, 240)),
             AppKind::About => (&self.about_lines, self.about_count, rgb(252, 211, 77)),
+            AppKind::Install => (&self.about_lines[..0], 0, rgb(45, 212, 191)),
         }
     }
 
@@ -6815,6 +7411,7 @@ impl Desktop {
                     }
                     self.draw_terminal_prompt(fb, &win, &font, color, clip);
                 }
+                AppKind::Install => self.draw_install(fb, &win, &font, clip),
                 AppKind::About => {
                     let (lines, count, color) = self.lines_for(app);
                     for (i, line) in lines.iter().enumerate().take(count) {
@@ -6861,6 +7458,7 @@ impl Desktop {
                     AppKind::Terminal => "T",
                     AppKind::Files => "F",
                     AppKind::About => "A",
+                    AppKind::Install => "I",
                 };
                 fb.draw_text(x + 16, y + 14, letter, &builtin_font(), rgb(240, 244, 248));
             }
@@ -9613,7 +10211,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.19.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.20.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -9630,7 +10228,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.19.0 (M19 Alpha Release)"));
+        assert!(term_has(&desk, "SuperOS 0.20.0 (M19 Alpha Release)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -9656,7 +10254,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.19.0"));
+        assert!(term_has(&desk, "SuperOS 0.20.0"));
     }
 
     #[test]
@@ -9673,7 +10271,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.19.0"));
+        assert!(term_has(&desk, "SuperOS 0.20.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -9702,7 +10300,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.19.0"));
+        assert!(term_has(&desk, "SuperOS 0.20.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -9778,7 +10376,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.19.0");
+        assert_eq!(about_line(0), "SuperOS 0.20.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -10341,6 +10939,9 @@ mod tests {
             installer: true,
             recovery: true,
             desktop_installer: true,
+            install_app: true,
+            vfs_write: true,
+            config: true,
             live_session: true,
             user_app: true,
         }
@@ -10349,15 +10950,15 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 14);
-        assert_eq!(report.ok_count(), 14);
+        assert_eq!(report.total(), 17);
+        assert_eq!(report.ok_count(), 17);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 12);
+        assert_eq!(broken.ok_count(), 15);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -10447,10 +11048,168 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.19.0"));
+        assert!(term_has(&desk, "SuperOS 0.20.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
         assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::InstallRequest);
+    }
+
+    #[test]
+    fn superos_config_parse() {
+        let cfg = SuperOsConfig::parse(b"user=builder\naccent=0\n");
+        assert_eq!(cfg.user_str(), "builder");
+        assert_eq!(cfg.accent, 0);
+        let cfg = SuperOsConfig::parse(b"user=alice\r\naccent=12345\r\nunknown=x\n");
+        assert_eq!(cfg.user_str(), "alice");
+        assert_eq!(cfg.accent, 12345);
+        let cfg = SuperOsConfig::parse(b"");
+        assert_eq!(cfg.user_str(), "user");
+        assert_eq!(cfg.accent, 0);
+        let cfg = SuperOsConfig::parse(b"user=averyverylongusername\naccent=xyz\n");
+        assert_eq!(cfg.user_len, 15);
+        assert_eq!(cfg.accent, 0);
+        let cfg = SuperOsConfig::parse(b"accent=42\nuser=bob");
+        assert_eq!(cfg.user_str(), "bob");
+        assert_eq!(cfg.accent, 42);
+    }
+
+    #[test]
+    fn vfs_write_lifecycle() {
+        let mut ram = RamDisk::new(131_072);
+        let layout = gpt_layout(ram.sector_count()).unwrap();
+        write_protective_gpt(
+            &mut ram,
+            &layout,
+            [0xA5; 16],
+            layout.first_usable_lba,
+            layout.last_usable_lba,
+            [0x5A; 16],
+            "SuperOS ESP",
+        )
+        .unwrap();
+        let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
+        {
+            let mut w = Fat32Writer::format(
+                &mut ram,
+                layout.first_usable_lba,
+                esp_sectors,
+                0x5355_5053,
+                "SUPEROS",
+            )
+            .unwrap();
+            w.mkdir("EFI").unwrap();
+            w.mkdir("EFI/BOOT").unwrap();
+        }
+        let mut vfs = VfsMount::mount(ram).unwrap();
+        // Create + read back.
+        vfs.write_file_create("/NOTE.TXT", b"beta-ready").unwrap();
+        assert_eq!(vfs.lookup("/NOTE.TXT").unwrap().size, 10);
+        let mut f = vfs.open("/NOTE.TXT").unwrap();
+        let mut buf = [0u8; 64];
+        let n = vfs.read(&mut f, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"beta-ready");
+        // Overwrite with a multi-cluster payload (chain freed
+        // and reallocated; content must round-trip exactly).
+        let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        vfs.write_file_create("/NOTE.TXT", &big).unwrap();
+        assert_eq!(vfs.lookup("/NOTE.TXT").unwrap().size, 5000);
+        let mut f = vfs.open("/NOTE.TXT").unwrap();
+        let mut got = vec![0u8; 5000];
+        let mut filled = 0usize;
+        loop {
+            let n = vfs.read(&mut f, &mut got[filled..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        assert_eq!(filled, 5000);
+        assert_eq!(got, big);
+        // Subdirectory create.
+        vfs.write_file_create("/EFI/BOOT/NEW.BIN", &[7u8; 3000])
+            .unwrap();
+        assert_eq!(vfs.lookup("/EFI/BOOT/NEW.BIN").unwrap().size, 3000);
+        // Directories reject writes and deletes.
+        assert!(matches!(
+            vfs.write_file_create("/EFI", b"x"),
+            Err(StorageError::IsDirectory)
+        ));
+        assert!(matches!(
+            vfs.delete_file("/EFI"),
+            Err(StorageError::IsDirectory)
+        ));
+        // Delete lifecycle.
+        vfs.delete_file("/NOTE.TXT").unwrap();
+        assert!(matches!(
+            vfs.lookup("/NOTE.TXT"),
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            vfs.delete_file("/NOTE.TXT"),
+            Err(StorageError::NotFound)
+        ));
+        // Empty file.
+        vfs.write_file_create("/EMPTY.TXT", b"").unwrap();
+        assert_eq!(vfs.lookup("/EMPTY.TXT").unwrap().size, 0);
+    }
+
+    #[test]
+    fn terminal_note_and_del_request_actions() {
+        let mut desk = Desktop::new();
+        let _t = desk
+            .open_app(AppKind::Terminal, Rect::new(200, 120, 420, 260))
+            .unwrap();
+        for &b in b"note beta-ready" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::NoteRequest);
+        assert_eq!(desk.pending_note(), b"beta-ready");
+        assert!(term_has(&desk, "note: writing"));
+        desk.term_push_line("note: written and verified");
+        assert!(term_has(&desk, "note: written"));
+        for &b in b"del" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(
+            desk.key_event(key_ev(b'\n')),
+            DesktopAction::DeleteNoteRequest
+        );
+        desk.term_push_line("del: NOTE.TXT removed");
+        assert!(term_has(&desk, "del: NOTE.TXT removed"));
+        // Empty note is a usage error and requests nothing.
+        for &b in b"note" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::None);
+        assert!(term_has(&desk, "note: usage"));
+    }
+
+    #[test]
+    fn install_app_button_requests_installer() {
+        let mut desk = Desktop::new();
+        let id = desk
+            .open_app(AppKind::Install, Rect::new(200, 150, 360, 220))
+            .unwrap();
+        let win = desk.wm().get(id).unwrap();
+        let btn = Desktop::install_button_rect(&win.rect);
+        let cx = btn.x + btn.w / 2;
+        let cy = btn.y + btn.h / 2;
+        desk.pointer_down(cx, cy);
+        assert_eq!(
+            desk.pointer_up(cx, cy, 1024, 768),
+            DesktopAction::InstallRequest
+        );
+        // A click elsewhere in the window does not trigger it.
+        desk.pointer_down(win.rect.x + 5, win.rect.y + 30);
+        assert_ne!(
+            desk.pointer_up(win.rect.x + 5, win.rect.y + 30, 1024, 768),
+            DesktopAction::InstallRequest
+        );
+        assert_eq!(desk.install_status(), InstallStatus::NotRun);
+        desk.set_install_status(true);
+        assert_eq!(desk.install_status(), InstallStatus::Done);
+        desk.set_install_status(false);
+        assert_eq!(desk.install_status(), InstallStatus::Failed);
     }
 }

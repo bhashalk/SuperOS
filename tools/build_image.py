@@ -48,6 +48,7 @@ VOLUME_ID = 0x5355_5052  # "SUPR"
 # a 44-byte phrase (1408 bytes, three 512-byte clusters). The
 # kernel recomputes the same pattern and compares byte-for-byte.
 SUPEROS_TXT = b"SuperOS M08 storage and VFS self-test file.\n" * 32
+SUPEROS_CFG = b"user=builder\naccent=0\n"
 
 
 def _font_psf() -> bytes:
@@ -205,6 +206,7 @@ class Fat32Volume:
         file_cluster = self.alloc_chain(len(efi_payload))
         txt_cluster = self.alloc_chain(len(SUPEROS_TXT))
         font_cluster = self.alloc_chain(len(FONT_PSF))
+        cfg_cluster = self.alloc_chain(len(SUPEROS_CFG))
         assert root_cluster == 2
 
         root = b"".join(
@@ -212,6 +214,7 @@ class Fat32Volume:
                 dir_entry(b"SUPEROS    ", 0x08, 0, 0),  # volume label
                 dir_entry(name83("SUPEROS", "TXT"), 0x20, txt_cluster, len(SUPEROS_TXT)),
                 dir_entry(name83("FONT", "PSF"), 0x20, font_cluster, len(FONT_PSF)),
+                dir_entry(name83("SUPEROS", "CFG"), 0x20, cfg_cluster, len(SUPEROS_CFG)),
                 dir_entry(name83("EFI"), 0x10, efi_cluster, 0),
             ]
         )
@@ -237,6 +240,7 @@ class Fat32Volume:
         self.write_chain(file_cluster, efi_payload)
         self.write_chain(txt_cluster, SUPEROS_TXT)
         self.write_chain(font_cluster, FONT_PSF)
+        self.write_chain(cfg_cluster, SUPEROS_CFG)
 
         volume = bytearray(self.total_sectors * SECTOR)
         bs = self.boot_sector(hidden_sectors)
