@@ -116,8 +116,13 @@ pub fn memory_map_summary(map: &[u8], descriptor_size: usize) -> MemorySummary {
 /// when a user selector is needed).
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
-pub const USER_CODE_SELECTOR: u16 = 0x1B; // index 3, RPL 3
-pub const USER_DATA_SELECTOR: u16 = 0x23; // index 4, RPL 3
+// User data precedes user code so SYSRET can derive both from
+// star_msr's sysret base: SS = base + 8, CS = base + 16 (see
+// `syscall_star_msr`).
+pub const USER_DATA_SELECTOR: u16 = 0x1B; // index 3, RPL 3
+pub const USER_CODE_SELECTOR: u16 = 0x23; // index 4, RPL 3
+/// Selector of the TSS descriptor pair: index 5.
+pub const KERNEL_TSS_SELECTOR: u16 = 5 * 8;
 
 const fn segment_descriptor(base: u32, limit: u32, access: u8, flags: u8) -> u64 {
     let limit_low = (limit as u64) & 0xFFFF;
@@ -144,15 +149,42 @@ pub const fn data_segment_descriptor(dpl: u8) -> u64 {
     segment_descriptor(0, 0xFFFFF, access, 0xC)
 }
 
-/// The kernel GDT: [null, kernel code, kernel data, user code, user data].
-/// A TSS descriptor pair will be appended when threads exist (M04).
-pub const KERNEL_GDT: [u64; 5] = [
+/// The kernel GDT: [null, kernel code, kernel data, user data,
+/// user code, TSS (two entries)]. The TSS slots start as zero and
+/// are filled in at runtime (the descriptor encodes the TSS base
+/// address); see `tss_descriptor_pair`.
+pub const KERNEL_GDT: [u64; 7] = [
     0,
     code_segment_descriptor(0),
     data_segment_descriptor(0),
-    code_segment_descriptor(3),
-    data_segment_descriptor(3),
+    data_segment_descriptor(3), // index 3: user data (SYSRET base + 8)
+    code_segment_descriptor(3), // index 4: user code (SYSRET base + 16)
+    0,                          // TSS descriptor low (runtime-filled)
+    0,                          // TSS descriptor high (runtime-filled)
 ];
+
+/// Encode the two 8-byte descriptors forming a 64-bit TSS system
+/// segment for a TSS at `base` with byte `limit` (103 for a full
+/// 104-byte TSS). Access byte 0x89: present, ring 0, system,
+/// available TSS.
+pub const fn tss_descriptor_pair(base: u64, limit: u16) -> (u64, u64) {
+    let lo = (limit as u64)
+        | ((base & 0x00FF_FFFF) << 16)
+        | (0x89u64 << 40)
+        | ((((limit as u64) >> 16) & 0xF) << 48);
+    let hi = (base >> 32) & 0xFFFF_FFFF;
+    (lo, hi)
+}
+
+/// Build the STAR MSR value for SYSCALL/SYSRET.
+/// SYSCALL loads CS from bits 47:32; SYSRET loads SS from
+/// bits 63:48 + 8 and CS from bits 63:48 + 16 (RPL 3 forced).
+/// With the kernel GDT layout, passing the kernel data selector
+/// (0x10) as `sysret_base` therefore yields SS = user data
+/// (index 3) and CS = user code (index 4).
+pub const fn syscall_star_msr(kernel_code_selector: u16, sysret_base_selector: u16) -> u64 {
+    ((kernel_code_selector as u64) << 32) | ((sysret_base_selector as u64) << 48)
+}
 
 /// The 10-byte operand of `lgdt`/`lidt` (limit + base), packed so the
 /// fields are contiguous exactly as the CPU expects.
@@ -203,6 +235,8 @@ pub fn make_idt_entry(handler: u64, selector: u16, gate_type: u8) -> [u8; 16] {
 
 pub const PAGE_PRESENT: u64 = 1 << 0;
 pub const PAGE_WRITABLE: u64 = 1 << 1;
+/// U/S bit: when set at every level, ring 3 may access the page.
+pub const PAGE_USER: u64 = 1 << 2;
 /// PS bit: with this set a PDPT entry maps a 1 GiB page.
 pub const PAGE_HUGE_1G: u64 = 1 << 7;
 
@@ -396,13 +430,14 @@ mod tests {
         assert_eq!(KERNEL_GDT[0], 0);
         assert_eq!(KERNEL_GDT[1], code_segment_descriptor(0));
         assert_eq!(KERNEL_GDT[2], data_segment_descriptor(0));
-        assert_eq!(KERNEL_GDT[3], code_segment_descriptor(3));
-        assert_eq!(KERNEL_GDT[4], data_segment_descriptor(3));
-        // Index 1..4 with RPL applied for user selectors.
+        assert_eq!(KERNEL_GDT[3], data_segment_descriptor(3));
+        assert_eq!(KERNEL_GDT[4], code_segment_descriptor(3));
+        // Index 1..4 with RPL applied for user selectors. User data
+        // (3) precedes user code (4) for the SYSRET +8/+16 rule.
         assert_eq!(KERNEL_CODE_SELECTOR, 8);
         assert_eq!(KERNEL_DATA_SELECTOR, 2 * 8);
-        assert_eq!(USER_CODE_SELECTOR, 3 * 8 | 3);
-        assert_eq!(USER_DATA_SELECTOR, 4 * 8 | 3);
+        assert_eq!(USER_DATA_SELECTOR, 3 * 8 | 3);
+        assert_eq!(USER_CODE_SELECTOR, 4 * 8 | 3);
     }
 
     #[test]
@@ -441,6 +476,7 @@ mod tests {
         assert!(!is_1gib_aligned(0x4000_1000));
         assert_eq!(huge_1gib_entry(0), 0x83);
         assert_eq!(huge_1gib_entry(0x8000_0000), 0x8000_0083);
+        assert_eq!(PAGE_USER, 1 << 2);
     }
     #[test]
     fn leaf1_feature_bits_decode() {
@@ -489,5 +525,38 @@ mod tests {
         assert_eq!(MAX_CPUS, 16);
         assert_eq!(AP_TRAMPOLINE_ADDR, 0x8000);
         assert_eq!(AP_TRAMPOLINE_VECTOR, 8);
+    }
+    #[test]
+    fn tss_selector_is_entry_5() {
+        assert_eq!(KERNEL_TSS_SELECTOR, 40);
+    }
+
+    #[test]
+    fn tss_descriptors_encode_base_and_limit() {
+        let (lo, hi) = tss_descriptor_pair(0x401000, 103);
+        assert_eq!(lo & 0xFFFF, 103);
+        assert_eq!((lo >> 16) & 0xFF_FFFF, 0x401000);
+        assert_eq!((lo >> 40) & 0xFF, 0x89);
+        assert_eq!(hi, 0);
+        let (lo2, hi2) = tss_descriptor_pair(0x1_0000_2000, 103);
+        assert_eq!((lo2 >> 16) & 0xFF_FFFF, 0x2000);
+        assert_eq!(hi2, 1);
+    }
+
+    #[test]
+    fn star_sysret_selectors_match_gdt_layout() {
+        let star = syscall_star_msr(KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR);
+        assert_eq!((star >> 32) & 0xFFFF, u64::from(KERNEL_CODE_SELECTOR));
+        assert_eq!((star >> 48) & 0xFFFF, u64::from(KERNEL_DATA_SELECTOR));
+        // SYSRET derives SS = base + 8 and CS = base + 16.
+        assert_eq!(KERNEL_DATA_SELECTOR + 8, USER_DATA_SELECTOR & !3);
+        assert_eq!(KERNEL_DATA_SELECTOR + 16, USER_CODE_SELECTOR & !3);
+    }
+
+    #[test]
+    fn kernel_gdt_has_tss_placeholder_slots() {
+        assert_eq!(KERNEL_GDT.len(), 7);
+        assert_eq!(KERNEL_GDT[5], 0);
+        assert_eq!(KERNEL_GDT[6], 0);
     }
 }

@@ -13,6 +13,7 @@
 //!    LAPIC-timer arming (vector 64) and serial AP bring-up via
 //!    INIT/SIPI (trampoline at physical 0x8000). Then the M04 scheduler
 //!    preempts between bootstrap and worker tasks on LAPIC ticks.
+//!    Ring-3 tasks enter via SYSCALL; IPC mailboxes connect tasks (M05).
 //! 6. Self-tests: `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
 //! 7. Emit the boot-success marker on serial and halt.
@@ -30,10 +31,11 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
     brand_string, huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel,
-    parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors, TablePointer,
-    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
-    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
+    parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors,
+    syscall_star_msr, tss_descriptor_pair, TablePointer, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
+    BOOT_OK_MARKER, IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
+    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
+    PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
 
 mod stubs;
@@ -424,7 +426,7 @@ fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) {
 // CPU foundations (M02): GDT, IDT, PIC/PIT, paging
 // ---------------------------------------------------------------------
 
-static KERNEL_GDT_TABLE: [u64; 5] = KERNEL_GDT;
+static mut KERNEL_GDT_TABLE: [u64; 7] = KERNEL_GDT;
 static mut IDT_ENTRIES: [[u8; 16]; 256] = [[0; 16]; 256];
 
 #[repr(C, align(4096))]
@@ -437,6 +439,43 @@ static mut PAGE_TABLES: PageTables = PageTables {
     pml4: [0; 512],
     pdpt: [0; 512],
 };
+
+/// 64-bit TSS (104 bytes). Only `rsp0` is used in M05: the kernel
+/// stack for ring-3 -> ring-0 exception/interrupt delivery.
+// Intel lays the TSS out packed: rsp0 sits at byte offset 4
+// (unaligned), so the struct must be packed to land the fields
+// on the offsets the CPU reads and to total exactly 104 bytes.
+#[repr(C, packed)]
+struct Tss {
+    reserved0: u32,
+    rsp0: u64,
+    rsp1: u64,
+    rsp2: u64,
+    reserved1: u64,
+    ist: [u64; 7],
+    reserved2: u64,
+    reserved3: u16,
+    iomap_base: u16,
+}
+
+impl Tss {
+    const EMPTY: Self = Self {
+        reserved0: 0,
+        rsp0: 0,
+        rsp1: 0,
+        rsp2: 0,
+        reserved1: 0,
+        ist: [0; 7],
+        reserved2: 0,
+        reserved3: 0,
+        iomap_base: 104, // no I/O bitmap follows the TSS
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<Tss>() == 104);
+
+/// Per-CPU TSS copies; only slot 0 (the BSP) is loaded in M05.
+static mut PERCPU_TSS: [Tss; MAX_CPUS] = [const { Tss::EMPTY }; MAX_CPUS];
 
 unsafe fn lgdt(pointer: *const TablePointer) {
     asm!("lgdt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
@@ -499,8 +538,16 @@ unsafe fn reload_code_segment(selector: u16) {
 
 fn load_gdt(serial: &mut SerialPort) {
     let _ = writeln!(serial, "M02: loading GDT (lgdt)...");
+    // Fill the TSS descriptor pair (entries 5-6) for the BSP TSS.
+    let tss_base = (unsafe { core::ptr::addr_of!(PERCPU_TSS[0]) }) as u64;
+    let (tss_lo, tss_hi) = tss_descriptor_pair(tss_base, 103);
+    unsafe {
+        let table = core::ptr::addr_of_mut!(KERNEL_GDT_TABLE);
+        (*table)[5] = tss_lo;
+        (*table)[6] = tss_hi;
+    }
     let base = core::ptr::addr_of!(KERNEL_GDT_TABLE).addr() as u64;
-    let pointer = TablePointer::gdt(base, KERNEL_GDT_TABLE.len());
+    let pointer = TablePointer::gdt(base, KERNEL_GDT.len());
     // SAFETY: `pointer` refers to a live stack TablePointer describing
     // the static KERNEL_GDT_TABLE, which outlives the call.
     unsafe { lgdt(&pointer) };
@@ -519,6 +566,15 @@ fn load_gdt(serial: &mut SerialPort) {
     // SAFETY: same as above, for the kernel code selector.
     unsafe { reload_code_segment(KERNEL_CODE_SELECTOR) };
     let _ = writeln!(serial, "M02: GDT active");
+    // Load the task register (BSP only; APs never enter ring 3 in
+    // M05, and ring-0 delivery does not consult the TSS).
+    unsafe {
+        asm!(
+            "ltr ax",
+            in("ax") KERNEL_TSS_SELECTOR,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 fn build_and_load_idt(serial: &mut SerialPort) {
@@ -604,10 +660,15 @@ unsafe fn enable_identity_paging() {
         core::ptr::write_bytes(tables, 0, 1);
         let base = tables.addr() as u64;
         let pdpt_base = base + 4096;
+        // M05 (provisional): mark the identity pages user-accessible
+        // at every level so the ring-3 test program can execute and
+        // use its stack out of this single shared address space.
+        // Per-process page tables/isolation arrive in M09; supervisor
+        // accesses are unaffected while SMAP stays off.
         for i in 0..4u64 {
-            (*tables).pdpt[i as usize] = huge_1gib_entry(i << 30);
+            (*tables).pdpt[i as usize] = huge_1gib_entry(i << 30) | PAGE_USER;
         }
-        (*tables).pml4[0] = pdpt_base | PAGE_PRESENT | PAGE_WRITABLE;
+        (*tables).pml4[0] = pdpt_base | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
         asm!("mov cr3, {addr}", addr = in(reg) base, options(nomem, nostack, preserves_flags));
 
@@ -999,10 +1060,12 @@ unsafe fn reload_code_segment_ap(selector: u16) {
 }
 
 /// Install the kernel GDT on an AP (no logging: serial is BSP-owned
-/// while an AP is still waking up).
+/// while an AP is still waking up). The task register is
+/// deliberately not loaded on APs: they never enter ring 3 in M05,
+/// and ring-0 interrupt delivery does not consult the TSS.
 fn apply_kernel_gdt_ap() {
     let base = core::ptr::addr_of!(KERNEL_GDT_TABLE).addr() as u64;
-    let pointer = TablePointer::gdt(base, KERNEL_GDT_TABLE.len());
+    let pointer = TablePointer::gdt(base, KERNEL_GDT.len());
     // SAFETY: `pointer` describes the static KERNEL_GDT_TABLE, and the
     // selectors reloaded below exist in it (same as the BSP path).
     unsafe {
@@ -1084,8 +1147,8 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
 const MAX_TASKS: usize = 8;
-/// Tasks actually scheduled on the BSP: bootstrap (0) + workers 1..5.
-const BSP_TASK_COUNT: usize = 5;
+/// Tasks scheduled on the BSP: bootstrap (0), workers 1..5, user (5).
+const BSP_TASK_COUNT: usize = 6;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -1101,6 +1164,7 @@ const TASK_FINISHED: u8 = 3;
 struct Task {
     state: AtomicU8,
     saved_rsp: AtomicU64,
+    kstack_top: AtomicU64,
     entry_addr: AtomicU64,
     ticks: AtomicU64,
     slice: AtomicU32,
@@ -1112,6 +1176,7 @@ static TASKS: [Task; MAX_TASKS] = [const {
     Task {
         state: AtomicU8::new(TASK_FREE),
         saved_rsp: AtomicU64::new(0),
+        kstack_top: AtomicU64::new(0),
         entry_addr: AtomicU64::new(0),
         ticks: AtomicU64::new(0),
         slice: AtomicU32::new(0),
@@ -1160,14 +1225,44 @@ fn scheduler_init() {
     for task in TASKS.iter() {
         task.state.store(TASK_FREE, Ordering::Relaxed);
         task.saved_rsp.store(0, Ordering::Relaxed);
+        task.kstack_top.store(0, Ordering::Relaxed);
         task.entry_addr.store(0, Ordering::Relaxed);
         task.ticks.store(0, Ordering::Relaxed);
         task.slice.store(0, Ordering::Relaxed);
         task.work.store(0, Ordering::Relaxed);
         task.switches_in.store(0, Ordering::Relaxed);
     }
+    // Bootstrap kernel-stack top for ring-0 entry (TSS RSP0/syscall):
+    // a margin above the current RSP, still inside the boot stack.
+    let rsp: u64;
+    unsafe {
+        asm!(
+            "mov {dst}, rsp",
+            dst = out(reg) rsp,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    TASKS[0]
+        .kstack_top
+        .store((rsp & !0xF) + 0x8000, Ordering::Relaxed);
     TASKS[0].state.store(TASK_RUNNING, Ordering::Relaxed);
-    CURRENT_TASK.store(0, Ordering::Relaxed);
+    activate_task(0);
+}
+
+/// Publish `id` as the running task: current id, the syscall-entry
+/// kernel-stack top and the TSS RSP0 used by ring-3 -> ring-0
+/// exception/interrupt delivery.
+fn activate_task(id: u32) {
+    CURRENT_TASK.store(id, Ordering::Relaxed);
+    let ksp = TASKS[id as usize].kstack_top.load(Ordering::Relaxed);
+    SYSCALL_KERNEL_RSP.store(ksp, Ordering::Relaxed);
+    // SAFETY: PERCPU_TSS is a static mut array; the BSP is the only
+    // CPU that schedules in M05, and slot 0 is its TSS.
+    unsafe {
+        // RSP0 lives at byte offset 4 in the packed Intel TSS.
+        let tss0 = core::ptr::addr_of_mut!(PERCPU_TSS[0]) as *mut u8;
+        (tss0.add(4) as *mut u64).write_unaligned(ksp);
+    }
 }
 
 /// Register a Ready task with a fabricated first stack.
@@ -1179,6 +1274,9 @@ fn create_task(id: usize, entry: fn()) {
     TASKS[id]
         .saved_rsp
         .store(task_stack_init(id), Ordering::Relaxed);
+    TASKS[id]
+        .kstack_top
+        .store(task_stack_top(id), Ordering::Relaxed);
     TASKS[id].state.store(TASK_READY, Ordering::Relaxed);
 }
 
@@ -1258,7 +1356,7 @@ fn scheduler_on_tick() {
             TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
             TASKS[nxt].slice.store(0, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
-            CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
+            activate_task(nxt as u32);
             SCHED_LOCK.store(false, Ordering::Release);
             switch_context(cur, nxt);
             // Resumed in this task's context after being switched back.
@@ -1290,7 +1388,7 @@ fn scheduler_yield() {
             }
             TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
-            CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
+            activate_task(nxt as u32);
             SCHED_LOCK.store(false, Ordering::Release);
             switch_context(cur, nxt);
             enable_interrupts();
@@ -1324,6 +1422,279 @@ extern "sysv64" {
 }
 
 // ---------------------------------------------------------------------
+// Syscalls and IPC (M05)
+// ---------------------------------------------------------------------
+
+/// Task id of the ring-3 test program.
+const USER_TASK_ID: usize = 5;
+/// Physical (== virtual, identity-mapped) load address of the user program.
+const USER_PROGRAM_ADDR: u64 = 0x40_0000;
+/// Ring-3 test program (`user/m05_user.s`, linked at USER_PROGRAM_ADDR).
+static USER_PROGRAM: &[u8] = include_bytes!("../../user/m05_user.bin");
+
+const SYS_EXIT: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_YIELD: u64 = 2;
+const SYS_GETPID: u64 = 3;
+const SYS_IPC_SEND: u64 = 4;
+const SYS_IPC_RECV: u64 = 5;
+
+/// Saved user RSP, written/read by the `syscall_entry` asm stub.
+#[no_mangle]
+static SYSCALL_USER_RSP: AtomicU64 = AtomicU64::new(0);
+/// Kernel-stack top for the current task, read by `syscall_entry`.
+/// Updated on every task activation (`activate_task`).
+#[no_mangle]
+static SYSCALL_KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
+
+#[repr(align(16))]
+struct UserStack([u8; 8 * 1024]);
+
+/// Ring-3 stack for the user task (separate from its kernel stack).
+static USER_STACKS: [UserStack; 1] = [const { UserStack([0; 8 * 1024]) }; 1];
+
+fn user_stack_top() -> u64 {
+    let base = core::ptr::addr_of!(USER_STACKS[0].0) as u64;
+    (base + 8 * 1024) & !0xF
+}
+
+/// Fabricated first stack for the ring-3 task: a `swtch` landing pad
+/// whose return address runs `user_start_tramp` (a bare `iretq`),
+/// with a privilege-change iret frame below it (user RIP/CS/RFLAGS/
+/// RSP/SS). Slot offsets mirror `task_stack_init`.
+fn task_stack_init_user(id: usize) -> u64 {
+    let top = task_stack_top(id);
+    let slot = |off: u64| (top - off) as *mut u64;
+    unsafe {
+        slot(8).write(u64::from(USER_DATA_SELECTOR)); // ss
+        slot(16).write(user_stack_top()); // rsp
+        slot(24).write(0x202); // rflags: IF=1
+        slot(32).write(u64::from(USER_CODE_SELECTOR)); // cs
+        slot(40).write(USER_PROGRAM_ADDR); // rip
+        slot(48).write(user_start_tramp as *const () as u64); // swtch ret target
+        slot(56).write(0); // rbp
+        slot(64).write(0); // rbx
+        slot(72).write(0); // r12
+        slot(80).write(0); // r13
+        slot(88).write(0); // r14
+        slot(96).write(0); // r15
+    }
+    top - 96
+}
+
+/// Register the ring-3 user task with its iret-fabricated stack.
+/// Call with interrupts disabled (same rule as `create_task`).
+fn create_user_task(id: usize) {
+    TASKS[id]
+        .saved_rsp
+        .store(task_stack_init_user(id), Ordering::Relaxed);
+    TASKS[id]
+        .kstack_top
+        .store(task_stack_top(id), Ordering::Relaxed);
+    TASKS[id].state.store(TASK_READY, Ordering::Relaxed);
+}
+
+/// User pointers must sit inside the low identity-mapped region
+/// below the kernel image, with sane lengths. Per-process page
+/// tables and real fault isolation arrive in M09.
+fn user_range_ok(ptr: u64, len: u64) -> bool {
+    ptr >= 0x1_0000 && len <= 4096 && ptr.checked_add(len).is_some_and(|end| end <= 0x4000_0000)
+}
+
+/// One-slot mailbox per task: fixed 64-byte payloads, spinlock
+/// guarded. The length word is published with Release/store and
+/// observed with Acquire/load, so payload bytes written before the
+/// length store are visible to the receiver.
+const MAILBOX_CAPACITY: usize = 64;
+
+struct Mailbox {
+    lock: AtomicBool,
+    len: AtomicU64,
+    data: [AtomicU8; MAILBOX_CAPACITY],
+}
+
+static MAILBOXES: [Mailbox; MAX_TASKS] = [const {
+    Mailbox {
+        lock: AtomicBool::new(false),
+        len: AtomicU64::new(0),
+        data: [const { AtomicU8::new(0) }; MAILBOX_CAPACITY],
+    }
+}; MAX_TASKS];
+
+/// Copy `len` bytes from `src` into `dest`'s mailbox (overwrites any
+/// unread message). `src` must be a validated user pointer or a
+/// known kernel buffer (identity-mapped either way in M05).
+fn mailbox_send(dest: usize, src: *const u8, len: u64) -> bool {
+    if dest >= BSP_TASK_COUNT || len > MAILBOX_CAPACITY as u64 {
+        return false;
+    }
+    let mb = &MAILBOXES[dest];
+    while mb
+        .lock
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    for i in 0..len as usize {
+        // SAFETY: callers validate the source range.
+        let byte = unsafe { core::ptr::read_volatile(src.add(i)) };
+        mb.data[i].store(byte, Ordering::Relaxed);
+    }
+    mb.len.store(len, Ordering::Release);
+    mb.lock.store(false, Ordering::Release);
+    true
+}
+
+/// Copy the oldest (only) message for `task` into `dst`, returning
+/// the copied length, or `u64::MAX` (-1) when the mailbox is empty.
+fn mailbox_recv(task: usize, dst: *mut u8, cap: u64) -> u64 {
+    let mb = &MAILBOXES[task];
+    while mb
+        .lock
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let len = mb.len.load(Ordering::Acquire);
+    if len == 0 {
+        mb.lock.store(false, Ordering::Release);
+        return u64::MAX;
+    }
+    let n = len.min(cap);
+    for i in 0..n as usize {
+        // SAFETY: callers validate the destination range.
+        unsafe {
+            dst.add(i)
+                .write_volatile(mb.data[i].load(Ordering::Relaxed))
+        };
+    }
+    mb.len.store(0, Ordering::Release);
+    mb.lock.store(false, Ordering::Release);
+    n
+}
+
+/// Syscall gate dispatcher, entered from the `syscall_entry` asm
+/// stub with SysV arguments (number, arg1, arg2, arg3) already
+/// shuffled into place. Returns the result in RAX (user view).
+/// SYS_EXIT never returns here: it finishes the task and yields
+/// forever, so control only comes back if the task is rescheduled
+/// (it is not — Finished tasks are never picked again).
+#[no_mangle]
+pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    match nr {
+        SYS_EXIT => {
+            TASKS[cur].state.store(TASK_FINISHED, Ordering::Relaxed);
+            loop {
+                scheduler_yield();
+            }
+        }
+        SYS_WRITE => {
+            // The fd argument is ignored: serial is the only output.
+            if !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let serial = SerialPort;
+            for i in 0..a3 as usize {
+                // SAFETY: range validated above; identity-mapped RAM.
+                let byte = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
+                serial.write_byte(byte);
+            }
+            a3
+        }
+        SYS_YIELD => {
+            scheduler_yield();
+            0
+        }
+        SYS_GETPID => u64::from(cur as u32),
+        SYS_IPC_SEND => {
+            if !user_range_ok(a2, a3) || a3 == 0 || a3 > MAILBOX_CAPACITY as u64 {
+                return u64::MAX;
+            }
+            if mailbox_send(a1 as usize, a2 as *const u8, a3) {
+                a3
+            } else {
+                u64::MAX
+            }
+        }
+        SYS_IPC_RECV => {
+            if !user_range_ok(a1, a2) || a2 == 0 || a2 > 4096 {
+                return u64::MAX;
+            }
+            // Blocking receive, implemented as a yield loop (the
+            // sender runs during our yields). Bounded by ~1000
+            // LAPIC ticks (~10 s) so a broken peer surfaces as -1
+            // instead of a hang; a yield-count bound would depend
+            // on how fast this CPU happens to context-switch.
+            let start = LAPIC_TICKS.load(Ordering::Relaxed);
+            loop {
+                let got = mailbox_recv(cur, a1 as *mut u8, a2);
+                if got != u64::MAX {
+                    return got;
+                }
+                if LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) >= 1000 {
+                    return u64::MAX;
+                }
+                scheduler_yield();
+            }
+        }
+        _ => u64::MAX,
+    }
+}
+
+core::arch::global_asm!(
+    ".global syscall_entry",
+    "syscall_entry:",
+    "swapgs",
+    "mov [rip + SYSCALL_USER_RSP], rsp",
+    "mov rsp, [rip + SYSCALL_KERNEL_RSP]",
+    "push r11",
+    "push rcx",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push rbp",
+    "mov rbp, rsp",
+    "mov r8, rsi",
+    "mov r9, rdx",
+    "mov r10, rdi",
+    "mov rdi, rax",
+    "mov rsi, r10",
+    "mov rdx, r8",
+    "mov rcx, r9",
+    "and rsp, -16",
+    "call syscall_dispatch",
+    "mov rsp, rbp",
+    "pop rbp",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop rcx",
+    "pop r11",
+    "mov rsp, [rip + SYSCALL_USER_RSP]",
+    "swapgs",
+    "sysretq",
+    ".global user_start_tramp",
+    "user_start_tramp:",
+    "iretq",
+);
+
+extern "C" {
+    /// Defined in the asm block above (address taken only).
+    fn syscall_entry();
+    /// Defined in the asm block above (address taken only).
+    fn user_start_tramp();
+}
+
+// ---------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------
 
@@ -1353,7 +1724,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.4.0 (M04 Process and Thread Scheduler) starting on x86_64"
+        "SuperOS 0.5.0 (M05 Syscalls and IPC) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -1708,9 +2079,29 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // the LAPIC timer (vector 64, ~10 ms) start preempting between
     // the bootstrap task (0) and workers 1..BSP_TASK_COUNT.
     scheduler_init();
-    for id in 1..BSP_TASK_COUNT {
+    for id in 1..USER_TASK_ID {
         create_task(id, worker_main);
     }
+    // M05: load the ring-3 program and arm the SYSCALL gate.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            USER_PROGRAM.as_ptr(),
+            USER_PROGRAM_ADDR as *mut u8,
+            USER_PROGRAM.len(),
+        );
+        // STAR: SYSCALL CS = kernel code; SYSRET base = kernel data
+        // selector, so SS = base+8 (user data), CS = base+16
+        // (user code) per the GDT layout in lib.rs.
+        wrmsr(
+            0xC000_0081,
+            syscall_star_msr(KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR),
+        );
+        wrmsr(0xC000_0082, syscall_entry as *const () as u64); // LSTAR
+        wrmsr(0xC000_0084, 0x600); // SFMASK: clear IF + DF on entry
+        wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
+        wrmsr(0xC000_0102, 0); // KERNEL_GS_BASE (swapgs target; unused yet)
+    }
+    create_user_task(USER_TASK_ID);
     let _ = writeln!(
         serial,
         "M04: scheduler starting (preemptive round-robin, quantum {} LAPIC ticks, {} BSP tasks)",
@@ -1753,6 +2144,44 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M04: scheduler verified (BSP preemption + AP pinned workers progress={})",
         ap_progress
+    );
+
+    // ---- M05: syscall/IPC handshake with the ring-3 user task ----
+    // The user program wrote its greeting and queued "PING" during
+    // the scheduler window; reply "PONG" and wait (yielding, so the
+    // user task gets its slices) for it to echo and exit.
+    let _ = writeln!(serial, "M05: waiting for ring-3 user task IPC...");
+    let mut ping = [0u8; 64];
+    let mut received: u64 = u64::MAX;
+    let ping_start = LAPIC_TICKS.load(Ordering::Relaxed);
+    while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(ping_start) < 300 {
+        received = mailbox_recv(0, ping.as_mut_ptr(), 64);
+        if received != u64::MAX {
+            break;
+        }
+        scheduler_yield();
+    }
+    if received != u64::MAX {
+        let text = core::str::from_utf8(&ping[..received as usize]).unwrap_or("?");
+        let _ = writeln!(
+            serial,
+            "M05: bootstrap received '{}' via IPC from task {}",
+            text, USER_TASK_ID
+        );
+        let sent = mailbox_send(USER_TASK_ID, b"PONG".as_ptr(), 4);
+        let _ = writeln!(serial, "M05: bootstrap sent PONG reply (ok={})", sent);
+    }
+    let wait_start = LAPIC_TICKS.load(Ordering::Relaxed);
+    while TASKS[USER_TASK_ID].state.load(Ordering::Relaxed) != TASK_FINISHED
+        && LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(wait_start) < 300
+    {
+        scheduler_yield();
+    }
+    let user_done = TASKS[USER_TASK_ID].state.load(Ordering::Relaxed) == TASK_FINISHED;
+    let _ = writeln!(
+        serial,
+        "M05: syscalls+IPC verified (ring3 write/recv/exit ok={})",
+        user_done && received != u64::MAX
     );
 
     let _ = writeln!(
