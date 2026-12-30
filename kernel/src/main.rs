@@ -1,29 +1,38 @@
-//! SuperOS kernel binary — UEFI application entry point (M01).
+//! SuperOS kernel binary — UEFI application entry point (M02).
 //!
-//! Boot flow implemented here:
-//! 1. Bring up COM1 serial logging (works in QEMU and on real hardware
-//!    with a serial port; harmless where absent).
-//! 2. Print a hello line through the firmware console (`ConOut`).
-//! 3. Fetch and summarise the UEFI memory map.
-//! 4. Locate the Graphics Output Protocol and draw a test pattern
-//!    directly into the linear framebuffer.
-//! 5. `ExitBootServices`, emit the boot-success marker on serial, and
-//!    halt. Later milestones (M02+) replace the halt with a full
-//!    kernel initialisation sequence (GDT/IDT, paging, scheduler).
+//! Boot flow:
+//! 1. Bring up COM1 serial logging; print firmware info + hello line.
+//! 2. Fetch and summarise the UEFI memory map; draw the GOP test pattern.
+//! 3. Install our own GDT (lgdt + segment reloads) and IDT (lidt) with
+//!    assembly stubs for vectors 0-47.
+//! 4. Remap the legacy PICs (IRQ0-7 -> vectors 32-39), mask all IRQs,
+//!    and program the PIT channel 0 at ~100 Hz.
+//! 5. Enable paging with our own page tables (identity map, 0-4 GiB
+//!    via 1 GiB pages) — addresses the firmware left us with stay valid.
+//! 6. `ExitBootServices`.
+//! 7. Self-tests: `int3` proves the IDT exception path (handler resumes);
+//!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
+//! 8. Emit the boot-success marker on serial and halt.
 
 #![no_std]
 #![no_main]
 // UEFI struct layouts must mirror the firmware ABI exactly, including
-// fields this milestone does not read yet.
+// fields these milestones do not read yet.
 #![allow(dead_code)]
 
 use core::arch::asm;
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 use superos_kernel::{
-    memory_map_summary, pack_pixel, BOOT_OK_MARKER, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
+    huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel, TablePointer, BOOT_OK_MARKER,
+    IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, PAGE_PRESENT,
+    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
 };
+
+mod stubs;
+use stubs::superos_stub_address;
 
 type Status = usize;
 type Handle = *mut c_void;
@@ -34,8 +43,11 @@ const DEBUG_EXIT_PORT: u16 = 0xF4; // QEMU isa-debug-exit (harmless elsewhere)
 
 const MEMORY_MAP_CAPACITY: usize = 32 * 1024;
 
+/// Timer ticks delivered by the PIT IRQ0 handler (vector 32).
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
 // ---------------------------------------------------------------------
-// Raw port I/O (x86_64)
+// Raw port I/O and interrupt flags (x86_64)
 // ---------------------------------------------------------------------
 
 unsafe fn outb(port: u16, value: u8) {
@@ -46,6 +58,23 @@ unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
     value
+}
+
+/// Tiny delay for legacy PIC programming (write to the unused port 0x80).
+fn io_wait() {
+    unsafe { outb(0x80, 0) };
+}
+
+fn disable_interrupts() {
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+    }
+}
+
+fn enable_interrupts() {
+    unsafe {
+        asm!("sti", options(nomem, nostack));
+    }
 }
 
 /// Minimal polled 16550 UART writer for COM1 (115200 8N1).
@@ -89,9 +118,7 @@ fn debug_exit(code: u8) {
 }
 
 fn hang_forever() -> ! {
-    unsafe {
-        asm!("cli", options(nomem, nostack));
-    }
+    disable_interrupts();
     loop {
         unsafe {
             asm!("hlt", options(nomem, nostack, preserves_flags));
@@ -389,6 +416,249 @@ fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) {
 }
 
 // ---------------------------------------------------------------------
+// CPU foundations (M02): GDT, IDT, PIC/PIT, paging
+// ---------------------------------------------------------------------
+
+static KERNEL_GDT_TABLE: [u64; 5] = KERNEL_GDT;
+static mut IDT_ENTRIES: [[u8; 16]; 256] = [[0; 16]; 256];
+
+#[repr(C, align(4096))]
+struct PageTables {
+    pml4: [u64; 512],
+    pdpt: [u64; 512],
+}
+
+static mut PAGE_TABLES: PageTables = PageTables {
+    pml4: [0; 512],
+    pdpt: [0; 512],
+};
+
+unsafe fn lgdt(pointer: *const TablePointer) {
+    asm!("lgdt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
+}
+
+unsafe fn lidt(pointer: *const TablePointer) {
+    asm!("lidt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
+}
+
+/// Reload DS/ES/SS/FS/GS with the kernel data selector.
+///
+/// # Safety
+/// The caller must have already loaded a GDT containing
+/// `KERNEL_DATA_SELECTOR`. Interrupts should be disabled: loading SS
+/// inhibits interrupts until the next instruction by design.
+unsafe fn reload_data_segments() {
+    asm!(
+        "mov ds, ax",
+        "mov es, ax",
+        "mov ss, ax",
+        "mov fs, ax",
+        "mov gs, ax",
+        in("ax") KERNEL_DATA_SELECTOR,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+/// Reload CS by far-returning to the instruction after `retf`.
+/// `lea` with a 32-bit displacement is 7 bytes; `push reg` and `retf`
+/// are 1 byte each, so `[rip + 2]` (RIP after the lea) is exactly the
+/// first instruction following the far return.
+///
+/// # Safety
+/// The caller must have already loaded a GDT containing `selector`.
+unsafe fn reload_code_segment(selector: u16) {
+    asm!(
+        "push {sel}",
+        "lea rax, [rip + 2]",
+        "push rax",
+        "retf",
+        sel = in(reg) selector as u64,
+        lateout("rax") _,
+    );
+}
+
+fn load_gdt(serial: &mut SerialPort) {
+    let _ = writeln!(serial, "M02: loading GDT (lgdt)...");
+    let base = core::ptr::addr_of!(KERNEL_GDT_TABLE).addr() as u64;
+    let pointer = TablePointer::gdt(base, KERNEL_GDT_TABLE.len());
+    // SAFETY: `pointer` refers to a live stack TablePointer describing
+    // the static KERNEL_GDT_TABLE, which outlives the call.
+    unsafe { lgdt(&pointer) };
+    let _ = writeln!(serial, "M02: lgdt done, reloading data segments");
+    // SAFETY: the needed selector was just installed by lgdt above.
+    unsafe { reload_data_segments() };
+    let _ = writeln!(serial, "M02: reloading code segment (retf)");
+    // SAFETY: same as above, for the kernel code selector.
+    unsafe { reload_code_segment(KERNEL_CODE_SELECTOR) };
+    let _ = writeln!(serial, "M02: GDT active");
+}
+
+fn build_and_load_idt(serial: &mut SerialPort) {
+    let idt = core::ptr::addr_of_mut!(IDT_ENTRIES);
+    for vector in 0..48u8 {
+        let entry = make_idt_entry(
+            superos_stub_address(vector),
+            KERNEL_CODE_SELECTOR,
+            IDT_GATE_INTERRUPT,
+        );
+        // SAFETY: `vector` < 48, in bounds for the 256-entry table.
+        unsafe {
+            (*idt)[vector as usize] = entry;
+        }
+    }
+    let pointer = TablePointer::idt(idt.addr() as u64);
+    // SAFETY: `pointer` describes the static IDT_ENTRIES table, which
+    // outlives the call and is never moved afterwards.
+    unsafe { lidt(&pointer) };
+    let _ = writeln!(serial, "M02: IDT loaded (vectors 0-47 installed)");
+}
+
+/// Remap both 8259 PICs to vectors 32-47 and mask every IRQ line.
+/// The timer is unmasked later, after boot services are exited.
+fn pic_remap_and_mask_all() {
+    unsafe {
+        outb(0x20, 0x11); // master ICW1: init + ICW4 follows
+        io_wait();
+        outb(0xA0, 0x11); // slave ICW1
+        io_wait();
+        outb(0x21, 0x20); // master ICW2: IRQ0-7 -> vectors 32-39
+        outb(0xA1, 0x28); // slave ICW2:  IRQ8-15 -> vectors 40-47
+        io_wait();
+        outb(0x21, 0x04); // master ICW3: slave on IRQ2
+        outb(0xA1, 0x02); // slave ICW3: cascade identity
+        io_wait();
+        outb(0x21, 0x01); // ICW4: 8086 mode
+        outb(0xA1, 0x01);
+        io_wait();
+        outb(0x21, 0xFF); // mask all master lines
+        outb(0xA1, 0xFF); // mask all slave lines
+    }
+}
+
+/// Program PIT channel 0 to ~100 Hz (square-wave mode 3).
+fn pit_program_100hz() {
+    const DIVISOR: u16 = 11_932; // 1_193_182 Hz timer input / 100 Hz
+    unsafe {
+        outb(0x43, 0x36); // channel 0, lobyte+hibyte, mode 3, binary
+        outb(0x40, (DIVISOR & 0xFF) as u8);
+        outb(0x40, (DIVISOR >> 8) as u8);
+    }
+}
+
+/// Build page tables that identity-map 0..4 GiB with 1 GiB pages and
+/// switch paging on (CR3 -> CR4.PAE -> CR0.PG|WP).
+///
+/// # Safety
+/// Must be called with interrupts disabled. All currently executing
+/// code/stack/framebuffer addresses stay identical under the new
+/// tables, so the firmware can keep running until ExitBootServices.
+unsafe fn enable_identity_paging() {
+    let tables = core::ptr::addr_of_mut!(PAGE_TABLES);
+    unsafe {
+        // Zero explicitly instead of trusting BSS zero-initialisation.
+        core::ptr::write_bytes(tables, 0, 1);
+        let base = tables.addr() as u64;
+        let pdpt_base = base + 4096;
+        for i in 0..4u64 {
+            (*tables).pdpt[i as usize] = huge_1gib_entry(i << 30);
+        }
+        (*tables).pml4[0] = pdpt_base | PAGE_PRESENT | PAGE_WRITABLE;
+
+        asm!("mov cr3, {addr}", addr = in(reg) base, options(nomem, nostack, preserves_flags));
+
+        let mut cr4: u64;
+        asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= 1 << 5; // PAE
+        asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        let mut cr0: u64;
+        asm!("mov {dst}, cr0", dst = out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 |= (1 << 31) | (1 << 16); // PG | WP (PE stays set)
+        asm!("mov cr0, {src}", src = in(reg) cr0, options(nomem, nostack, preserves_flags));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Interrupt/exception dispatcher (called from the asm common stub)
+// ---------------------------------------------------------------------
+
+/// Stack frame built by the CPU + stubs + register saves; layout must
+/// match `superos_common_handler` in `stubs.rs`. Field order is the
+/// ascending stack order starting at the saved RBP slot.
+#[repr(C)]
+pub struct InterruptFrame {
+    saved_rbp: u64,
+    saved_r11: u64,
+    saved_r10: u64,
+    saved_r9: u64,
+    saved_r8: u64,
+    saved_rdi: u64,
+    saved_rsi: u64,
+    saved_rdx: u64,
+    saved_rcx: u64,
+    saved_rax: u64,
+    vector: u64,
+    error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+}
+
+/// Rust side of the interrupt common stub. Vector 32 (timer IRQ) ticks
+/// and EOIs; vector 3 (#BP) logs and returns so execution resumes;
+/// every other exception is fatal in M02 and halts the machine.
+///
+/// # Safety
+/// `frame` must point to a valid `InterruptFrame` built by the stub.
+#[no_mangle]
+pub unsafe extern "C" fn superos_kernel_handler(frame: *const InterruptFrame) {
+    let frame = unsafe { &*frame };
+    match frame.vector {
+        32 => {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+            unsafe { outb(0x20, 0x20) }; // EOI to master PIC
+        }
+        33..=47 => {
+            // Vectors 39 (IRQ7) and 47 (IRQ15) also signal spurious
+            // interrupts, which must not be EOI'd.
+            if frame.vector != 39 && frame.vector != 47 {
+                unsafe {
+                    if frame.vector >= 40 {
+                        outb(0xA0, 0x20); // EOI to slave PIC first
+                    }
+                    outb(0x20, 0x20); // then to master PIC
+                }
+            }
+        }
+        3 => {
+            let mut serial = SerialPort;
+            let _ = writeln!(
+                serial,
+                "M02: #BP at rip {:#x} cs {:#x} - resuming",
+                frame.rip, frame.cs
+            );
+        }
+        _ => {
+            let mut serial = SerialPort;
+            let _ = writeln!(
+                serial,
+                "SUPEROS FATAL EXCEPTION vec={} err={:#x} rip={:#x} cs={:#x} rflags={:#x}",
+                frame.vector, frame.error_code, frame.rip, frame.cs, frame.rflags
+            );
+            if frame.vector == 14 {
+                let cr2: u64;
+                unsafe {
+                    asm!("mov {dst}, cr2", dst = out(reg) cr2, options(nomem, nostack, preserves_flags));
+                }
+                let _ = writeln!(serial, "SUPEROS #PF faulting address CR2={:#x}", cr2);
+            }
+            debug_exit(0xEE);
+            hang_forever();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------
 
@@ -412,12 +682,13 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 /// `image_handle` to this image's handle, as guaranteed by UEFI
 /// firmware when it invokes the entry point.
 unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
+    disable_interrupts();
     SerialPort::init();
     let mut serial = SerialPort;
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.1.0 (M01 Kernel Foundation) starting on x86_64"
+        "SuperOS 0.2.0 (M02 CPU Foundations) starting on x86_64"
     );
     if system_table.is_null() {
         let _ = writeln!(serial, "FATAL: null system table");
@@ -474,6 +745,27 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     draw_pattern(&mut serial, bs);
 
+    // M02 CPU foundations: our GDT, IDT, PIC/PIT, and page tables.
+    // All of this is compatible with the firmware continuing to run
+    // (flat segments, identity-mapped addresses) until ExitBootServices.
+    load_gdt(&mut serial);
+    build_and_load_idt(&mut serial);
+
+    pic_remap_and_mask_all();
+    pit_program_100hz();
+    let _ = writeln!(
+        serial,
+        "M02: PIC remapped (IRQ0-7 -> vectors 32-39), PIT at 100 Hz"
+    );
+
+    // SAFETY: interrupts are disabled; running code/stack/framebuffer
+    // remain at identical addresses under the identity map.
+    unsafe { enable_identity_paging() };
+    let _ = writeln!(
+        serial,
+        "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
+    );
+
     // Hand the machine over: leave firmware boot services for good.
     // The map key can go stale if firmware allocates in between, so
     // re-fetch the map and retry a few times.
@@ -489,19 +781,45 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             }
         }
     }
-
-    if exited {
-        let _ = writeln!(serial, "boot services exited; kernel in control");
-        let _ = writeln!(serial, "{}", BOOT_OK_MARKER);
-        debug_exit(0x10);
-    } else {
+    if !exited {
         let _ = writeln!(serial, "ERROR: ExitBootServices failed");
+        hang_forever();
     }
+    let _ = writeln!(serial, "boot services exited; kernel in control");
+
+    // M02 self-test 1: the IDT/politics exception path. Our #BP handler
+    // logs and returns, so execution resumes at the next instruction.
+    let _ = writeln!(serial, "M02: triggering int3 self-test");
+    unsafe {
+        asm!("int3", options(nomem, nostack, preserves_flags));
+    }
+    let _ = writeln!(serial, "M02: int3 returned - exception path verified");
+
+    // M02 self-test 2: the timer interrupt path. Unmask IRQ0, enable
+    // interrupts, and idle in hlt until the handler has ticked 20 times.
+    unsafe { outb(0x21, 0xFE) }; // master PIC: unmask IRQ0 only
+    enable_interrupts();
+    let _ = writeln!(serial, "M02: waiting for timer ticks (IRQ0)...");
+    while TICKS.load(Ordering::Relaxed) < 20 {
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+    disable_interrupts();
+    unsafe { outb(0x21, 0xFF) }; // mask IRQ0 again
+    let _ = writeln!(
+        serial,
+        "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/PIC verified",
+        TICKS.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(serial, "{}", BOOT_OK_MARKER);
+    debug_exit(0x10);
     hang_forever()
 }
 
 // ---------------------------------------------------------------------
-// Panic path (M01: report over serial, then stop the CPU)
+// Panic path (report over serial, then stop the CPU)
 // ---------------------------------------------------------------------
 
 #[panic_handler]
