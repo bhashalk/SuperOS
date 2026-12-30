@@ -579,6 +579,312 @@ pub fn huge_1gib_entry(phys_base: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------
+// Driver framework primitives (M07) — IOAPIC entries, device
+// registry, and the PS/2 Set-1 scancode decoder (pure logic)
+// ---------------------------------------------------------------------
+
+/// IOAPIC delivery mode: fixed (deliver to the dest APIC field).
+pub const IOAPIC_DELIVERY_FIXED: u8 = 0;
+/// ISA interrupt polarity: active high.
+pub const IOAPIC_POLARITY_ACTIVE_HIGH: u8 = 0;
+/// ISA interrupt polarity: active low.
+pub const IOAPIC_POLARITY_ACTIVE_LOW: u8 = 1;
+/// Edge-triggered delivery (ISA convention).
+pub const IOAPIC_TRIGGER_EDGE: u8 = 0;
+/// Level-triggered delivery (PCI convention).
+pub const IOAPIC_TRIGGER_LEVEL: u8 = 1;
+
+/// Encode one IOAPIC redirection entry as the `(low, high)` u32
+/// pair written to registers `0x10 + 2*pin` / `0x11 + 2*pin`.
+/// Destination mode is physical (bit 11 = 0): the high word's
+/// dest-APIC field selects exactly one LAPIC. Bits 12 (delivery
+/// status) and 14 (remote IRR) are read-only and left zero.
+pub fn ioapic_entry(
+    vector: u8,
+    dest_apic: u8,
+    delivery_mode: u8,
+    polarity_active_low: u8,
+    trigger_level: u8,
+    masked: bool,
+) -> (u32, u32) {
+    let lo = u32::from(vector)
+        | ((u32::from(delivery_mode) & 0b111) << 8)
+        | ((u32::from(polarity_active_low) & 1) << 13)
+        | ((u32::from(trigger_level) & 1) << 15)
+        | (u32::from(masked) << 16);
+    let hi = u32::from(dest_apic) << 24;
+    (lo, hi)
+}
+
+/// Lifecycle state of a registered device.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceState {
+    /// Seen/probed but not yet usable.
+    #[default]
+    Discovered,
+    /// Driver initialised and ready to serve.
+    Initialized,
+    /// Probe or init failed; the device is skipped.
+    Failed,
+}
+
+impl DeviceState {
+    /// Stable lowercase name for boot-log and registry dumps.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceState::Discovered => "discovered",
+            DeviceState::Initialized => "initialized",
+            DeviceState::Failed => "failed",
+        }
+    }
+}
+
+/// One registered device: what it is (`name`, `bus`), how it
+/// interrupts (ISA `irq` and the IDT `vector` it lands on), and
+/// which driver owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: &'static str,
+    pub bus: &'static str,
+    pub irq: Option<u8>,
+    pub vector: Option<u8>,
+    pub driver: &'static str,
+    pub state: DeviceState,
+}
+
+/// Maximum devices the boot registry holds. Registration order
+/// is preserved; duplicates by name are rejected.
+pub const MAX_DEVICES: usize = 16;
+
+/// Fixed-capacity device registry. The kernel is single-team at
+/// boot, so registration needs no heap and no locking beyond
+/// the caller's discipline (see the BSP-only wrapper in main).
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceRegistry {
+    entries: [Option<DeviceInfo>; MAX_DEVICES],
+    count: usize,
+}
+
+impl Default for DeviceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeviceRegistry {
+    /// An empty registry.
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; MAX_DEVICES],
+            count: 0,
+        }
+    }
+
+    /// Append a device. Returns false — without mutating — when
+    /// the table is full or the name is already registered.
+    pub fn register(&mut self, info: DeviceInfo) -> bool {
+        if self.count >= MAX_DEVICES
+            || self.entries[..self.count]
+                .iter()
+                .any(|entry| entry.is_some_and(|device| device.name == info.name))
+        {
+            return false;
+        }
+        self.entries[self.count] = Some(info);
+        self.count += 1;
+        true
+    }
+
+    /// Look up a device by name (copied out).
+    pub fn find(&self, name: &str) -> Option<DeviceInfo> {
+        self.entries[..self.count]
+            .iter()
+            .copied()
+            .flatten()
+            .find(|device| device.name == name)
+    }
+
+    /// The `index`-th registered device, in registration order.
+    pub fn get(&self, index: usize) -> Option<DeviceInfo> {
+        if index < self.count {
+            self.entries[index]
+        } else {
+            None
+        }
+    }
+
+    /// Number of registered devices.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Number of devices in the `Initialized` state.
+    pub fn initialized_count(&self) -> usize {
+        self.entries[..self.count]
+            .iter()
+            .filter(|entry| entry.is_some_and(|d| d.state == DeviceState::Initialized))
+            .count()
+    }
+
+    /// Transition a device's state by name.
+    pub fn set_state(&mut self, name: &str, state: DeviceState) -> bool {
+        for device in self.entries[..self.count].iter_mut().flatten() {
+            if device.name == name {
+                device.state = state;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One decoded key event: an ASCII byte (0 never occurs —
+// unmapped keys produce no event) and whether it was a press
+/// (`true`) or a release (`false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub ascii: u8,
+    pub pressed: bool,
+}
+
+/// Stateful PS/2 Set-1 scancode decoder: tracks shift/caps and
+/// `0xE0` extended prefixes, suppresses `0xE1` pause sequences,
+/// and emits ASCII press/release events. Pure logic — the
+/// interrupt handler feeds it bytes read from port 0x60.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ps2Decoder {
+    left_shift: bool,
+    right_shift: bool,
+    caps: bool,
+    extended: bool,
+    pause_skip: u8,
+}
+
+impl Ps2Decoder {
+    /// A fresh decoder with no modifiers held.
+    pub const fn new() -> Self {
+        Self {
+            left_shift: false,
+            right_shift: false,
+            caps: false,
+            extended: false,
+            pause_skip: 0,
+        }
+    }
+
+    /// Whether either shift key is currently held.
+    pub fn shift_active(&self) -> bool {
+        self.left_shift || self.right_shift
+    }
+
+    /// Feed one scancode byte; returns an event for mapped keys.
+    pub fn feed(&mut self, scancode: u8) -> Option<KeyEvent> {
+        if self.pause_skip > 0 {
+            self.pause_skip -= 1;
+            return None;
+        }
+        match scancode {
+            0xE0 => {
+                self.extended = true;
+                return None;
+            }
+            0xE1 => {
+                self.pause_skip = 2;
+                return None;
+            }
+            _ => {}
+        }
+        let pressed = scancode < 0x80;
+        let code = scancode & 0x7F;
+        match code {
+            0x2A => self.left_shift = pressed,
+            0x36 => self.right_shift = pressed,
+            _ => {}
+        }
+        if matches!(code, 0x2A | 0x36) {
+            return None;
+        }
+        if code == 0x3A {
+            if pressed {
+                self.caps = !self.caps;
+            }
+            return None;
+        }
+        if self.extended {
+            self.extended = false;
+            return None; // arrows/keypad navigation: no ASCII in M07
+        }
+        let mut ascii = ps2_base_ascii(code);
+        if ascii == 0 {
+            return None;
+        }
+        if ascii.is_ascii_lowercase() {
+            if self.shift_active() ^ self.caps {
+                ascii = ascii.to_ascii_uppercase();
+            }
+        } else if self.shift_active() {
+            ascii = ps2_shifted_ascii(ascii);
+        }
+        Some(KeyEvent { ascii, pressed })
+    }
+}
+
+fn ps2_base_ascii(code: u8) -> u8 {
+    match code {
+        0x01 => 27,
+        0x0E => 8,
+        0x0F => b'\t',
+        0x1C => b'\n',
+        0x39 => b' ',
+        0x02..=0x0A => b'1' + (code - 0x02),
+        0x0B => b'0',
+        0x10..=0x19 => b'q' + (code - 0x10),
+        0x1E..=0x26 => b'a' + (code - 0x1E),
+        0x2C..=0x32 => b'z' + (code - 0x2C),
+        0x0C => b'-',
+        0x0D => b'=',
+        0x1A => b'[',
+        0x1B => b']',
+        0x27 => b';',
+        0x28 => b'\'',
+        0x29 => b'`',
+        0x2B => b'\\',
+        0x33 => b',',
+        0x34 => b'.',
+        0x35 => b'/',
+        0x37 => b'*',
+        _ => 0,
+    }
+}
+
+fn ps2_shifted_ascii(ascii: u8) -> u8 {
+    match ascii {
+        b'1' => b'!',
+        b'2' => b'@',
+        b'3' => b'#',
+        b'4' => b'$',
+        b'5' => b'%',
+        b'6' => b'^',
+        b'7' => b'&',
+        b'8' => b'*',
+        b'9' => b'(',
+        b'0' => b')',
+        b'-' => b'_',
+        b'=' => b'+',
+        b'[' => b'{',
+        b']' => b'}',
+        b';' => b':',
+        b'\'' => b'"',
+        b'`' => b'~',
+        b'\\' => b'|',
+        b',' => b'<',
+        b'.' => b'>',
+        b'/' => b'?',
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------
 // CPU feature detection (M03) — pure decoders for CPUID results
 // ---------------------------------------------------------------------
 
@@ -1084,5 +1390,225 @@ mod tests {
         assert_eq!(st.live_allocations, 0);
         assert_eq!(st.blocks, 1);
         assert!(heap_partition_ok(&h));
+    }
+    #[test]
+    fn ioapic_entry_fixed_edge_active_high() {
+        let (lo, hi) = ioapic_entry(
+            33,
+            0,
+            IOAPIC_DELIVERY_FIXED,
+            IOAPIC_POLARITY_ACTIVE_HIGH,
+            IOAPIC_TRIGGER_EDGE,
+            false,
+        );
+        assert_eq!((lo, hi), (33, 0));
+        let (lo, hi) = ioapic_entry(
+            32,
+            2,
+            IOAPIC_DELIVERY_FIXED,
+            IOAPIC_POLARITY_ACTIVE_HIGH,
+            IOAPIC_TRIGGER_EDGE,
+            true,
+        );
+        assert_eq!(lo, 32 | (1 << 16));
+        assert_eq!(hi, 2 << 24);
+    }
+
+    #[test]
+    fn ioapic_entry_encodes_generic_modes() {
+        let (lo, hi) = ioapic_entry(
+            10,
+            3,
+            5,
+            IOAPIC_POLARITY_ACTIVE_LOW,
+            IOAPIC_TRIGGER_LEVEL,
+            true,
+        );
+        assert_eq!(lo, 10 | (5 << 8) | (1 << 13) | (1 << 15) | (1 << 16));
+        assert_eq!(hi, 3 << 24);
+    }
+
+    #[test]
+    fn device_registry_register_find_and_state() {
+        let mut reg = DeviceRegistry::new();
+        let uart = DeviceInfo {
+            name: "uart0",
+            bus: "ISA",
+            irq: Some(4),
+            vector: None,
+            driver: "uart16550",
+            state: DeviceState::Discovered,
+        };
+        let kbd = DeviceInfo {
+            name: "ps2-keyboard",
+            bus: "ISA",
+            irq: Some(1),
+            vector: Some(33),
+            driver: "ps2",
+            state: DeviceState::Initialized,
+        };
+        assert!(reg.register(uart));
+        assert!(reg.register(kbd));
+        assert!(!reg.register(uart)); // duplicate name
+        assert_eq!(reg.count(), 2);
+        assert_eq!(reg.initialized_count(), 1);
+        assert_eq!(reg.find("uart0").unwrap().driver, "uart16550");
+        assert_eq!(reg.find("missing"), None);
+        assert_eq!(reg.get(1).unwrap().name, "ps2-keyboard");
+        assert_eq!(reg.get(2), None);
+        assert!(reg.set_state("uart0", DeviceState::Initialized));
+        assert!(!reg.set_state("missing", DeviceState::Failed));
+        assert_eq!(reg.initialized_count(), 2);
+        assert_eq!(reg.find("uart0").unwrap().state.as_str(), "initialized");
+    }
+
+    #[test]
+    fn device_registry_rejects_overflow() {
+        let mut reg = DeviceRegistry::new();
+        let names = [
+            "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13",
+            "d14", "d15",
+        ];
+        for name in names {
+            assert!(reg.register(DeviceInfo {
+                name,
+                bus: "TEST",
+                irq: None,
+                vector: None,
+                driver: "test",
+                state: DeviceState::Discovered
+            }));
+        }
+        assert!(!reg.register(DeviceInfo {
+            name: "d16",
+            bus: "TEST",
+            irq: None,
+            vector: None,
+            driver: "test",
+            state: DeviceState::Discovered
+        }));
+        assert_eq!(reg.count(), MAX_DEVICES);
+    }
+
+    #[test]
+    fn ps2_decoder_press_release_and_shift() {
+        let mut d = Ps2Decoder::new();
+        assert_eq!(
+            d.feed(0x1E),
+            Some(KeyEvent {
+                ascii: b'a',
+                pressed: true
+            })
+        );
+        assert_eq!(
+            d.feed(0x9E),
+            Some(KeyEvent {
+                ascii: b'a',
+                pressed: false
+            })
+        );
+        assert_eq!(d.feed(0x2A), None);
+        assert_eq!(
+            d.feed(0x1E),
+            Some(KeyEvent {
+                ascii: b'A',
+                pressed: true
+            })
+        );
+        assert_eq!(
+            d.feed(0x9E),
+            Some(KeyEvent {
+                ascii: b'A',
+                pressed: false
+            })
+        );
+        assert_eq!(d.feed(0xAA), None);
+        assert_eq!(
+            d.feed(0x1E),
+            Some(KeyEvent {
+                ascii: b'a',
+                pressed: true
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_decoder_caps_and_shifted_digits() {
+        let mut d = Ps2Decoder::new();
+        assert_eq!(d.feed(0x3A), None); // caps lock press toggles
+        assert_eq!(d.feed(0xBA), None);
+        assert_eq!(
+            d.feed(0x1E),
+            Some(KeyEvent {
+                ascii: b'A',
+                pressed: true
+            })
+        );
+        assert_eq!(d.feed(0x3A), None); // caps off again
+        assert_eq!(
+            d.feed(0x02),
+            Some(KeyEvent {
+                ascii: b'1',
+                pressed: true
+            })
+        );
+        assert_eq!(d.feed(0x2A), None);
+        assert_eq!(
+            d.feed(0x02),
+            Some(KeyEvent {
+                ascii: b'!',
+                pressed: true
+            })
+        );
+        assert_eq!(
+            d.feed(0x82),
+            Some(KeyEvent {
+                ascii: b'!',
+                pressed: false
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_decoder_controls_extended_and_unknown() {
+        let mut d = Ps2Decoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x48), None); // extended Up arrow: consumed, no ASCII
+        assert_eq!(
+            d.feed(0x1C),
+            Some(KeyEvent {
+                ascii: b'\n',
+                pressed: true
+            })
+        );
+        assert_eq!(
+            d.feed(0x9C),
+            Some(KeyEvent {
+                ascii: b'\n',
+                pressed: false
+            })
+        );
+        assert_eq!(
+            d.feed(0x0E),
+            Some(KeyEvent {
+                ascii: 8,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            d.feed(0x39),
+            Some(KeyEvent {
+                ascii: b' ',
+                pressed: true
+            })
+        );
+        assert_eq!(d.feed(0x3B), None); // F1: unmapped in M07
+        assert_eq!(
+            d.feed(0x1E),
+            Some(KeyEvent {
+                ascii: b'a',
+                pressed: true
+            })
+        ); // state recovered
     }
 }

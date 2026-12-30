@@ -15,7 +15,8 @@
 //!    preempts between bootstrap and worker tasks on LAPIC ticks.
 //!    Ring-3 tasks enter via SYSCALL; IPC mailboxes connect tasks (M05).
 //!    Heap arena is carved from UEFI conventional memory (M06).
-//! 6. Self-tests: heap allocation (M06); `int3` proves the IDT exception path (handler resumes);
+//!    M07: IOAPIC routes IRQ0/IRQ1, PS/2 keyboard driver, device registry.
+//! 6. Self-tests: heap allocation (M06); driver framework (M07); `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
 //! 7. Emit the boot-success marker on serial and halt.
 
@@ -33,12 +34,14 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, find_usable_region, huge_1gib_entry, make_idt_entry, memory_map_summary,
-    pack_pixel, parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors,
-    syscall_star_msr, tss_descriptor_pair, HeapArena, HeapStats, TablePointer, AP_TRAMPOLINE_ADDR,
-    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR,
-    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER,
-    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    brand_string, find_usable_region, huge_1gib_entry, ioapic_entry, make_idt_entry,
+    memory_map_summary, pack_pixel, parse_address_sizes, parse_extended_leaf, parse_leaf1,
+    parse_logical_processors, syscall_star_msr, tss_descriptor_pair, DeviceInfo, DeviceRegistry,
+    DeviceState, HeapArena, HeapStats, KeyEvent, Ps2Decoder, TablePointer, AP_TRAMPOLINE_ADDR,
+    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
 
 extern crate alloc;
@@ -349,22 +352,22 @@ fn lerp_channel(top: u32, bottom: u32, y: u32, height: u32) -> u8 {
 
 /// Draw the M01 test pattern into the GOP linear framebuffer:
 /// vertical sky-to-navy gradient, white border, three brand bars.
-fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) {
+fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) -> bool {
     let mut iface: *mut c_void = core::ptr::null_mut();
     let status = unsafe { (bs.locate_protocol)(&GOP_GUID, core::ptr::null(), &mut iface) };
     if status != EFI_SUCCESS || iface.is_null() {
         let _ = writeln!(serial, "gop: not available (status {:#x})", status);
-        return;
+        return false;
     }
     let gop = unsafe { &*(iface as *const GraphicsOutput) };
     if gop.mode.is_null() {
         let _ = writeln!(serial, "gop: null mode pointer");
-        return;
+        return false;
     }
     let mode = unsafe { &*gop.mode };
     if mode.info.is_null() {
         let _ = writeln!(serial, "gop: null mode info pointer");
-        return;
+        return false;
     }
     let info = unsafe { &*mode.info };
     let width = info.horizontal_resolution;
@@ -378,15 +381,15 @@ fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) {
     );
     if width == 0 || height == 0 || stride == 0 {
         let _ = writeln!(serial, "gop: invalid geometry");
-        return;
+        return false;
     }
     if format != PIXEL_FORMAT_BGR && format != PIXEL_FORMAT_RGB {
         let _ = writeln!(serial, "gop: unsupported pixel format, skipping pattern");
-        return;
+        return false;
     }
     if mode.frame_buffer_base == 0 || mode.frame_buffer_size == 0 {
         let _ = writeln!(serial, "gop: no linear framebuffer (BltOnly mode?)");
-        return;
+        return false;
     }
 
     let framebuffer = mode.frame_buffer_base as *mut u32;
@@ -427,6 +430,7 @@ fn draw_pattern(serial: &mut SerialPort, bs: &BootServices) {
         }
     }
     let _ = writeln!(serial, "gop: framebuffer pattern drawn");
+    true
 }
 
 // ---------------------------------------------------------------------
@@ -968,6 +972,458 @@ fn heap_self_test(serial: &mut SerialPort) -> String {
 }
 
 // ---------------------------------------------------------------------
+// Driver framework (M07) — IOAPIC routing, PS/2 keyboard, registry
+// ---------------------------------------------------------------------
+
+/// IOAPIC register-window base (legacy PC architecture).
+const IOAPIC_BASE_ADDR: u64 = 0xFEC0_0000;
+/// ISA IRQ lines routed by this milestone.
+const IRQ_PIT: u32 = 0;
+const IRQ_PS2_KEYBOARD: u32 = 1;
+/// IDT vectors the routed IRQs land on (same numbers the legacy
+/// PIC used, so handler bookkeeping stays uniform).
+const VECTOR_IRQ0: u8 = 32;
+const VECTOR_IRQ1: u8 = 33;
+
+/// True once IRQ0/IRQ1 redirection entries have been programmed
+/// and read back successfully. The interrupt handler uses this
+/// to pick the EOI path: LAPIC EOI for IOAPIC deliveries, PIC
+/// EOI for legacy ExtINT deliveries (the fallback if routing
+/// ever fails verification at boot).
+static IOAPIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Send EOI to the BSP local APIC (IOAPIC-delivered interrupts).
+fn lapic_eoi() {
+    let base = LAPIC_BASE_ADDR.load(Ordering::Relaxed);
+    if base != 0 {
+        Apic::new(base).write(LAPIC_EOI, 0);
+    }
+}
+
+/// IOAPIC register-window driver: select-then-access via
+/// `IOAPICSEL` (base+0x00) and `IOWIN` (base+0x10) per the spec.
+struct Ioapic {
+    base: u64,
+}
+
+impl Ioapic {
+    fn new(base: u64) -> Self {
+        Self { base }
+    }
+
+    fn read_reg(&self, index: u32) -> u32 {
+        unsafe {
+            core::ptr::write_volatile(self.base as *mut u32, index);
+            core::ptr::read_volatile((self.base + 0x10) as *const u32)
+        }
+    }
+
+    fn write_reg(&self, index: u32, value: u32) {
+        unsafe {
+            core::ptr::write_volatile(self.base as *mut u32, index);
+            core::ptr::write_volatile((self.base + 0x10) as *mut u32, value);
+        }
+    }
+
+    fn id(&self) -> u32 {
+        (self.read_reg(0) >> 24) & 0xF
+    }
+
+    fn version(&self) -> u32 {
+        self.read_reg(1)
+    }
+
+    fn redirection_entries(&self) -> u32 {
+        ((self.version() >> 16) & 0xFF) + 1
+    }
+
+    fn write_entry(&self, pin: u32, lo: u32, hi: u32) {
+        self.write_reg(0x10 + 2 * pin, lo);
+        self.write_reg(0x11 + 2 * pin, hi);
+    }
+
+    fn read_entry(&self, pin: u32) -> (u32, u32) {
+        (self.read_reg(0x10 + 2 * pin), self.read_reg(0x11 + 2 * pin))
+    }
+
+    /// Compare a read-back entry with the expected one, ignoring
+    /// the read-only delivery-status (bit 12) and remote-IRR
+    /// (bit 14) bits, whose values hardware owns.
+    fn entry_matches(&self, pin: u32, expected_lo: u32, expected_hi: u32) -> bool {
+        let (lo, hi) = self.read_entry(pin);
+        let hw_owned = (1 << 12) | (1 << 14);
+        lo & !hw_owned == expected_lo & !hw_owned && hi == expected_hi
+    }
+
+    /// Program `pin` -> `vector` (fixed delivery, active-high,
+    /// edge-triggered, physical destination) and verify by
+    /// read-back. The entry is first written masked and checked,
+    /// then written in its final mask state and checked again;
+    /// on any mismatch it is left masked and false is returned.
+    fn route(&self, pin: u32, vector: u8, dest_apic: u8, initially_masked: bool) -> bool {
+        let (masked_lo, hi) = ioapic_entry(
+            vector,
+            dest_apic,
+            IOAPIC_DELIVERY_FIXED,
+            IOAPIC_POLARITY_ACTIVE_HIGH,
+            IOAPIC_TRIGGER_EDGE,
+            true,
+        );
+        self.write_entry(pin, masked_lo, hi);
+        if !self.entry_matches(pin, masked_lo, hi) {
+            return false;
+        }
+        let (final_lo, _) = ioapic_entry(
+            vector,
+            dest_apic,
+            IOAPIC_DELIVERY_FIXED,
+            IOAPIC_POLARITY_ACTIVE_HIGH,
+            IOAPIC_TRIGGER_EDGE,
+            initially_masked,
+        );
+        self.write_entry(pin, final_lo, hi);
+        if self.entry_matches(pin, final_lo, hi) {
+            true
+        } else {
+            self.write_entry(pin, masked_lo, hi);
+            false
+        }
+    }
+
+    fn set_masked(&self, pin: u32, masked: bool) {
+        let (lo, hi) = self.read_entry(pin);
+        let lo = if masked {
+            lo | (1 << 16)
+        } else {
+            lo & !(1 << 16)
+        };
+        self.write_entry(pin, lo, hi);
+    }
+}
+
+// ----- PS/2 keyboard (ISA IRQ1) -----
+
+const PS2_DATA_PORT: u16 = 0x60;
+const PS2_STATUS_PORT: u16 = 0x64;
+
+/// The decoder is touched only by the IRQ1 handler and by the
+/// boot decoder self-test, which runs with interrupts disabled
+/// before the first `sti` — so no locking is needed.
+static mut PS2_DECODER: Ps2Decoder = Ps2Decoder::new();
+
+const KEY_RING_CAPACITY: usize = 64;
+static KEY_RING_ASCII: [AtomicU8; KEY_RING_CAPACITY] =
+    [const { AtomicU8::new(0) }; KEY_RING_CAPACITY];
+static KEY_RING_PRESSED: [AtomicBool; KEY_RING_CAPACITY] =
+    [const { AtomicBool::new(false) }; KEY_RING_CAPACITY];
+/// Monotonic producer (handler) index.
+static KEY_HEAD: AtomicU64 = AtomicU64::new(0);
+/// Monotonic consumer (task) index.
+static KEY_TAIL: AtomicU64 = AtomicU64::new(0);
+/// Events dropped because the ring was full.
+static KEY_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn key_ring_push(event: KeyEvent) {
+    let head = KEY_HEAD.load(Ordering::Relaxed);
+    let tail = KEY_TAIL.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) >= KEY_RING_CAPACITY as u64 {
+        KEY_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let slot = (head % KEY_RING_CAPACITY as u64) as usize;
+    KEY_RING_ASCII[slot].store(event.ascii, Ordering::Relaxed);
+    KEY_RING_PRESSED[slot].store(event.pressed, Ordering::Relaxed);
+    KEY_HEAD.store(head + 1, Ordering::Release);
+}
+
+fn key_ring_pop() -> Option<KeyEvent> {
+    let tail = KEY_TAIL.load(Ordering::Relaxed);
+    let head = KEY_HEAD.load(Ordering::Acquire);
+    if tail == head {
+        return None;
+    }
+    let slot = (tail % KEY_RING_CAPACITY as u64) as usize;
+    let event = KeyEvent {
+        ascii: KEY_RING_ASCII[slot].load(Ordering::Relaxed),
+        pressed: KEY_RING_PRESSED[slot].load(Ordering::Relaxed),
+    };
+    KEY_TAIL.store(tail + 1, Ordering::Release);
+    Some(event)
+}
+
+/// Shared byte path for the IRQ handler and the self-test.
+fn ps2_feed_byte(byte: u8) {
+    // SAFETY: see the PS2_DECODER note above (handler-only, or
+    // boot self-test with interrupts off).
+    let decoder = unsafe { &mut *core::ptr::addr_of_mut!(PS2_DECODER) };
+    if let Some(event) = decoder.feed(byte) {
+        key_ring_push(event);
+    }
+}
+
+/// IRQ1 handler body: drain one byte if the controller has one.
+fn ps2_irq_handler() {
+    // SAFETY: port I/O to the i8042 registers.
+    if unsafe { inb(PS2_STATUS_PORT) } & 1 != 0 {
+        let byte = unsafe { inb(PS2_DATA_PORT) };
+        ps2_feed_byte(byte);
+    }
+}
+
+fn ps2_wait_input_empty() -> bool {
+    for _ in 0..100_000 {
+        // SAFETY: port I/O to the i8042 registers.
+        if unsafe { inb(PS2_STATUS_PORT) } & 2 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ps2_read_byte_bounded() -> Option<u8> {
+    for _ in 0..100_000 {
+        // SAFETY: port I/O to the i8042 registers.
+        if unsafe { inb(PS2_STATUS_PORT) } & 1 != 0 {
+            return Some(unsafe { inb(PS2_DATA_PORT) });
+        }
+    }
+    None
+}
+
+fn ps2_write(port: u16, value: u8) -> bool {
+    if !ps2_wait_input_empty() {
+        return false;
+    }
+    unsafe { outb(port, value) };
+    true
+}
+
+fn ps2_flush_output() {
+    for _ in 0..256 {
+        // SAFETY: port I/O to the i8042 registers.
+        if unsafe { inb(PS2_STATUS_PORT) } & 1 == 0 {
+            break;
+        }
+        let _ = unsafe { inb(PS2_DATA_PORT) };
+    }
+}
+
+/// Initialise the i8042 first port and the keyboard: flush stale
+/// output (an absent controller floats the status port at 0xFF,
+/// which fails every bounded wait), enable the interface, start
+/// scanning (expect ACK 0xFA), and set the config byte's
+/// keyboard-IRQ-enable bit. Returns true only on a clean ACK.
+fn ps2_init(serial: &mut SerialPort) -> bool {
+    ps2_flush_output();
+    if !ps2_write(PS2_STATUS_PORT, 0xAE) {
+        let _ = writeln!(
+            serial,
+            "M07: ps2 keyboard absent (controller write timed out)"
+        );
+        return false;
+    }
+    if !ps2_write(PS2_STATUS_PORT, 0xF4) {
+        let _ = writeln!(
+            serial,
+            "M07: ps2 keyboard absent (enable-scan write timed out)"
+        );
+        return false;
+    }
+    let ack = ps2_read_byte_bounded();
+    if !ps2_write(PS2_STATUS_PORT, 0x20) {
+        let _ = writeln!(serial, "M07: ps2 keyboard absent (config read timed out)");
+        return false;
+    }
+    let Some(mut config) = ps2_read_byte_bounded() else {
+        let _ = writeln!(serial, "M07: ps2 keyboard absent (config byte timed out)");
+        return false;
+    };
+    config |= 0x01; // keyboard IRQ enable
+    if !ps2_write(PS2_STATUS_PORT, 0x60) || !ps2_write(PS2_DATA_PORT, config) {
+        let _ = writeln!(serial, "M07: ps2 keyboard absent (config write timed out)");
+        return false;
+    }
+    ps2_flush_output();
+    let status = unsafe { inb(PS2_STATUS_PORT) };
+    let ok = ack == Some(0xFA);
+    let _ = writeln!(
+        serial,
+        "M07: ps2 keyboard {} (ack={:?} config={:#x} status={:#x})",
+        if ok { "present" } else { "no ACK" },
+        ack,
+        config,
+        status
+    );
+    ok
+}
+
+/// Exercise decoder + ring with synthetic Set-1 bytes through
+/// the exact path the IRQ handler uses. Runs with interrupts
+/// disabled (before the first `sti`), so it cannot race the
+/// handler; any real keys pending in the ring are flushed first.
+fn ps2_decoder_self_test(serial: &mut SerialPort) -> bool {
+    while key_ring_pop().is_some() {}
+    for byte in [0x2A, 0x1E, 0x9E, 0xAA, 0x30, 0xB0, 0x1C, 0x9C] {
+        ps2_feed_byte(byte);
+    }
+    let expected = [
+        KeyEvent {
+            ascii: b'A',
+            pressed: true,
+        },
+        KeyEvent {
+            ascii: b'A',
+            pressed: false,
+        },
+        KeyEvent {
+            ascii: b'b',
+            pressed: true,
+        },
+        KeyEvent {
+            ascii: b'b',
+            pressed: false,
+        },
+        KeyEvent {
+            ascii: b'\n',
+            pressed: true,
+        },
+        KeyEvent {
+            ascii: b'\n',
+            pressed: false,
+        },
+    ];
+    let mut ok = true;
+    for want in expected {
+        ok &= key_ring_pop() == Some(want);
+    }
+    ok &= key_ring_pop().is_none();
+    let _ = writeln!(
+        serial,
+        "M07: ps2 decoder self-test ok={} (synthetic shift+A, b, enter via IRQ ring)",
+        ok
+    );
+    ok
+}
+
+// ----- Device registry (BSP boot-time) -----
+
+/// Boot-time device table. Only the BSP touches it, before the
+/// scheduler starts (plus read-only counter queries later), so
+/// plain statics suffice in M07.
+static mut DEVICE_REGISTRY: DeviceRegistry = DeviceRegistry::new();
+
+fn register_device(info: DeviceInfo) -> bool {
+    // SAFETY: BSP boot path, interrupts off, no other accessors.
+    unsafe { (*core::ptr::addr_of_mut!(DEVICE_REGISTRY)).register(info) }
+}
+
+fn device_registry_get(index: usize) -> Option<DeviceInfo> {
+    // SAFETY: BSP boot path; the returned info is copied out.
+    unsafe { &*core::ptr::addr_of!(DEVICE_REGISTRY) }.get(index)
+}
+
+fn device_registry_count() -> usize {
+    // SAFETY: BSP boot path; scalar copied out.
+    unsafe { &*core::ptr::addr_of!(DEVICE_REGISTRY) }.count()
+}
+
+fn device_registry_initialized_count() -> usize {
+    // SAFETY: read-only scalar query from bootstrap task code;
+    // no registration happens after boot.
+    unsafe { &*core::ptr::addr_of!(DEVICE_REGISTRY) }.initialized_count()
+}
+
+fn device_state(ready: bool) -> DeviceState {
+    if ready {
+        DeviceState::Initialized
+    } else {
+        DeviceState::Failed
+    }
+}
+
+/// Register every device this boot brought up (or tried to) and
+/// dump the table. The PIT/IRQ0 line is Initialized either way:
+/// the timer is programmed unconditionally and delivered via
+/// IOAPIC when routing verified, via the legacy PIC otherwise.
+fn driver_framework_init(
+    serial: &mut SerialPort,
+    lapic_ready: bool,
+    ioapic_ready: bool,
+    gop_ready: bool,
+    ps2_ready: bool,
+) {
+    let devices = [
+        DeviceInfo {
+            name: "ioapic",
+            bus: "CPU",
+            irq: None,
+            vector: None,
+            driver: "ioapic",
+            state: device_state(ioapic_ready),
+        },
+        DeviceInfo {
+            name: "pit",
+            bus: "ISA",
+            irq: Some(0),
+            vector: Some(VECTOR_IRQ0),
+            driver: "i8254",
+            state: DeviceState::Initialized,
+        },
+        DeviceInfo {
+            name: "lapic-timer",
+            bus: "CPU",
+            irq: None,
+            vector: Some(64),
+            driver: "local-apic",
+            state: device_state(lapic_ready),
+        },
+        DeviceInfo {
+            name: "ps2-keyboard",
+            bus: "ISA",
+            irq: Some(1),
+            vector: Some(VECTOR_IRQ1),
+            driver: "ps2",
+            state: device_state(ps2_ready),
+        },
+        DeviceInfo {
+            name: "uart0",
+            bus: "ISA",
+            irq: Some(4),
+            vector: None,
+            driver: "uart16550-poll",
+            state: DeviceState::Initialized,
+        },
+        DeviceInfo {
+            name: "gop",
+            bus: "UEFI",
+            irq: None,
+            vector: None,
+            driver: "gop",
+            state: device_state(gop_ready),
+        },
+    ];
+    for device in devices {
+        let _ = register_device(device);
+    }
+    let count = device_registry_count();
+    let _ = writeln!(serial, "M07: driver framework registered {} devices", count);
+    for index in 0..count {
+        if let Some(device) = device_registry_get(index) {
+            let _ = writeln!(
+                serial,
+                "M07: device {} bus={} irq={} vector={} driver={} state={}",
+                device.name,
+                device.bus,
+                device.irq.map_or(-1, i16::from),
+                device.vector.map_or(-1, i16::from),
+                device.driver,
+                device.state.as_str()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // Interrupt/exception dispatcher (called from the asm common stub)
 // ---------------------------------------------------------------------
 
@@ -993,9 +1449,11 @@ pub struct InterruptFrame {
     rflags: u64,
 }
 
-/// Rust side of the interrupt common stub. Vector 32 (timer IRQ) ticks
-/// and EOIs to the PIC; vector 64 (LAPIC timer) ticks and EOIs to the
-/// LAPIC; vectors 65/255 are accepted silently; vector 3 (#BP) logs
+/// Rust side of the interrupt common stub. Vector 32 (timer IRQ)
+/// and vector 33 (PS/2 keyboard) EOI to the LAPIC when IOAPIC
+/// routing is active (M07), else to the legacy PIC; vector 64
+/// (LAPIC timer) ticks and EOIs to the LAPIC; vectors 65/255 are
+/// accepted silently; vector 3 (#BP) logs
 /// and returns so execution resumes; every other exception is fatal
 /// and halts the machine.
 ///
@@ -1012,12 +1470,26 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
     match frame.vector {
         32 => {
             TICKS.fetch_add(1, Ordering::Relaxed);
-            unsafe { outb(0x20, 0x20) }; // EOI to master PIC
+            if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+                lapic_eoi();
+            } else {
+                unsafe { outb(0x20, 0x20) }; // EOI to master PIC
+            }
         }
-        33..=47 => {
-            // Vectors 39 (IRQ7) and 47 (IRQ15) also signal spurious
-            // interrupts, which must not be EOI'd.
-            if frame.vector != 39 && frame.vector != 47 {
+        33 => {
+            ps2_irq_handler();
+            if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+                lapic_eoi();
+            } else {
+                unsafe { outb(0x20, 0x20) }; // EOI to master PIC
+            }
+        }
+        34..=47 => {
+            if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+                lapic_eoi();
+            } else if frame.vector != 39 && frame.vector != 47 {
+                // Vectors 39/47 also signal spurious PIC interrupts,
+                // which must not be EOI'd (legacy path only).
                 unsafe {
                     if frame.vector >= 40 {
                         outb(0xA0, 0x20); // EOI to slave PIC first
@@ -2007,7 +2479,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.6.0 (M06 Kernel Heap and Memory Hardening) starting on x86_64"
+        "SuperOS 0.7.0 (M07 Driver Framework) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -2081,7 +2553,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         }
     }
 
-    draw_pattern(&mut serial, bs);
+    let gop_ready = draw_pattern(&mut serial, bs);
 
     // Hand the machine over first, while firmware state is pristine
     // (rationale at the M02+M03 setup below). The map key can go
@@ -2218,6 +2690,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     .min(MAX_CPUS as u32)
     .max(1);
 
+    let mut lapic_ready = false;
+    let mut ioapic_route_ok = false;
     if features.has_apic && ext_features.has_long_mode {
         // LAPIC base from IA32_APIC_BASE; we always drive the xAPIC
         // MMIO window (x2APIC mode is reported, not enabled, in M03).
@@ -2243,17 +2717,36 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             x2apic_mode
         );
 
-        // IOAPIC discovery (entries stay masked; routing lands in M07).
-        let ioapic = Apic::new(0xFEC0_0000);
-        let ioapic_id = ioapic.read(0x00);
-        let ioapic_ver = ioapic.read(0x10);
+        // IOAPIC discovery + M07 IRQ routing (IRQ0/IRQ1 -> BSP).
+        let ioapic = Ioapic::new(IOAPIC_BASE_ADDR);
+        let ioapic_id = ioapic.id();
+        let ioapic_version = ioapic.version();
+        let ioapic_entries = ioapic.redirection_entries();
         let _ = writeln!(
             serial,
-            "M03: IOAPIC id={} version={} redirection_entries={}",
-            (ioapic_id >> 24) & 0xF,
-            ioapic_ver & 0xFF,
-            ((ioapic_ver >> 16) & 0xFF) + 1
+            "M03: IOAPIC id={} version={:#x} redirection_entries={}",
+            ioapic_id, ioapic_version, ioapic_entries
         );
+        if ioapic_entries >= 2 {
+            let dest_apic = apic.id() as u8;
+            let pit_routed = ioapic.route(IRQ_PIT, VECTOR_IRQ0, dest_apic, false);
+            let kbd_routed = ioapic.route(IRQ_PS2_KEYBOARD, VECTOR_IRQ1, dest_apic, true);
+            ioapic_route_ok = pit_routed && kbd_routed;
+            if ioapic_route_ok {
+                IOAPIC_ACTIVE.store(true, Ordering::Release);
+            }
+            let _ = writeln!(
+                serial,
+                "M07: IOAPIC routed IRQ0->vector32 (dest APIC {}), IRQ1->vector33 masked pending ps2 init, verified={}",
+                dest_apic, ioapic_route_ok
+            );
+        } else {
+            let _ = writeln!(
+                serial,
+                "M07: IOAPIC routing skipped ({} redirection entries)",
+                ioapic_entries
+            );
+        }
 
         // Frequency calibration (best effort; fallbacks keep boot alive).
         let tsc_hz = calibrate_tsc_hz();
@@ -2275,6 +2768,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             "M03: LAPIC timer armed (vector 64, periodic, initial count {})",
             lapic_init_10ms
         );
+        lapic_ready = true;
 
         // AP bring-up: one AP at a time through the shared trampoline.
         // Patch offsets come from the trampoline build (see
@@ -2350,6 +2844,37 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         );
     }
 
+    // ---- M07: PS/2 keyboard init + device registry (before first sti,
+    // so the decoder self-test cannot race the IRQ1 handler).
+    let ps2_ready = ps2_init(&mut serial);
+    if ps2_ready {
+        if ioapic_route_ok {
+            Ioapic::new(IOAPIC_BASE_ADDR).set_masked(IRQ_PS2_KEYBOARD, false);
+            let _ = writeln!(
+                serial,
+                "M07: ps2 keyboard IRQ1 unmasked via IOAPIC vector 33"
+            );
+        } else {
+            unsafe { outb(0x21, 0xFD) }; // master PIC: unmask IRQ1 only
+            let _ = writeln!(
+                serial,
+                "M07: ps2 keyboard IRQ1 unmasked via legacy PIC (IOAPIC routing unavailable)"
+            );
+        }
+    }
+    driver_framework_init(
+        &mut serial,
+        lapic_ready,
+        ioapic_route_ok,
+        gop_ready,
+        ps2_ready,
+    );
+    let ps2_decoder_ok = if ps2_ready {
+        ps2_decoder_self_test(&mut serial)
+    } else {
+        false
+    };
+
     // M02 self-test 1: the IDT/politics exception path. Our #BP handler
     // logs and returns, so execution resumes at the next instruction.
     let _ = writeln!(serial, "M02: triggering int3 self-test");
@@ -2358,9 +2883,14 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     }
     let _ = writeln!(serial, "M02: int3 returned - exception path verified");
 
-    // M02 self-test 2: the timer interrupt path. Unmask IRQ0, enable
-    // interrupts, and idle in hlt until the handler has ticked 20 times.
-    unsafe { outb(0x21, 0xFE) }; // master PIC: unmask IRQ0 only
+    // M02 self-test 2: the timer interrupt path. IRQ0 arrives via
+    // the IOAPIC (vector 32, entry already unmasked, PIC fully
+    // masked) when M07 routing verified, else via legacy PIC
+    // ExtINT exactly as in M02. Idle in hlt until 20 ticks.
+    if !ioapic_route_ok {
+        let pic_mask: u8 = if ps2_ready { 0xFC } else { 0xFE };
+        unsafe { outb(0x21, pic_mask) }; // master PIC: unmask IRQ0 (+IRQ1 if ps2)
+    }
     enable_interrupts();
     let _ = writeln!(serial, "M02: waiting for timer ticks (IRQ0)...");
     while TICKS.load(Ordering::Relaxed) < 20 {
@@ -2369,13 +2899,19 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         }
     }
     disable_interrupts();
-    unsafe { outb(0x21, 0xFF) }; // mask IRQ0 again
+    if ioapic_route_ok {
+        Ioapic::new(IOAPIC_BASE_ADDR).set_masked(IRQ_PIT, true);
+    } else {
+        let pic_mask: u8 = if ps2_ready { 0xFD } else { 0xFF };
+        unsafe { outb(0x21, pic_mask) }; // re-mask IRQ0 (keep IRQ1 if ps2)
+    }
+    let irq_source = if ioapic_route_ok { "IOAPIC" } else { "PIC" };
     let _ = writeln!(
         serial,
-        "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/PIC verified",
-        TICKS.load(Ordering::Relaxed)
+        "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/{} verified",
+        TICKS.load(Ordering::Relaxed),
+        irq_source
     );
-
     // ---- M04: preemptive round-robin scheduler (BSP) ----
     // Workers are created with interrupts off; enabling them lets
     // the LAPIC timer (vector 64, ~10 ms) start preempting between
@@ -2496,6 +3032,14 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             heap_stats.live_allocations
         );
     }
+
+    let _ = writeln!(
+        serial,
+        "M07: devices initialized={}/{} ps2_decoder_ok={}",
+        device_registry_initialized_count(),
+        device_registry_count(),
+        ps2_decoder_ok
+    );
 
     let _ = writeln!(
         serial,
