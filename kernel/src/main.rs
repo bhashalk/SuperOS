@@ -1755,10 +1755,12 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
     let mut ok = true;
 
     // Root listing: expect the volume label skipped, leaving
-    // SUPEROS.TXT and EFI (the builder's root contents; the
-    // host-test fixture additionally carries an EMPTY.TXT).
+    // SUPEROS.TXT, FONT.PSF (M11) and EFI (the builder's root
+    // contents; the host-test fixture additionally carries an
+    // EMPTY.TXT).
     let mut root_count = 0usize;
     let mut saw_txt = false;
+    let mut saw_font = false;
     let mut saw_efi = false;
     match vfs.list_path("/", &mut |entry| {
         let _ = writeln!(
@@ -1771,6 +1773,7 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
         );
         match entry.name_str() {
             "SUPEROS.TXT" => saw_txt = true,
+            "FONT.PSF" => saw_font = entry.size == 3832,
             "EFI" => saw_efi = true,
             _ => {}
         }
@@ -1782,7 +1785,7 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
             ok = false;
         }
     }
-    ok &= saw_txt && saw_efi && root_count == 2;
+    ok &= saw_txt && saw_font && saw_efi && root_count == 3;
 
     // /SUPEROS.TXT: size, byte-exact phrase repetitions, CRC.
     let mut txt_ok = false;
@@ -5154,6 +5157,8 @@ fn graphics_phase(
                 let _ = writeln!(serial, "M11: /FONT.PSF lookup failed, built-in font only");
             }
         }
+    } else {
+        let _ = writeln!(serial, "M11: no VFS mount available, built-in font only");
     }
 
     // Scene: navy gradient, accent bar, panel with swatches,
