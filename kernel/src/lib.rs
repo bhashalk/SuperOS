@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (M19 Alpha Release): the canonical version
+/// SuperOS version (M20 Beta Release): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -25,7 +25,7 @@ pub const SUPEROS_VERSION_STR: &str = "0.20.0";
 /// Release codename (Alpha until 1.0 Stable).
 pub const SUPEROS_CODENAME: &str = "Beta";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.20.0 (M19 Alpha Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.20.0 (M20 Beta Release)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -10228,7 +10228,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.20.0 (M19 Alpha Release)"));
+        assert!(term_has(&desk, "SuperOS 0.20.0 (M20 Beta Release)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
