@@ -2351,7 +2351,7 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
         match entry.name_str() {
             "SUPEROS.TXT" => saw_txt = true,
             "FONT.PSF" => saw_font = entry.size == 3832,
-            "SUPEROS.CFG" => saw_cfg = entry.size == 22,
+            "SUPEROS.CFG" => saw_cfg = entry.size == 48,
             "EFI" => saw_efi = true,
             _ => {}
         }
