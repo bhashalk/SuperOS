@@ -1927,7 +1927,14 @@ impl<D: BlockDevice> Fat32Volume<D> {
             self.copy_from_file_sector(file.current_cluster, file.offset, buf, done, take)?;
             done += take;
             file.offset += take as u64;
-            if done < want && file.offset % cluster_bytes == 0 {
+            // Advance whenever the cursor sits exactly on a
+            // cluster boundary with file data still ahead --
+            // including when the boundary coincides with the
+            // end of this read call (done == want). Gating on
+            // done < want alone would leave current_cluster
+            // stale, and the next read would re-read the
+            // previous cluster's first sector forever.
+            if file.offset % cluster_bytes == 0 && file.offset < u64::from(file.size) {
                 file.current_cluster = match self.next_cluster(file.current_cluster)? {
                     Some(next) => next,
                     None => return Err(StorageError::BadClusterChain),
@@ -10041,6 +10048,27 @@ mod tests {
             off += n as u64;
         }
         assert_eq!(got, payload);
+        // Sequential cursor reads must cross cluster boundaries
+        // correctly (regression: the cursor used to stay on the
+        // first cluster when a read ended exactly on a boundary,
+        // repeating sector 0 forever -- caught by the M17 CI
+        // host-side verifier after the kernel check passed).
+        for chunk in [512usize, 1000, 700, 4096] {
+            let mut seq = vfs.open("/EFI/BOOT/BOOTX64.EFI").unwrap();
+            let mut got_seq = vec![0u8; 70_000];
+            let mut filled = 0usize;
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = vfs.read(&mut seq, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got_seq[filled..filled + n].copy_from_slice(&buf[..n]);
+                filled += n;
+            }
+            assert_eq!(filled, 70_000);
+            assert_eq!(got_seq, payload, "sequential chunk={}", chunk);
+        }
         let txt_info = vfs.lookup("/SUPEROS.TXT").unwrap();
         assert_eq!(txt_info.size, 15);
         let mut root_count = 0usize;
