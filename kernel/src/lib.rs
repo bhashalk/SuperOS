@@ -3364,6 +3364,9 @@ impl<'a> Framebuffer<'a> {
         let y0 = y.max(0);
         let x1 = (x + w).min(self.width as i32);
         let y1 = (y + h).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return; // fully off-surface
+        }
         for yy in y0..y1 {
             let start = yy as usize * self.stride as usize;
             for px in &mut self.pixels[start + x0 as usize..start + x1 as usize] {
@@ -3674,6 +3677,511 @@ pub fn parse_psf2(data: &[u8]) -> Result<BitmapFont<'_>, GfxError> {
         first_codepoint: 0,
         glyphs: &data[header_size..total],
     })
+}
+
+// ---------------------------------------------------------------------
+// Window manager + compositor (M12) — a small packed z-ordered
+// window list with focus, move/resize, damage tracking, and a
+// painter's-algorithm compositor over the M11 framebuffer, plus
+// PS/2 mouse packet decoding and the desktop cursor sprite.
+// Pure logic: the kernel owns the PS/2 ports and the flush.
+// ---------------------------------------------------------------------
+
+/// Vertical gradient channel interpolation (mirrors the
+/// kernel's boot-pattern helper).
+pub fn gradient_channel(top: u32, bottom: u32, y: u32, height: u32) -> u8 {
+    if height <= 1 {
+        return top as u8;
+    }
+    let t = y.min(height - 1);
+    ((top * (height - 1 - t) + bottom * t) / (height - 1)) as u8
+}
+
+/// Axis-aligned rectangle with signed origin (may be partly
+/// off-screen; `w`/`h` are clamped non-negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    /// The empty rectangle.
+    pub const EMPTY: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+
+    /// New rectangle (negative sizes clamp to 0).
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            x,
+            y,
+            w: w.max(0),
+            h: h.max(0),
+        }
+    }
+
+    /// Exclusive right edge (`x + w`).
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+
+    /// Exclusive bottom edge (`y + h`).
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+
+    /// True when the rectangle covers no pixels.
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    /// Does `(px, py)` fall inside (exclusive far edges)?
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    /// Do the rectangles overlap with positive area?
+    pub fn intersects(&self, other: &Rect) -> bool {
+        !self.intersection(other).is_empty()
+    }
+
+    /// Overlapping region, or `EMPTY`.
+    pub fn intersection(&self, other: &Rect) -> Rect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let r = self.right().min(other.right());
+        let b = self.bottom().min(other.bottom());
+        if r <= x || b <= y {
+            Rect::EMPTY
+        } else {
+            Rect::new(x, y, r - x, b - y)
+        }
+    }
+
+    /// Smallest rectangle containing both (empty acts as identity).
+    pub fn union(&self, other: &Rect) -> Rect {
+        if self.is_empty() {
+            return *other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let r = self.right().max(other.right());
+        let b = self.bottom().max(other.bottom());
+        Rect::new(x, y, r - x, b - y)
+    }
+
+    /// Shrink/reposition to lie inside a `sw`x`sh` screen.
+    pub fn clamped_to(&self, sw: i32, sh: i32) -> Rect {
+        let w = self.w.min(sw.max(0));
+        let h = self.h.min(sh.max(0));
+        let x = self.x.clamp(0, (sw - w).max(0));
+        let y = self.y.clamp(0, (sh - h).max(0));
+        Rect::new(x, y, w, h)
+    }
+}
+
+/// Maximum simultaneously open windows.
+pub const MAX_WINDOWS: usize = 8;
+/// Title storage (bytes); longer titles truncate.
+pub const WINDOW_TITLE_MAX: usize = 31;
+
+/// One desktop window (value type; manager owns the list).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    pub id: u32,
+    pub rect: Rect,
+    pub title: [u8; WINDOW_TITLE_MAX],
+    pub title_len: u8,
+    pub body: GfxColor,
+}
+
+impl Window {
+    /// Title as UTF-8 (lossy empty on invalid bytes).
+    pub fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len as usize]).unwrap_or("")
+    }
+
+    fn set_title(&mut self, title: &str) {
+        let bytes = title.as_bytes();
+        let n = bytes.len().min(WINDOW_TITLE_MAX);
+        self.title[..n].copy_from_slice(&bytes[..n]);
+        self.title_len = n as u8;
+    }
+}
+
+/// Packed z-ordered windows (index 0 = bottom) with a single
+/// damage accumulator: every mutation unions the affected
+/// area so the compositor caller knows what to repaint.
+#[derive(Clone, Debug)]
+pub struct WindowManager {
+    windows: [Option<Window>; MAX_WINDOWS],
+    count: usize,
+    next_id: u32,
+    focused: Option<u32>,
+    damage: Rect,
+    damage_valid: bool,
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowManager {
+    /// An empty manager (no windows, no damage, no focus).
+    pub const fn new() -> Self {
+        Self {
+            windows: [None; MAX_WINDOWS],
+            count: 0,
+            next_id: 1,
+            focused: None,
+            damage: Rect::EMPTY,
+            damage_valid: false,
+        }
+    }
+
+    fn index_of(&self, id: u32) -> Option<usize> {
+        (0..self.count).find(|&i| self.windows[i].map(|w| w.id) == Some(id))
+    }
+
+    fn add_damage(&mut self, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        self.damage = if self.damage_valid {
+            self.damage.union(&rect)
+        } else {
+            rect
+        };
+        self.damage_valid = true;
+    }
+
+    /// Open a window on top of the stack; returns its id.
+    pub fn create(&mut self, rect: Rect, title: &str, body: GfxColor) -> Option<u32> {
+        if self.count >= MAX_WINDOWS {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut window = Window {
+            id,
+            rect,
+            title: [0; WINDOW_TITLE_MAX],
+            title_len: 0,
+            body,
+        };
+        window.set_title(title);
+        self.windows[self.count] = Some(window);
+        self.count += 1;
+        if self.focused.is_none() {
+            self.focused = Some(id);
+        }
+        self.add_damage(rect);
+        Some(id)
+    }
+
+    /// Close a window; focus falls to the new topmost window.
+    pub fn close(&mut self, id: u32) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let rect = self.windows[idx].map(|w| w.rect).unwrap_or(Rect::EMPTY);
+        for i in idx..self.count - 1 {
+            self.windows[i] = self.windows[i + 1];
+        }
+        self.count -= 1;
+        self.windows[self.count] = None;
+        if self.focused == Some(id) {
+            self.focused = (self.count > 0)
+                .then(|| self.windows[self.count - 1].map(|w| w.id))
+                .flatten();
+        }
+        self.add_damage(rect);
+        true
+    }
+
+    /// Raise a window to the top and focus it.
+    pub fn focus(&mut self, id: u32) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let window = match self.windows[idx] {
+            Some(w) => w,
+            None => return false,
+        };
+        if idx != self.count - 1 {
+            for i in idx..self.count - 1 {
+                self.windows[i] = self.windows[i + 1];
+            }
+            self.windows[self.count - 1] = Some(window);
+        }
+        self.focused = Some(id);
+        self.add_damage(window.rect);
+        true
+    }
+
+    /// Move a window by a delta; damage covers old and new.
+    pub fn move_by(&mut self, id: u32, dx: i32, dy: i32) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let Some(mut w) = self.windows[idx] else {
+            return false;
+        };
+        let old = w.rect;
+        w.rect.x += dx;
+        w.rect.y += dy;
+        self.add_damage(old.union(&w.rect));
+        self.windows[idx] = Some(w);
+        true
+    }
+
+    /// Resize a window (top-left fixed), damage covers both.
+    pub fn resize(&mut self, id: u32, w: i32, h: i32) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let Some(mut win) = self.windows[idx] else {
+            return false;
+        };
+        let old = win.rect;
+        win.rect.w = w.max(0);
+        win.rect.h = h.max(0);
+        self.add_damage(old.union(&win.rect));
+        self.windows[idx] = Some(win);
+        true
+    }
+
+    /// Set a window's rectangle outright.
+    pub fn set_rect(&mut self, id: u32, rect: Rect) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let Some(mut win) = self.windows[idx] else {
+            return false;
+        };
+        self.add_damage(win.rect.union(&rect));
+        win.rect = rect;
+        self.windows[idx] = Some(win);
+        true
+    }
+
+    /// Clamp every window inside a `sw`x`sh` screen.
+    pub fn clamp_all(&mut self, sw: i32, sh: i32) {
+        for i in 0..self.count {
+            if let Some(mut win) = self.windows[i] {
+                let clamped = win.rect.clamped_to(sw, sh);
+                if clamped != win.rect {
+                    self.add_damage(win.rect.union(&clamped));
+                    win.rect = clamped;
+                    self.windows[i] = Some(win);
+                }
+            }
+        }
+    }
+
+    /// Look a window up by id (copy).
+    pub fn get(&self, id: u32) -> Option<Window> {
+        self.index_of(id).and_then(|i| self.windows[i])
+    }
+
+    /// Window at z position `z` (0 = bottom), if any.
+    pub fn window_at_z(&self, z: usize) -> Option<Window> {
+        if z >= self.count {
+            return None;
+        }
+        self.windows[z]
+    }
+
+    /// Number of open windows.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Focused window id, if any.
+    pub fn focused(&self) -> Option<u32> {
+        self.focused
+    }
+
+    /// Accumulated damage since the last clear.
+    pub fn damage(&self) -> Option<Rect> {
+        if self.damage_valid {
+            Some(self.damage)
+        } else {
+            None
+        }
+    }
+
+    /// Reset the damage accumulator (after repaint+flush).
+    pub fn clear_damage(&mut self) {
+        self.damage = Rect::EMPTY;
+        self.damage_valid = false;
+    }
+}
+
+/// Desktop colour theme for the compositor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Theme {
+    pub bg_top: GfxColor,
+    pub bg_bottom: GfxColor,
+    pub title_focused: GfxColor,
+    pub title_unfocused: GfxColor,
+    pub border: GfxColor,
+    pub title_text: GfxColor,
+}
+
+/// Title bar height in pixels.
+pub const TITLE_BAR_H: i32 = 28;
+
+/// The M12 boot theme (navy desktop, cyan focus accent).
+pub const DEFAULT_THEME: Theme = Theme {
+    bg_top: rgb(25, 33, 58),
+    bg_bottom: rgb(10, 84, 80),
+    title_focused: rgb(14, 116, 144),
+    title_unfocused: rgb(51, 65, 85),
+    border: rgb(148, 163, 184),
+    title_text: rgb(240, 244, 248),
+};
+
+/// Paint the desktop: background gradient, then each window
+/// bottom-to-top (body, title bar, border, title text, and
+/// three window-control squares). Fully clipped by the
+/// framebuffer; damage bookkeeping stays with the caller.
+pub fn composite(fb: &mut Framebuffer, wm: &WindowManager, theme: &Theme) {
+    let w = fb.width() as i32;
+    let top = (theme.bg_top >> 16) & 0xFF;
+    let top_g = (theme.bg_top >> 8) & 0xFF;
+    let top_b = theme.bg_top & 0xFF;
+    let bot = (theme.bg_bottom >> 16) & 0xFF;
+    let bot_g = (theme.bg_bottom >> 8) & 0xFF;
+    let bot_b = theme.bg_bottom & 0xFF;
+    for y in 0..fb.height() {
+        let c = rgb(
+            gradient_channel(top, bot, y, fb.height()),
+            gradient_channel(top_g, bot_g, y, fb.height()),
+            gradient_channel(top_b, bot_b, y, fb.height()),
+        );
+        fb.fill_rect(0, y as i32, w, 1, c);
+    }
+    let font = builtin_font();
+    for z in 0..wm.count() {
+        let Some(win) = wm.window_at_z(z) else {
+            continue;
+        };
+        let r = win.rect;
+        if r.is_empty() {
+            continue;
+        }
+        fb.fill_rect(r.x, r.y, r.w, r.h, win.body);
+        let bar_color = if wm.focused() == Some(win.id) {
+            theme.title_focused
+        } else {
+            theme.title_unfocused
+        };
+        fb.fill_rect(r.x, r.y, r.w, TITLE_BAR_H.min(r.h), bar_color);
+        fb.draw_rect(r.x, r.y, r.w, r.h, theme.border);
+        fb.draw_text(r.x + 8, r.y + 4, win.title_str(), &font, theme.title_text);
+        // Window controls: minimise / maximise / close squares.
+        for i in 0..3i32 {
+            let cx = r.right() - 16 - (2 - i) * 16;
+            fb.draw_rect(cx, r.y + 8, 12, 12, theme.title_text);
+        }
+    }
+}
+
+/// One decoded PS/2 mouse movement packet. `dy` follows the
+/// device convention (positive = up); screen code negates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
+fn sign_extend_9(sign_bit_set: bool, value: u8) -> i32 {
+    let v = i32::from(value) | if sign_bit_set { 0x100 } else { 0 };
+    if v >= 0x100 {
+        v - 0x200
+    } else {
+        v
+    }
+}
+
+/// Decode a 3-byte PS/2 mouse packet; `None` when the sync
+/// bit (byte0 bit3) is missing (stream desynchronised).
+pub fn decode_mouse_packet(bytes: &[u8; 3]) -> Option<MousePacket> {
+    if bytes[0] & 0x08 == 0 {
+        return None;
+    }
+    Some(MousePacket {
+        dx: sign_extend_9(bytes[0] & 0x10 != 0, bytes[1]),
+        dy: sign_extend_9(bytes[0] & 0x20 != 0, bytes[2]),
+        left: bytes[0] & 0x01 != 0,
+        right: bytes[0] & 0x02 != 0,
+        middle: bytes[0] & 0x04 != 0,
+    })
+}
+
+/// Absolute pointer state, clamped to the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseState {
+    pub x: i32,
+    pub y: i32,
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
+impl MouseState {
+    /// Pointer at `(x, y)`, no buttons pressed.
+    pub fn new(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            left: false,
+            right: false,
+            middle: false,
+        }
+    }
+
+    /// Apply one packet against a `sw`x`sh` screen (PS/2 dy
+    /// is up-positive, hence the negation for screen y).
+    pub fn update(&mut self, packet: &MousePacket, sw: i32, sh: i32) {
+        self.x = (self.x + packet.dx).clamp(0, (sw - 1).max(0));
+        self.y = (self.y - packet.dy).clamp(0, (sh - 1).max(0));
+        self.left = packet.left;
+        self.right = packet.right;
+        self.middle = packet.middle;
+    }
+}
+
+/// Desktop cursor sprite: 12x18 arrow, MSB = leftmost pixel.
+pub const CURSOR_BITS: [u16; 18] = [
+    0x800, 0xC00, 0xA00, 0x900, 0x880, 0x840, 0x860, 0x850, 0x848, 0x844, 0x842, 0x841, 0x900,
+    0x980, 0x940, 0x920, 0x910, 0x900,
+];
+
+/// Draw the arrow cursor with its hot spot at `(x, y)`.
+pub fn draw_cursor(fb: &mut Framebuffer, x: i32, y: i32, color: GfxColor) {
+    for (row, bits) in CURSOR_BITS.iter().enumerate() {
+        for col in 0..12 {
+            if bits & (0x800 >> col) != 0 {
+                fb.set_pixel(x + col, y + row as i32, color);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5733,5 +6241,216 @@ mod tests {
         b[5] = 0xFF0000;
         let fb2 = Framebuffer::new(4, 4, 4, &mut b).unwrap();
         assert_ne!(fa.checksum(), fb2.checksum());
+    }
+    // ---------------- M12 windows/compositor/mouse ----------------
+
+    #[test]
+    fn rect_ops_union_intersection_contains_clamp() {
+        let a = Rect::new(0, 0, 10, 10);
+        let b = Rect::new(5, 5, 10, 10);
+        assert_eq!(a.union(&b), Rect::new(0, 0, 15, 15));
+        assert_eq!(a.intersection(&b), Rect::new(5, 5, 5, 5));
+        assert!(a.intersects(&b));
+        assert!(a.contains(0, 0) && a.contains(9, 9));
+        assert!(!a.contains(10, 9) && !a.contains(-1, 0));
+        assert_eq!(a.union(&Rect::EMPTY), a);
+        assert_eq!(Rect::EMPTY.union(&a), a);
+        assert!(Rect::new(20, 20, 5, 5).intersection(&a).is_empty());
+        assert_eq!(Rect::new(-5, -5, 0, 0).w, 0);
+        // Clamp: oversize shrinks, origin slides back on-screen.
+        assert_eq!(
+            Rect::new(90, 70, 50, 50).clamped_to(100, 80),
+            Rect::new(50, 30, 50, 50)
+        );
+        assert_eq!(
+            Rect::new(10, 10, 500, 500).clamped_to(100, 80),
+            Rect::new(0, 0, 100, 80)
+        );
+        assert_eq!(
+            Rect::new(-20, -20, 30, 30).clamped_to(100, 80),
+            Rect::new(0, 0, 30, 30)
+        );
+    }
+
+    fn wm_with_three() -> (WindowManager, u32, u32, u32) {
+        let mut wm = WindowManager::new();
+        let t = wm
+            .create(Rect::new(80, 80, 420, 260), "Terminal", rgb(30, 41, 59))
+            .unwrap();
+        let f = wm
+            .create(Rect::new(360, 180, 380, 240), "Files", rgb(20, 52, 40))
+            .unwrap();
+        let a = wm
+            .create(
+                Rect::new(150, 330, 380, 210),
+                "About SuperOS",
+                rgb(59, 40, 78),
+            )
+            .unwrap();
+        (wm, t, f, a)
+    }
+
+    #[test]
+    fn window_manager_create_focus_zorder_close() {
+        let (mut wm, t, f, a) = wm_with_three();
+        assert_eq!(wm.count(), 3);
+        assert_eq!(wm.focused(), Some(t)); // first created holds focus
+        assert_eq!(wm.window_at_z(2).map(|w| w.id), Some(a));
+        assert_eq!(wm.get(f).unwrap().title_str(), "Files");
+        // Damage from three creates = bounding union.
+        assert_eq!(wm.damage(), Some(Rect::new(80, 80, 660, 460)));
+
+        // Focus raises Terminal to the top.
+        assert!(wm.focus(t));
+        assert_eq!(wm.window_at_z(2).map(|w| w.id), Some(t));
+        assert_eq!(wm.focused(), Some(t));
+
+        // Close the focused window: focus falls to new top (About).
+        assert!(wm.close(t));
+        assert_eq!(wm.count(), 2);
+        assert_eq!(wm.focused(), Some(a));
+        assert!(wm.get(t).is_none());
+        assert!(!wm.close(9999));
+        assert!(!wm.focus(9999));
+    }
+
+    #[test]
+    fn window_manager_move_resize_damage_accounting() {
+        let (mut wm, _t, _f, a) = wm_with_three();
+        wm.clear_damage();
+        assert_eq!(wm.damage(), None);
+        assert!(wm.move_by(a, 10, 6));
+        assert_eq!(wm.damage(), Some(Rect::new(150, 330, 390, 216)));
+        assert_eq!(
+            wm.get(a).map(|w| w.rect),
+            Some(Rect::new(160, 336, 380, 210))
+        );
+        wm.clear_damage();
+        assert!(wm.resize(a, 100, 100));
+        assert_eq!(wm.damage(), Some(Rect::new(160, 336, 380, 210)));
+        assert_eq!(wm.get(a).map(|w| w.rect.h), Some(100));
+        // clamp_all slides the shrunken window back inside.
+        wm.clamp_all(640, 480);
+        let r = wm.get(a).map(|w| w.rect).unwrap();
+        assert!(r.x >= 0 && r.right() <= 640 && r.bottom() <= 480);
+    }
+
+    #[test]
+    fn window_manager_capacity_and_titles() {
+        let mut wm = WindowManager::new();
+        for i in 0..MAX_WINDOWS {
+            assert!(
+                wm.create(Rect::new(0, 0, 10, 10), "w", 0).is_some(),
+                "create {i}"
+            );
+        }
+        assert!(wm.create(Rect::new(0, 0, 10, 10), "overflow", 0).is_none());
+        let mut wm2 = WindowManager::new();
+        let id = wm2
+            .create(
+                Rect::new(0, 0, 10, 10),
+                "a very long window title that truncates",
+                0,
+            )
+            .unwrap();
+        assert_eq!(wm2.get(id).map(|w| w.title_len), Some(31));
+    }
+
+    #[test]
+    fn composite_paints_zorder_focus_and_occlusion() {
+        let (mut wm, t, _f, _a) = wm_with_three();
+        assert!(wm.focus(t)); // Terminal on top
+        let mut px = [0u32; 800 * 600];
+        let mut fb = Framebuffer::new(800, 600, 800, &mut px).unwrap();
+        composite(&mut fb, &wm, &DEFAULT_THEME);
+        // Inside Terminal body where it covers Files: Terminal body wins.
+        assert_eq!(fb.get_pixel(420, 260), Some(rgb(30, 41, 59)));
+        // Files-only area (right of Terminal): Files body.
+        assert_eq!(fb.get_pixel(640, 300), Some(rgb(20, 52, 40)));
+        // Focused title bar (clear of text/controls).
+        assert_eq!(fb.get_pixel(440, 92), Some(DEFAULT_THEME.title_focused));
+        // Background corner = gradient top.
+        assert_eq!(fb.get_pixel(2, 0), Some(rgb(25, 33, 58)));
+    }
+
+    #[test]
+    fn composite_unfocused_title_and_border() {
+        let (wm, _t, _f, _a) = wm_with_three();
+        let mut px = [0u32; 800 * 600];
+        let mut fb = Framebuffer::new(800, 600, 800, &mut px).unwrap();
+        composite(&mut fb, &wm, &DEFAULT_THEME);
+        // Files title bar strip visible right of Terminal (x>500): unfocused.
+        // (Terminal was created first and holds focus here.)
+        assert_eq!(fb.get_pixel(600, 190), Some(DEFAULT_THEME.title_unfocused));
+        // Window border corner.
+        assert_eq!(fb.get_pixel(360, 180), Some(DEFAULT_THEME.border));
+    }
+
+    #[test]
+    fn mouse_packet_decode_sync_sign_buttons() {
+        // No movement, left button, sync bit set.
+        let p = decode_mouse_packet(&[0x09, 0x00, 0x00]).unwrap();
+        assert_eq!(
+            p,
+            MousePacket {
+                dx: 0,
+                dy: 0,
+                left: true,
+                right: false,
+                middle: false
+            }
+        );
+        // Missing sync bit -> reject.
+        assert!(decode_mouse_packet(&[0x00, 0x05, 0x05]).is_none());
+        // dx = -1 (0xFF with sign bit), dy = +1 (0x01, no sign).
+        let p = decode_mouse_packet(&[0x18, 0xFF, 0x01]).unwrap();
+        assert_eq!((p.dx, p.dy), (-1, 1));
+        // dy negative: sign bit5 + value 0xFF -> -1.
+        let p = decode_mouse_packet(&[0x28, 0x00, 0xFF]).unwrap();
+        assert_eq!(p.dy, -1);
+        // 9-bit positive overflow value: 0x20 sign bit clear, X sign clear -> 255.
+        let p = decode_mouse_packet(&[0x08, 0xFF, 0x00]).unwrap();
+        assert_eq!(p.dx, 255);
+    }
+
+    #[test]
+    fn mouse_state_clamps_and_inverts_y() {
+        let mut s = MouseState::new(100, 100);
+        s.update(
+            &MousePacket {
+                dx: 30,
+                dy: 40,
+                left: true,
+                right: false,
+                middle: false,
+            },
+            320,
+            200,
+        );
+        assert_eq!((s.x, s.y, s.left), (130, 60, true)); // dy up-positive -> y decreases
+        s.update(
+            &MousePacket {
+                dx: 1000,
+                dy: -1000,
+                left: false,
+                right: true,
+                middle: false,
+            },
+            320,
+            200,
+        );
+        assert_eq!((s.x, s.y, s.right), (319, 199, true));
+    }
+
+    #[test]
+    fn cursor_sprite_draws_arrow() {
+        let mut px = [0u32; 64 * 32];
+        let mut fb = Framebuffer::new(64, 32, 64, &mut px).unwrap();
+        draw_cursor(&mut fb, 10, 10, 0xFFFFFF);
+        assert_eq!(fb.get_pixel(10, 10), Some(0xFFFFFF)); // hot-spot corner
+        assert_eq!(fb.get_pixel(11, 11), Some(0xFFFFFF));
+        assert_eq!(fb.get_pixel(21, 10), Some(0)); // past 12-wide sprite
+        let ink = count_color(&fb, 0xFFFFFF, 0, 0, 64, 32);
+        assert!(ink >= 40, "ink={ink}");
     }
 }

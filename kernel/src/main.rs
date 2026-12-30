@@ -37,23 +37,25 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, builtin_font, encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet,
-    encode_icmp_echo, encode_ipv4, encode_udp, fault_was_user_access, fault_was_write,
-    find_pci_device, find_usable_region, huge_1gib_entry, huge_2mib_entry, ioapic_entry,
-    make_idt_entry, memory_map_summary, pack_pixel, page_entry, page_fault_action,
-    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
-    parse_ethernet, parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    brand_string, builtin_font, composite, decode_mouse_packet, draw_cursor, encode_arp,
+    encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo, encode_ipv4,
+    encode_udp, fault_was_user_access, fault_was_write, find_pci_device, find_usable_region,
+    gradient_channel, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
+    memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
+    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
+    parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
     parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
     rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify,
     BitmapFont, BlockDevice, Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer,
-    FaultAction, Framebuffer, HeapArena, HeapStats, Ipv4Addr, KeyEvent, MacAddr, PciConfigSpace,
-    PciLoc, Ps2Decoder, StorageError, TablePointer, TcpClient, TcpState, VfsMount,
-    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, SECTOR_SIZE, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
-    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    FaultAction, Framebuffer, HeapArena, HeapStats, Ipv4Addr, KeyEvent, MacAddr, MouseState,
+    PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, TablePointer, TcpClient, TcpState,
+    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
+    DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -3185,7 +3187,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.11.0 (M11 Graphics and Display Engine) starting on x86_64"
+        "SuperOS 0.12.0 (M12 Window Manager and Compositor) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3817,6 +3819,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let graphics_ok = graphics_phase(&mut serial, gop_info, storage_vfs.as_mut());
 
+    let windows_ok = window_phase(&mut serial, gop_info);
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3858,6 +3862,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M11: display ready={} (GOP framebuffer engine, 2D primitives, bitmap text)",
         graphics_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M12: windows ready={} (window manager + compositor over GOP)",
+        windows_ok
     );
 
     let _ = writeln!(
@@ -5100,18 +5110,7 @@ fn graphics_phase(
         "M11: GOP {}x{} format={} stride={} render={}x{}",
         info.width, info.height, info.format, info.stride, rw, rh
     );
-    // Static BSS back buffer (like the NIC rings): 1024x768
-    // u32 = 3 MiB, applied slice-limited to the render size.
-    // The M06 heap arena is far smaller than that, so a heap
-    // Vec here would abort the boot (CI run 52740142246).
-    static mut GRAPHICS_BACK: [u32; 1024 * 768] = [0; 1024 * 768];
-    let back = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(GRAPHICS_BACK) as *mut u32,
-            (rw * rh) as usize,
-        )
-    };
-    let Some(mut fb) = Framebuffer::new(rw, rh, rw, back) else {
+    let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M11: back buffer geometry failed");
         return false;
     };
@@ -5285,17 +5284,7 @@ fn graphics_phase(
         probe_swatch, probe_border, probe_grad, ink
     );
 
-    // Flush back buffer -> GOP linear framebuffer, converting
-    // canonical RGB to the mode's pixel format row by row.
-    for y in 0..rh {
-        let dst = (info.base + u64::from(y) * u64::from(info.stride) * 4) as *mut u32;
-        for (x, &px) in fb.row(y).iter().enumerate() {
-            let c = pack_pixel(info.format, (px >> 16) as u8, (px >> 8) as u8, px as u8);
-            unsafe {
-                core::ptr::write_volatile(dst.add(x), c);
-            }
-        }
-    }
+    flush_framebuffer(&info, &fb);
     let probe_index = (sw0_cy as u64 * u64::from(info.stride) + sw0_cx as u64) as usize;
     let readback = unsafe { core::ptr::read_volatile((info.base as *const u32).add(probe_index)) };
     let readback_ok = readback == pack_pixel(info.format, 239, 68, 68);
@@ -5314,6 +5303,278 @@ fn graphics_phase(
     let _ = writeln!(
         serial,
         "M11: graphics verified ok={} (GOP framebuffer, 2D primitives, bitmap text, flush)",
+        verified
+    );
+    verified
+}
+
+/// Shared GOP back buffer (1024x768 u32, static BSS): the
+/// M06 heap arena is far smaller than 3 MiB, and both the
+/// M11 engine demo and the M12 compositor phase render here
+/// sequentially.
+static mut BACK_BUFFER: [u32; 1024 * 768] = [0; 1024 * 768];
+
+fn back_framebuffer(rw: u32, rh: u32) -> Option<Framebuffer<'static>> {
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(BACK_BUFFER) as *mut u32,
+            (rw * rh) as usize,
+        )
+    };
+    Framebuffer::new(rw, rh, rw, slice)
+}
+
+/// Flush a canonical back buffer to the GOP linear
+/// framebuffer, converting per pixel with `pack_pixel`.
+fn flush_framebuffer(info: &GopInfo, fb: &Framebuffer) {
+    for y in 0..fb.height() {
+        let dst = (info.base + u64::from(y) * u64::from(info.stride) * 4) as *mut u32;
+        for (x, &px) in fb.row(y).iter().enumerate() {
+            let c = pack_pixel(info.format, (px >> 16) as u8, (px >> 8) as u8, px as u8);
+            unsafe {
+                core::ptr::write_volatile(dst.add(x), c);
+            }
+        }
+    }
+}
+
+/// Read one GOP pixel (for flush readback probes).
+fn gop_read_pixel(info: &GopInfo, x: i32, y: i32) -> u32 {
+    let index = (y as u64 * u64::from(info.stride) + x as u64) as usize;
+    unsafe { core::ptr::read_volatile((info.base as *const u32).add(index)) }
+}
+
+// ---------------------------------------------------------------------
+// PS/2 mouse (M12): 8042 auxiliary-device bring-up + polling.
+// Packet decoding/state live in the lib; this owns the ports.
+// All waits are spin-bounded — a missing device degrades to a
+// logged failure, never a hang.
+// ---------------------------------------------------------------------
+
+/// Poll 8042 status bit5 (aux output ready), bounded.
+fn ps2_poll_aux_ready() -> Option<u8> {
+    for _ in 0..100_000u32 {
+        if unsafe { inb(PS2_STATUS_PORT) } & 0x20 != 0 {
+            return Some(unsafe { inb(PS2_DATA_PORT) });
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+fn ps2_write_command(cmd: u8) -> bool {
+    if !ps2_wait_input_empty() {
+        return false;
+    }
+    unsafe { outb(PS2_STATUS_PORT, cmd) };
+    true
+}
+
+fn ps2_write_data(byte: u8) -> bool {
+    if !ps2_wait_input_empty() {
+        return false;
+    }
+    unsafe { outb(PS2_DATA_PORT, byte) };
+    true
+}
+
+/// Mouse command: 0xD4 prefix + byte, then expect aux ACK 0xFA.
+fn ps2_mouse_command(serial: &mut SerialPort, name: &str, cmd: u8, arg: Option<u8>) -> bool {
+    if !ps2_write_command(0xD4) || !ps2_write_data(cmd) {
+        let _ = writeln!(serial, "M12: ps2 mouse {} write timeout", name);
+        return false;
+    }
+    let ack = ps2_poll_aux_ready();
+    if ack != Some(0xFA) {
+        let _ = writeln!(
+            serial,
+            "M12: ps2 mouse {} ack={:?} (expected fa)",
+            name, ack
+        );
+        return false;
+    }
+    if let Some(value) = arg {
+        if !ps2_write_command(0xD4) || !ps2_write_data(value) {
+            let _ = writeln!(serial, "M12: ps2 mouse {} arg write timeout", name);
+            return false;
+        }
+        let ack2 = ps2_poll_aux_ready();
+        if ack2 != Some(0xFA) {
+            let _ = writeln!(serial, "M12: ps2 mouse {} arg ack mismatch", name);
+            return false;
+        }
+    }
+    true
+}
+
+/// Enable the PS/2 mouse, set a sane sample rate, and start
+/// streaming movement packets. Returns true on full ACKs.
+fn ps2_mouse_init(serial: &mut SerialPort) -> bool {
+    // Enable keyboard + auxiliary clocks (harmless if already on).
+    let _ = ps2_write_command(0xAE);
+    if !ps2_write_command(0xA8) {
+        let _ = writeln!(serial, "M12: ps2 mouse enable-aux timeout");
+        return false;
+    }
+    // Drain anything stale so ACK matching starts clean.
+    while ps2_poll_aux_ready_timeout(200) {
+        // discard
+    }
+    let ok_rate = ps2_mouse_command(serial, "set-sample-rate", 0xF3, Some(100));
+    let ok_stream = ps2_mouse_command(serial, "enable-streaming", 0xF4, None);
+    let _ = writeln!(
+        serial,
+        "M12: ps2 mouse init sample_rate_ok={} streaming_ok={}",
+        ok_rate, ok_stream
+    );
+    ok_rate && ok_stream
+}
+
+/// Short-bounded aux poll used to drain stale bytes.
+fn ps2_poll_aux_ready_timeout(spins: u32) -> bool {
+    for _ in 0..spins {
+        if unsafe { inb(PS2_STATUS_PORT) } & 0x20 != 0 {
+            let _ = unsafe { inb(PS2_DATA_PORT) };
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Poll movement packets until the tick deadline; returns the
+/// number of valid packets folded into `state`.
+fn ps2_mouse_poll(state: &mut MouseState, sw: i32, sh: i32, deadline: u64) -> usize {
+    let mut packets = 0usize;
+    let mut raw = [0u8; 3];
+    let mut have = 0usize;
+    while !ticks_past(deadline) {
+        if unsafe { inb(PS2_STATUS_PORT) } & 0x20 != 0 {
+            let byte = unsafe { inb(PS2_DATA_PORT) };
+            if have == 0 && byte & 0x08 == 0 {
+                continue; // resync to a packet boundary
+            }
+            raw[have] = byte;
+            have += 1;
+            if have == 3 {
+                have = 0;
+                if let Some(packet) = decode_mouse_packet(&raw) {
+                    state.update(&packet, sw, sh);
+                    packets += 1;
+                }
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    packets
+}
+
+/// Boot-time window-manager proof (M12): three overlapping
+/// windows (focus raises Terminal), compositor paint into the
+/// shared back buffer, occlusion/focus/background probes,
+/// damage accounting, GOP flush + readback, and a bounded
+/// PS/2 mouse bring-up whose cursor is drawn if it ACKs.
+fn window_phase(serial: &mut SerialPort, gop: Option<GopInfo>) -> bool {
+    let Some(info) = gop else {
+        let _ = writeln!(serial, "M12: no GOP framebuffer captured - skipped");
+        return false;
+    };
+    let rw = info.width.min(1024);
+    let rh = info.height.min(768);
+    let Some(mut fb) = back_framebuffer(rw, rh) else {
+        let _ = writeln!(serial, "M12: back buffer geometry failed");
+        return false;
+    };
+
+    let mut wm = WindowManager::new();
+    let term = wm
+        .create(Rect::new(80, 80, 420, 260), "Terminal", rgb(30, 41, 59))
+        .unwrap_or(0);
+    let _files = wm
+        .create(Rect::new(360, 180, 380, 240), "Files", rgb(20, 52, 40))
+        .unwrap_or(0);
+    let about = wm
+        .create(
+            Rect::new(150, 330, 380, 210),
+            "About SuperOS",
+            rgb(59, 40, 78),
+        )
+        .unwrap_or(0);
+    let _ = wm.focus(term);
+    let damage_after_focus = wm.damage() == Some(Rect::new(80, 80, 660, 460));
+    wm.clear_damage();
+    let moved = wm.move_by(about, 10, 6);
+    let damage_after_move = wm.damage() == Some(Rect::new(150, 330, 390, 216));
+
+    composite(&mut fb, &wm, &DEFAULT_THEME);
+
+    // Probes (coordinates match the host-tested geometry).
+    let probe_occlusion = fb.get_pixel(420, 260) == Some(rgb(30, 41, 59));
+    let probe_files = fb.get_pixel(640, 300) == Some(rgb(20, 52, 40));
+    let probe_about = fb.get_pixel(200, 450) == Some(rgb(59, 40, 78));
+    let probe_focused_title = fb.get_pixel(440, 92) == Some(DEFAULT_THEME.title_focused);
+    let probe_unfocused_title = fb.get_pixel(600, 190) == Some(DEFAULT_THEME.title_unfocused);
+    let bg = rgb(
+        gradient_channel(25, 10, 0, rh),
+        gradient_channel(33, 84, 0, rh),
+        gradient_channel(58, 80, 0, rh),
+    );
+    let probe_bg = fb.get_pixel(2, 0) == Some(bg);
+    let checksum = fb.checksum();
+    let _ = writeln!(
+        serial,
+        "M12: composited 3 windows checksum=0x{checksum:08x} probes occlusion={} files={} about={} focused_title={} unfocused_title={} bg={}",
+        probe_occlusion, probe_files, probe_about, probe_focused_title, probe_unfocused_title, probe_bg
+    );
+    let _ = writeln!(
+        serial,
+        "M12: damage focus_ok={} move_ok={} (moved={})",
+        damage_after_focus, damage_after_move, moved
+    );
+
+    // Bounded PS/2 mouse bring-up (non-gating; cursor drawn on success).
+    let mouse_ok = ps2_mouse_init(serial);
+    let mut mouse = MouseState::new(rw as i32 / 2, rh as i32 / 2);
+    let packets = if mouse_ok {
+        ps2_mouse_poll(&mut mouse, rw as i32, rh as i32, tick_deadline(50))
+    } else {
+        0
+    };
+    let _ = writeln!(
+        serial,
+        "M12: ps2 mouse packets={} cursor=({},{})",
+        packets, mouse.x, mouse.y
+    );
+    if mouse_ok {
+        draw_cursor(&mut fb, mouse.x, mouse.y, rgb(240, 244, 248));
+        let _ = register_device(DeviceInfo {
+            name: "ps2-mouse",
+            bus: "PS/2",
+            irq: Some(12),
+            vector: None,
+            driver: "ps2mouse",
+            state: device_state(true),
+        });
+    }
+
+    flush_framebuffer(&info, &fb);
+    wm.clear_damage();
+    let readback_ok = gop_read_pixel(&info, 420, 260) == pack_pixel(info.format, 30, 41, 59);
+    let _ = writeln!(serial, "M12: GOP flush readback ok={}", readback_ok);
+
+    let verified = probe_occlusion
+        && probe_files
+        && probe_about
+        && probe_focused_title
+        && probe_unfocused_title
+        && probe_bg
+        && damage_after_focus
+        && damage_after_move
+        && readback_ok;
+    let _ = writeln!(
+        serial,
+        "M12: windows verified ok={} (compositor, z-order/focus, damage tracking, flush)",
         verified
     );
     verified

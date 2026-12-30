@@ -76,8 +76,14 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
       if grep -q "M10: networking verified ok=true" "$LOG"; then
         # M11+ gate: the graphics engine must render + flush.
         if grep -q "M11: graphics verified ok=true" "$LOG"; then
-          echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11 verifications found in serial log"
-          exit 0
+          # M12+ gate: window manager/compositor must verify.
+          if grep -q "M12: windows verified ok=true" "$LOG"; then
+            echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12 verifications found in serial log"
+            exit 0
+          fi
+          echo "BOOT TEST FAIL: M08-M11 verified but M12 windows verification missing" >&2
+          cat "$LOG" >&2
+          exit 1
         fi
         echo "BOOT TEST FAIL: M08/M09/M10 verified but M11 graphics verification missing" >&2
         cat "$LOG" >&2
