@@ -13,7 +13,7 @@ recorded in `docs/milestones/`).
 | M03       | CPU Architecture and SMP            | ✅ Complete (CI run 52702746810) |
 | M04       | Process and Thread Scheduler        | ✅ Complete (CI run 52703688629) |
 | M05       | System Calls and IPC                | ✅ Complete (CI run 52706156067) |
-| M06       | Kernel Heap and Memory Hardening    | ⬜ Planned |
+| M06       | Kernel Heap and Memory Hardening    | ✅ Complete (CI run 52708103753) |
 | M07       | Driver Framework                    | ⬜ Planned |
 | M08       | Storage and VFS (FAT32 first)       | ⬜ Planned |
 | M09       | Process Isolation and Security      | ⬜ Planned |

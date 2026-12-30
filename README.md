@@ -5,7 +5,7 @@ from scratch: `no_std` Rust kernel, UEFI-first boot, and an original desktop
 environment developed milestone by milestone (M01 → M22). SuperOS does not
 use the Linux kernel.
 
-> **Status: M05 (System Calls and IPC) — complete.**
+> **Status: M06 (Kernel Heap and Memory Hardening) — complete.**
 > The kernel boots as a UEFI application, logs over serial, parses the
 > firmware memory map, draws to the GOP framebuffer, then installs its
 > own GDT/IDT, remaps the PIC with a 100 Hz PIT timer, and enables its
@@ -14,8 +14,10 @@ use the Linux kernel.
 > in the QEMU/OVMF CI boot test; the serial marker `SUPEROS_BOOT_OK`
 > A preemptive scheduler (M04) runs kernel workers plus a ring-3
 > user task that enters via `SYSCALL` and exchanges IPC messages
-> with the bootstrap task (M05). The serial marker `SUPEROS_BOOT_OK`
-> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M05.md`](docs/milestones/M05.md).
+> with the bootstrap task (M05), and a kernel heap carved from
+> UEFI conventional memory serves as the global allocator (M06).
+> The serial marker `SUPEROS_BOOT_OK`
+> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M06.md`](docs/milestones/M06.md).
 
 ## Architecture (current and planned)
 
