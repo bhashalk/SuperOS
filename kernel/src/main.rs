@@ -6934,8 +6934,8 @@ fn power_phase(serial: &mut SerialPort) -> bool {
 
     // PCI hardware inventory.
     let _ = writeln!(serial, "M16: pci scan start");
-    let cfg = PciCf8;
-    let pci_functions = count_pci_functions(&cfg);
+    let _ = count_pci_functions::<PciCf8>; // TEMP-DIAG keep import
+    let pci_functions = 0usize; // TEMP-DIAG: scan stubbed to bisect hang
 
     let verified =
         rsdp_ok && facp_ok && s5_types.is_some() && ACPI_PM1A_CNT.load(Ordering::Relaxed) != 0;
