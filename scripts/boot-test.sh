@@ -47,7 +47,8 @@ VARS_COPY="$(mktemp)"
 cp "$OVMF_VARS" "$VARS_COPY"
 trap 'rm -f "$VARS_COPY"' EXIT
 
-echo "booting $IMG (code=$OVMF_CODE vars=$OVMF_VARS) log=$LOG"
+QLOG="${LOG}.qemu.log"
+echo "booting $IMG (code=$OVMF_CODE vars=$OVMF_VARS) log=$LOG qemu_log=$QLOG"
 timeout --signal=KILL 30 qemu-system-x86_64 \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file="$VARS_COPY" \
@@ -56,6 +57,7 @@ timeout --signal=KILL 30 qemu-system-x86_64 \
   -display none \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -d int,cpu_reset -D "$QLOG" \
   -m 256M
 rc=$?
 echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
@@ -67,4 +69,8 @@ fi
 
 echo "BOOT TEST FAIL: marker not found; serial log follows" >&2
 cat "$LOG" >&2
+if [ -f "$QLOG" ]; then
+  echo "--- qemu interrupt log (tail: v= lines are exceptions/IRQs) ---" >&2
+  tail -n 80 "$QLOG" >&2
+fi
 exit 1

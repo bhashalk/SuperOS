@@ -89,7 +89,7 @@ impl SerialPort {
             outb(SERIAL_BASE + 1, 0x00); // divisor high byte
             outb(SERIAL_BASE + 3, 0x03); // 8 data bits, no parity, 1 stop bit
             outb(SERIAL_BASE + 4, 0x03); // DTR + RTS asserted
-            outb(SERIAL_BASE + 2, 0xC7); // enable FIFO, clear RX/TX fifos
+            outb(SERIAL_BASE + 2, 0x00); // FIFO off: crash logs must never lose buffered bytes
         }
     }
 
