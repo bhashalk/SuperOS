@@ -5882,22 +5882,32 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
         info.loc.bus, info.loc.device, info.loc.function, nam, nabm
     );
 
-    // Cold-reset pulse via NABM GLOB_CNT bit 2, then codec reset;
-    // primary-codec-ready is NAM 0x00 bit 15.
+    // Cold-reset pulse via NABM GLOB_CNT bit 2 (assert, then
+    // deassert). Primary-codec-ready is NAM 0x00 bit 15. Some
+    // emulations model the ready bit as plain storage set by
+    // the device reset, so poll it before touching the codec
+    // reset register; only if that fails, write the register
+    // reset and poll once more (real-hardware behaviour).
     unsafe {
         outl(nabm + 0x2C, 0);
         sleep_ticks_ms(10);
         outl(nabm + 0x2C, 0x0000_0004);
     }
     let glob_ok = wait_poll(200, || unsafe { inl(nabm + 0x2C) } & 0x4 != 0);
-    unsafe {
-        outw(nam, 0x0000);
+    let glob_raw = unsafe { inl(nabm + 0x2C) };
+    let mut codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
+    if !codec_ok {
+        unsafe {
+            outw(nam, 0x0000);
+        }
+        codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
     }
-    let codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
+    let (sts_raw, nam0_raw, id0_raw, id1_raw) =
+        unsafe { (inw(nabm + 0x2A), inw(nam), inw(nam + 0x7C), inw(nam + 0x7E)) };
     let _ = writeln!(
         serial,
-        "M15: ac97 glob_reset={} codec_ready={}",
-        glob_ok, codec_ok
+        "M15: ac97 glob_reset={} codec_ready={} glob={:#010x} sts={:#06x} nam0={:#06x} id={:#06x}{:#06x}",
+        glob_ok, codec_ok, glob_raw, sts_raw, nam0_raw, id0_raw, id1_raw
     );
     if !codec_ok {
         return false;
