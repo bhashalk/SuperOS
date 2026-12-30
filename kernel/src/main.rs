@@ -459,19 +459,21 @@ unsafe fn reload_data_segments() {
     );
 }
 
-/// Reload CS by far-returning to the instruction after `retf`.
-/// `lea` with a 32-bit displacement is 7 bytes; `push reg` and `retf`
-/// are 1 byte each, so `[rip + 2]` (RIP after the lea) is exactly the
-/// first instruction following the far return.
+/// Reload CS by far-returning to the local label right after `retf`.
+/// A numeric label is used instead of `[rip + 2]` arithmetic: the
+/// LLVM assembler may relax a RIP-relative lea from disp32 to disp8,
+/// which would silently shift the return address by a few bytes.
 ///
 /// # Safety
 /// The caller must have already loaded a GDT containing `selector`.
+#[inline(never)] // single emission for the numeric label below
 unsafe fn reload_code_segment(selector: u16) {
     asm!(
         "push {sel}",
-        "lea rax, [rip + 2]",
+        "lea rax, [rip + 2f]",
         "push rax",
         "retf",
+        "2:",
         sel = in(reg) selector as u64,
         lateout("rax") _,
     );
@@ -748,8 +750,10 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // M02 CPU foundations: our GDT, IDT, PIC/PIT, and page tables.
     // All of this is compatible with the firmware continuing to run
     // (flat segments, identity-mapped addresses) until ExitBootServices.
-    load_gdt(&mut serial);
+    // IDT first: if a later step faults (e.g. segment reload), our own
+    // handler reports it instead of a silent firmware triple-fault reset.
     build_and_load_idt(&mut serial);
+    load_gdt(&mut serial);
 
     pic_remap_and_mask_all();
     pit_program_100hz();
