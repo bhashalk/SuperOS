@@ -3,19 +3,18 @@
 //! Boot flow:
 //! 1. Bring up COM1 serial logging; print firmware info + hello line.
 //! 2. Fetch and summarise the UEFI memory map; draw the GOP test pattern.
-//! 3. Install our own GDT (lgdt + segment reloads) and IDT (lidt) with
-//!    assembly stubs for vectors 0-47.
-//! 4. Remap the legacy PICs (IRQ0-7 -> vectors 32-39), mask all IRQs,
-//!    and program the PIT channel 0 at ~100 Hz.
-//! 5. Enable paging with our own page tables (identity map, 0-4 GiB
-//!    via 1 GiB pages) — addresses the firmware left us with stay valid.
-//! 6. M03: CPUID feature detection, LAPIC/IOAPIC initialisation,
+//! 3. `ExitBootServices` — deliberately first, while firmware state
+//!    is pristine. Firmware's MpInitLib wakes APs during its exit
+//!    path; its stub triple-faults once firmware tables are replaced.
+//! 4. Install our own GDT (lgdt + segment reloads) and IDT (lidt) with
+//!    assembly stubs, remap the PICs, program the PIT at ~100 Hz, and
+//!    enable paging with our own identity tables (0-4 GiB, 1 GiB pages).
+//! 5. M03: CPUID feature detection, LAPIC/IOAPIC initialisation,
 //!    LAPIC-timer arming (vector 64) and serial AP bring-up via
 //!    INIT/SIPI (trampoline at physical 0x8000).
-//! 7. `ExitBootServices`.
-//! 8. Self-tests: `int3` proves the IDT exception path (handler resumes);
+//! 6. Self-tests: `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
-//! 9. Emit the boot-success marker on serial and halt.
+//! 7. Emit the boot-success marker on serial and halt.
 
 #![no_std]
 #![no_main]
@@ -1171,11 +1170,38 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     draw_pattern(&mut serial, bs);
 
-    // M02 CPU foundations: our GDT, IDT, PIC/PIT, and page tables.
-    // All of this is compatible with the firmware continuing to run
-    // (flat segments, identity-mapped addresses) until ExitBootServices.
-    // IDT first: if a later step faults (e.g. segment reload), our own
-    // handler reports it instead of a silent firmware triple-fault reset.
+    // Hand the machine over first, while firmware state is pristine
+    // (rationale at the M02+M03 setup below). The map key can go
+    // stale if firmware allocates in between, so re-fetch and retry.
+    let mut exited = false;
+    for _ in 0..8 {
+        if let Some((_size, key, _desc)) =
+            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
+        {
+            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
+            if status == EFI_SUCCESS {
+                exited = true;
+                break;
+            }
+        }
+    }
+    if !exited {
+        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
+        hang_forever();
+    }
+    let _ = writeln!(serial, "boot services exited; kernel in control");
+    disable_interrupts(); // firmware may have returned with IF=1
+
+    // M02+M03 CPU control: our GDT, IDT, PIC/PIT, page tables, APIC
+    // and SMP bring-up. This runs after ExitBootServices on purpose:
+    // firmware's MpInitLib wakes APs with INIT/SIPI during its exit
+    // path, and its wakeup stub triple-faults once our GDT/IDT/PIC
+    // replace the firmware ones (CI runs 52701342059, 52701557352,
+    // 52701825838 — AP executing the stub at physical 0x87000 with
+    // IDTR reset to 0). Exiting with pristine firmware state is
+    // clean; afterwards firmware never runs again. Interrupts stay
+    // disabled (set at entry, re-asserted after the exit), so no
+    // delivery can land between ExitBootServices and our lidt.
     build_and_load_idt(&mut serial);
     load_gdt(&mut serial);
 
@@ -1194,18 +1220,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
     );
 
-    // Published by the M03 block; consumed after ExitBootServices.
-    let mut ap_lapic_base: u64 = 0;
-    let mut ap_cpu_count: u32 = 1;
-
     // ---- M03: CPUID + LAPIC/IOAPIC init + SMP bring-up ----
-    // APs are started before ExitBootServices, but their LAPICs are
-    // parked (SVR=0, LAPIC disabled) across the firmware handover:
-    // OVMF's MpInitLib INITs APs during its exit path, and an awake
-    // AP resets into the firmware wakeup stub (physical 0x87000)
-    // which triple-faults with IDTR reset to 0 (CI runs 52701342059
-    // and 52701557352). A disabled LAPIC ignores INIT/SIPI, so parked
-    // APs simply stay in our idle loop; SVR is restored afterwards.
+    // Firmware has exited by now (see the boot-order note at the
+    // M02+M03 setup), so the INIT/SIPI below cannot collide with
+    // firmware's own AP management. Our identity paging is live,
+    // making APIC MMIO directly reachable at its physical address.
     let leaf0 = cpuid_count(0, 0);
     let max_leaf = leaf0.eax;
     let features = if max_leaf >= 1 {
@@ -1278,8 +1297,6 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         let lapic_base = apic_base_msr & 0xFFFF_F000;
         let x2apic_mode = apic_base_msr & (1 << 10) != 0;
         LAPIC_BASE_ADDR.store(lapic_base, Ordering::Relaxed);
-        ap_lapic_base = lapic_base;
-        ap_cpu_count = cpu_count;
         let apic = Apic::new(lapic_base);
         // Enable the BSP LAPIC: spurious vector 255, LINT/error masked.
         apic.write(LAPIC_ESR, 0);
@@ -1396,71 +1413,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             "M03: CPUs online: {}/{} (BSP + APs)",
             online, cpu_count
         );
-        // Park AP LAPICs across ExitBootServices (see block header).
-        for dest_id in 1..cpu_count {
-            Apic::new(lapic_base + (u64::from(dest_id) << 12)).write(LAPIC_SVR, 0);
-        }
-        let _ = writeln!(
-            serial,
-            "M03: AP LAPICs parked (SVR=0) across ExitBootServices"
-        );
     } else {
         let _ = writeln!(
             serial,
             "M03: APIC/long-mode unavailable - single core only (apic={} long_mode={})",
             features.has_apic, ext_features.has_long_mode
-        );
-    }
-
-    // Inspect + neutralize the firmware AP wakeup stub at physical
-    // 0x87000: OVMF MpInitLib wakes APs with INIT/SIPI during
-    // ExitBootServices, and the stub then triple-faults (IDTR reset
-    // to 0, #GP at stub+0x35; CI runs 52701342059/52701557352 and
-    // 52701825838). Patching its entry to a hlt loop parks any AP
-    // firmware tries to wake during the handover.
-    unsafe {
-        let stub = core::ptr::read_volatile(0x87000u64 as *const [u8; 64]);
-        let _ = write!(serial, "M03DBG: stub@87000:");
-        for b in stub.iter() {
-            let _ = write!(serial, " {:02x}", b);
-        }
-        let _ = writeln!(serial);
-        let patch = 0x87000u64 as *mut u8;
-        patch.write(0xF4); // hlt
-        patch.add(1).write(0xEB); // jmp rel8
-        patch.add(2).write(0xFD); // back to the hlt
-        let _ = writeln!(serial, "M03DBG: stub entry patched to hlt loop");
-    }
-
-    // Hand the machine over: leave firmware boot services for good.
-    // The map key can go stale if firmware allocates in between, so
-    // re-fetch the map and retry a few times.
-    let mut exited = false;
-    for _ in 0..8 {
-        if let Some((_size, key, _desc)) =
-            unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
-        {
-            let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
-            if status == EFI_SUCCESS {
-                exited = true;
-                break;
-            }
-        }
-    }
-    if !exited {
-        let _ = writeln!(serial, "ERROR: ExitBootServices failed");
-        hang_forever();
-    }
-    let _ = writeln!(serial, "boot services exited; kernel in control");
-
-    // Restore AP LAPICs parked across ExitBootServices (M03 header).
-    if ap_lapic_base != 0 {
-        for dest_id in 1..ap_cpu_count {
-            Apic::new(ap_lapic_base + (u64::from(dest_id) << 12)).write(LAPIC_SVR, 0x100 | 255);
-        }
-        let _ = writeln!(
-            serial,
-            "M03: AP LAPICs restored (SVR=0x1ff) after ExitBootServices"
         );
     }
 
