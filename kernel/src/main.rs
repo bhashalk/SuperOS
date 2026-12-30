@@ -1875,7 +1875,19 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     let _ = writeln!(serial, "M18: integration phase start");
     let mut rounds_ok = 0u32;
     let mut app_pid = 0u32;
-    for (op, arg) in [(M18_APP_OP_SUM, 1000u32), (M18_APP_OP_XOR, 0x1234_5678u32)] {
+    // M21 soak: 8 rounds (SUM/XOR alternating, edge args
+    // included) against the ring-3 service application,
+    // which loops the same count (user/m18_app.s).
+    for (op, arg) in [
+        (M18_APP_OP_SUM, 0u32),
+        (M18_APP_OP_XOR, 0u32),
+        (M18_APP_OP_SUM, 1u32),
+        (M18_APP_OP_XOR, 0x1234_5678u32),
+        (M18_APP_OP_SUM, 1000u32),
+        (M18_APP_OP_XOR, 0xFFFF_0000u32),
+        (M18_APP_OP_SUM, u32::MAX),
+        (M18_APP_OP_XOR, u32::MAX),
+    ] {
         let req = pack_m18_request(op, arg);
         if !mailbox_send(M18_APP_TASK_ID, req.as_ptr(), req.len() as u64) {
             let _ = writeln!(serial, "M18: ring-3 app round send failed op={}", op);
@@ -1910,10 +1922,10 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
             }
         }
     }
-    report.user_app = rounds_ok == 2;
+    report.user_app = rounds_ok == 8;
     let _ = writeln!(
         serial,
-        "M18: ring-3 app pid={} rounds={}/2 ok={}",
+        "M18: ring-3 app pid={} rounds={}/8 ok={}",
         app_pid, rounds_ok, report.user_app
     );
     let _ = writeln!(
@@ -1961,6 +1973,13 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         all_ok,
         report.ok_count(),
         report.total()
+    );
+    let _ = writeln!(
+        serial,
+        "M21: release-candidate verified ok={} (ipc soak rounds {}/8, boot ticks {})",
+        all_ok && rounds_ok == 8,
+        rounds_ok,
+        LAPIC_TICKS.load(Ordering::Relaxed)
     );
     all_ok
 }
@@ -4375,6 +4394,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     );
 
     let networking_ok = network_phase(&mut serial);
+    if !networking_ok {
+        // M21 degraded path: a missing NIC or unanswered DHCP
+        // must never stop the boot (the static fallback inside
+        // network_phase, or no NIC at all, lands here).
+        let _ = writeln!(serial, "M21: degraded networking (continuing boot)");
+    }
 
     let graphics_ok = graphics_phase(&mut serial, gop_info, storage_vfs.as_mut());
 
@@ -7205,7 +7230,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.20.0 kernel",
+        "SuperOS 0.21.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7337,7 +7362,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.20.0 (M20 Beta Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.21.0 (M20 Beta Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7594,7 +7619,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("0.20.0") {
+                if line.contains("0.21.0") {
                     saw_version = true;
                 }
             }

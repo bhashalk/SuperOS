@@ -10,8 +10,9 @@
 # ^pid -- identical transforms in lib.rs m18_app_value), folds
 # the rotate-xor checksum (rol5 chain, lib m18_app_checksum),
 # ipc_sends the 24-byte response to task 0 (the bootstrap /
-# integration task), and writes a progress line. Two rounds
-# run, then the app reports done and exits.
+# integration task), and writes a progress line. Eight rounds
+# run (the M21 soak: SUM/XOR alternating, kernel-chosen args),
+# then the app reports done and exits.
 #
 # Syscall ABI: rax = number, rdi/rsi/rdx = args; syscall clobbers
 # rcx/r11 (callee-saved registers survive, as in m09_generic).
@@ -25,10 +26,14 @@ RESP_BUF  = 0x402100
     .text
     .globl _start
 _start:
-    mov $1, %r13            # round 1 expects op 1 (SUM)
+    mov $8, %ebp            # M21 soak: 8 rounds (rbp survives
+                            # syscalls; round uses rbx,r12-r15)
+    mov $1, %r13d           # expected op, toggles 1<->2
+.Lnext_round:
     call round
-    mov $2, %r13            # round 2 expects op 2 (XOR)
-    call round
+    xor $3, %r13d
+    dec %ebp
+    jnz .Lnext_round
     mov $1, %rax            # write(1, donemsg)
     mov $1, %rdi
     lea donemsg(%rip), %rsi

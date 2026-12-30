@@ -1,10 +1,15 @@
-# SuperOS 0.20.0-beta — Release Notes
+# SuperOS 0.21.0-rc1 — Release Notes
 
-**M20 Beta Release.** Builds on the M19 alpha artifact
-(versioned, checksummed, host-verified) with a writable
-system: the VFS creates and deletes real files on the ESP,
-`/SUPEROS.CFG` provisioning configures the shell user, and
-a GUI Install app drives the system installer. Version
+**M21 Release Candidate.** Feature freeze after the M20
+beta: error paths hardened (a boot with no DHCP server
+falls back to a static address and still completes; the
+installer skips cleanly with no target disk), the ring-3
+IPC service app now soaks through 8 rounds including edge
+arguments, and a user guide ships with the release.
+Builds on the beta's writable system: the VFS creates and
+deletes real files on the ESP, `/SUPEROS.CFG` provisioning
+configures the shell user, and a GUI Install app drives
+the system installer. Version
 identity lives in lib constants (`SUPEROS_VERSION_*` in
 `kernel/src/lib.rs`, mirrored by `kernel/Cargo.toml`) and
 is shown by the boot banner, the terminal `ver` command,
@@ -15,7 +20,7 @@ window titles, and the About window.
 ```bash
 scripts/build-release.sh        # or use the CI artifact
 qemu-system-x86_64 \
-  -drive file=artifacts/super-os-0.20.0-beta.img,format=raw,if=ide,index=0 \
+  -drive file=artifacts/super-os-0.21.0-rc1.img,format=raw,if=ide,index=0 \
   -bios /usr/share/OVMF/OVMF_CODE_4M.fd \
   -m 256M -smp 4 -display default
 ```
@@ -24,10 +29,13 @@ CI proves the image twice per run: it boots the source image
 and installs onto a blank disk (M17), byte-verifies the
 installed copy host-side, then boots the installed disk —
 every run ending in a real ACPI S5 power-off. The boot-test
-gate requires the full M08–M20 verification chain
-(`M20: beta verified ok=true`, subsystems 17/17).
+gate requires the full M08–M21 verification chain
+(`M21: release-candidate verified ok=true`, subsystems
+17/17), and an extra CI boot with an unanswered DHCP
+server proves the degraded-network path
+(`scripts/degraded-network-test.sh`).
 
-## What's in the beta
+## What's in the release candidate
 
 - **Boot & kernel core (M01–M06):** UEFI-first Rust `no_std`
   kernel; GDT/IDT, identity paging, PIC/PIT + LAPIC
@@ -48,6 +56,12 @@ gate requires the full M08–M20 verification chain
   a GUI Install app (start menu + desktop icon) whose
   button runs the same M17 installer phase and reports
   status on the window.
+- **Release-candidate hardening (M21):** feature freeze;
+  DHCP/ARP timeouts are tick-bounded with a static-address
+  fallback and a `M21: degraded networking` boot marker;
+  8-round IPC soak against the ring-3 service app (edge
+  args 0 and 0xFFFFFFFF included) plus a 256-round
+  host-side protocol soak test; `USER_GUIDE.md`.
 - **Processes (M05, M09):** ring-3 tasks in per-task page
   tables, SYSCALL ABI (write/yield/getpid/IPC/exit), mailbox
   IPC, fault containment for bad user pointers.
@@ -63,7 +77,7 @@ gate requires the full M08–M20 verification chain
 - **Integration (M18):** aggregated subsystem report,
   live input-ring session, ring-3 service app IPC rounds.
 
-## Known limitations (beta)
+## Known limitations (RC)
 
 - The desktop is exercised by scripted CI sessions plus the
   live ring path; there is no persistent user session model,
@@ -81,7 +95,7 @@ gate requires the full M08–M20 verification chain
 
 ## Verification
 
-- 132 host unit tests (`cargo test -p superos-kernel --lib`),
+- 133 host unit tests (`cargo test -p superos-kernel --lib`),
   clippy `-D warnings` on the UEFI target, `cargo fmt` —
   all in CI on every push.
 - Boot proof is CI-only (QEMU/OVMF): source boot, install,

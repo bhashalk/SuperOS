@@ -91,6 +91,12 @@ jobs:
           echo "--- serial log ---"
           cat boot.log
 
+      - name: Degraded-network boot (M21: DHCP timeout path)
+        run: |
+          ./scripts/degraded-network-test.sh artifacts/super-os-uefi.img degraded-net.log
+          echo "--- degraded-net serial log ---"
+          cat degraded-net.log
+
       - name: Echo server log
         if: always()
         run: |

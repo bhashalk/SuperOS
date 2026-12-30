@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (M20 Beta Release): the canonical version
+/// SuperOS version (M21 Release Candidate): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -21,11 +21,11 @@ pub const SUPEROS_VERSION_MAJOR: u32 = 0;
 pub const SUPEROS_VERSION_MINOR: u32 = 19;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "0.20.0";
+pub const SUPEROS_VERSION_STR: &str = "0.21.0";
 /// Release codename (Alpha until 1.0 Stable).
-pub const SUPEROS_CODENAME: &str = "Beta";
+pub const SUPEROS_CODENAME: &str = "RC1";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.20.0 (M20 Beta Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.21.0 (M21 Release Candidate)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -6851,7 +6851,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.20.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.21.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -10211,7 +10211,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.20.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.21.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -10228,7 +10228,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.20.0 (M20 Beta Release)"));
+        assert!(term_has(&desk, "SuperOS 0.21.0 (M21 Release Candidate)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -10254,7 +10254,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.20.0"));
+        assert!(term_has(&desk, "SuperOS 0.21.0"));
     }
 
     #[test]
@@ -10271,7 +10271,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.20.0"));
+        assert!(term_has(&desk, "SuperOS 0.21.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -10300,7 +10300,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.20.0"));
+        assert!(term_has(&desk, "SuperOS 0.21.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -10376,7 +10376,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.20.0");
+        assert_eq!(about_line(0), "SuperOS 0.21.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -11048,7 +11048,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.20.0"));
+        assert!(term_has(&desk, "SuperOS 0.21.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -11211,5 +11211,67 @@ mod tests {
         assert_eq!(desk.install_status(), InstallStatus::Done);
         desk.set_install_status(false);
         assert_eq!(desk.install_status(), InstallStatus::Failed);
+    }
+
+    #[test]
+    fn m18_ipc_soak_rounds() {
+        // M21 soak: 256 deterministic rounds of the wire
+        // protocol. The test plays the ring-3 app using the
+        // lib transforms (the independent asm implementation
+        // is proven in the QEMU boot) and checks pack,
+        // unpack, echo fields, value, and checksum per round.
+        let mut state: u32 = 0x2545_F491;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 8
+        };
+        for round in 0..256u32 {
+            let op = if round % 2 == 0 {
+                M18_APP_OP_SUM
+            } else {
+                M18_APP_OP_XOR
+            };
+            let arg = next();
+            let pid = 8;
+            let req = pack_m18_request(op, arg);
+            assert_eq!(
+                u32::from_le_bytes(req[0..4].try_into().unwrap()),
+                M18_APP_MAGIC
+            );
+            assert_eq!(u32::from_le_bytes(req[4..8].try_into().unwrap()), op);
+            assert_eq!(u32::from_le_bytes(req[8..12].try_into().unwrap()), arg);
+            let value = m18_app_value(op, arg, pid).unwrap();
+            let checksum = m18_app_checksum(op, pid, arg, value);
+            let mut resp = [0u8; M18_RESPONSE_LEN];
+            resp[0..4].copy_from_slice(&M18_APP_MAGIC.to_le_bytes());
+            resp[4..8].copy_from_slice(&op.to_le_bytes());
+            resp[8..12].copy_from_slice(&pid.to_le_bytes());
+            resp[12..16].copy_from_slice(&arg.to_le_bytes());
+            resp[16..20].copy_from_slice(&value.to_le_bytes());
+            resp[20..24].copy_from_slice(&checksum.to_le_bytes());
+            let decoded = unpack_m18_response(&resp).unwrap();
+            assert_eq!(decoded.pid, pid);
+            assert_eq!(decoded.value, value);
+            assert!(m18_response_valid(&decoded, op, arg), "round {}", round);
+            // Corruption must be caught: flip a value bit.
+            let mut bad = decoded;
+            bad.value ^= 1;
+            assert!(!m18_response_valid(&bad, op, arg), "round {}", round);
+        }
+        // Edge args round-trip through the transforms too.
+        for arg in [0u32, 1, u32::MAX] {
+            for op in [M18_APP_OP_SUM, M18_APP_OP_XOR] {
+                let value = m18_app_value(op, arg, 8).unwrap();
+                let checksum = m18_app_checksum(op, 8, arg, value);
+                let resp = M18AppResponse {
+                    op,
+                    pid: 8,
+                    arg,
+                    value,
+                    checksum,
+                };
+                assert!(m18_response_valid(&resp, op, arg));
+            }
+        }
     }
 }
