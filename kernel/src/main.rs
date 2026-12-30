@@ -2550,6 +2550,40 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
     let frame = unsafe { &*frame };
     match frame.vector {
         32 => {
+            // TEMP-DIAG watchdog: PIT IRQ0 keeps arriving even
+            // if the LAPIC timer path stalls; report the
+            // interrupted RIP (relative to this handler) when
+            // mainline progress stops for >300 PIT ticks.
+            {
+                static LAST_PROG32: AtomicU64 = AtomicU64::new(0);
+                static LAST_TICK32: AtomicU64 = AtomicU64::new(0);
+                static WD_DUMPED: AtomicBool = AtomicBool::new(false);
+                let prog = MAIN_PROGRESS.load(Ordering::Relaxed);
+                let now = TICKS.load(Ordering::Relaxed);
+                if prog != LAST_PROG32.load(Ordering::Relaxed) {
+                    LAST_PROG32.store(prog, Ordering::Relaxed);
+                    LAST_TICK32.store(now, Ordering::Relaxed);
+                    WD_DUMPED.store(false, Ordering::Relaxed);
+                } else if now.wrapping_sub(LAST_TICK32.load(Ordering::Relaxed)) > 300
+                    && !WD_DUMPED.swap(true, Ordering::Relaxed)
+                {
+                    let rel = frame
+                        .rip
+                        .wrapping_sub(superos_kernel_handler as *const () as u64);
+                    let mut serial = SerialPort;
+                    let _ = writeln!(
+                        serial,
+                        "WD32 prog={} lapic_ticks={} rip={:#x} rel={} cur={} lock={} holder={}",
+                        prog,
+                        LAPIC_TICKS.load(Ordering::Relaxed),
+                        frame.rip,
+                        rel,
+                        CURRENT_TASK.load(Ordering::Relaxed),
+                        SCHED_LOCK.load(Ordering::Relaxed),
+                        SCHED_HOLDER.load(Ordering::Relaxed)
+                    );
+                }
+            }
             TICKS.fetch_add(1, Ordering::Relaxed);
             if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
                 lapic_eoi();
