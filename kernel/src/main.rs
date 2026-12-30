@@ -1232,8 +1232,10 @@ fn switch_context(old_id: usize, new_id: usize) {
 /// Timer-tick scheduling (called from the vector-64 handler on the
 /// BSP). Try-locks so a tick arriving inside a scheduler critical
 /// section simply defers to the next tick instead of deadlocking.
-/// When a switch happens, the lock is released by the *resumed*
-/// task after `swtch` returns — exactly one release per acquire.
+/// The lock is released *before* `swtch`: the incoming task may be
+/// entering for the first time (fabricated stack), so there is no
+/// resuming handler to release it later. No tick can land between
+/// release and switch — interrupts are off in these paths.
 fn scheduler_on_tick() {
     if SCHED_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1257,9 +1259,9 @@ fn scheduler_on_tick() {
             TASKS[nxt].slice.store(0, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
+            SCHED_LOCK.store(false, Ordering::Release);
             switch_context(cur, nxt);
             // Resumed in this task's context after being switched back.
-            SCHED_LOCK.store(false, Ordering::Release);
         }
     }
 }
@@ -1289,8 +1291,8 @@ fn scheduler_yield() {
             TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             CURRENT_TASK.store(nxt as u32, Ordering::Relaxed);
-            switch_context(cur, nxt);
             SCHED_LOCK.store(false, Ordering::Release);
+            switch_context(cur, nxt);
             enable_interrupts();
         }
     }
