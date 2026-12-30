@@ -12,6 +12,21 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
+/// SuperOS version (M19 Alpha Release): the canonical version
+/// identity. The boot banner, terminal `ver` command, About
+/// page, and release packaging derive from these constants.
+/// Keep in sync with `kernel/Cargo.toml` (`version`), which
+/// the release script parses for artifact naming.
+pub const SUPEROS_VERSION_MAJOR: u32 = 0;
+pub const SUPEROS_VERSION_MINOR: u32 = 19;
+pub const SUPEROS_VERSION_PATCH: u32 = 0;
+/// `major.minor.patch` version string.
+pub const SUPEROS_VERSION_STR: &str = "0.19.0";
+/// Release codename (Alpha until 1.0 Stable).
+pub const SUPEROS_CODENAME: &str = "Alpha";
+/// Full version line shown by the boot banner and `ver`.
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 0.19.0 (M19 Alpha Release)";
+
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
 /// GOP pixel format: red/green/blue/reserved byte order (value 1).
@@ -2878,6 +2893,9 @@ pub struct SystemReport {
     /// Backup-GPT recovery proven this boot, or not applicable
     /// (no target disk attached) (M17).
     pub recovery: bool,
+    /// Terminal `install` command drove the installer phase
+    /// from the desktop shell (M19).
+    pub desktop_installer: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2889,7 +2907,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        13
+        14
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2906,6 +2924,7 @@ impl SystemReport {
             self.power,
             self.installer,
             self.recovery,
+            self.desktop_installer,
             self.live_session,
             self.user_app,
         ]
@@ -2922,7 +2941,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 13] = [
+        const NAMES: [&str; 14] = [
             "storage",
             "isolation",
             "networking",
@@ -2934,6 +2953,7 @@ impl SystemReport {
             "power",
             "installer",
             "recovery",
+            "desktop_installer",
             "live_session",
             "user_app",
         ];
@@ -2949,6 +2969,7 @@ impl SystemReport {
             self.power,
             self.installer,
             self.recovery,
+            self.desktop_installer,
             self.live_session,
             self.user_app,
         ];
@@ -5346,6 +5367,10 @@ pub enum DesktopAction {
     ToggleStart,
     /// The Shutdown menu entry was activated.
     Shutdown,
+    /// The Terminal `install` command was entered; the host
+    /// shell should run the installer phase and report back
+    /// by pushing a result line into the terminal (M19).
+    InstallRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -5977,6 +6002,7 @@ pub struct Desktop {
     drag_last_x: i32,
     drag_last_y: i32,
     press_close: Option<u32>,
+    install_requested: bool,
 }
 
 impl Default for Desktop {
@@ -6017,6 +6043,7 @@ impl Desktop {
             drag_last_x: 0,
             drag_last_y: 0,
             press_close: None,
+            install_requested: false,
         }
     }
 
@@ -6258,7 +6285,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.18.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.19.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -6396,6 +6423,10 @@ impl Desktop {
             b'\n' => {
                 if self.focused_app() == Some(AppKind::Terminal) {
                     self.execute_terminal();
+                    if self.install_requested {
+                        self.install_requested = false;
+                        return DesktopAction::InstallRequest;
+                    }
                 }
                 DesktopAction::None
             }
@@ -6460,6 +6491,7 @@ impl Desktop {
 
         if cmd == b"help" {
             self.term_push_line("cmds: help echo ip ls ver uptime devices clear");
+            self.term_push_line("install - install SuperOS to a target disk");
         } else if cmd == b"echo" {
             let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
             self.term_push_line(arg_text);
@@ -6487,8 +6519,11 @@ impl Desktop {
                     self.term_push_line(text);
                 }
             }
+        } else if cmd == b"install" {
+            self.install_requested = true;
+            self.term_push_line("install: starting installer...");
         } else if cmd == b"ver" {
-            self.term_push_line("SuperOS 0.18.0 (M18 Full System Integration)");
+            self.term_push_line(SUPEROS_VERSION_LINE);
         } else if cmd == b"uptime" {
             let mut hm = [0u8; 8];
             format_hms(self.clock_secs, &mut hm);
@@ -9578,7 +9613,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.18.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.19.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -9595,10 +9630,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(
-            &desk,
-            "SuperOS 0.18.0 (M18 Full System Integration)"
-        ));
+        assert!(term_has(&desk, "SuperOS 0.19.0 (M19 Alpha Release)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -9624,7 +9656,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.18.0"));
+        assert!(term_has(&desk, "SuperOS 0.19.0"));
     }
 
     #[test]
@@ -9641,7 +9673,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.18.0"));
+        assert!(term_has(&desk, "SuperOS 0.19.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -9670,7 +9702,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.18.0"));
+        assert!(term_has(&desk, "SuperOS 0.19.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -9746,7 +9778,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.18.0");
+        assert_eq!(about_line(0), "SuperOS 0.19.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -10308,6 +10340,7 @@ mod tests {
             power: true,
             installer: true,
             recovery: true,
+            desktop_installer: true,
             live_session: true,
             user_app: true,
         }
@@ -10316,21 +10349,26 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 13);
-        assert_eq!(report.ok_count(), 13);
+        assert_eq!(report.total(), 14);
+        assert_eq!(report.ok_count(), 14);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 11);
+        assert_eq!(broken.ok_count(), 12);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
         let mut last = full_report();
         last.user_app = false;
         assert_eq!(last.first_failed(), Some("user_app"));
+
+        let mut mid = full_report();
+        mid.desktop_installer = false;
+        mid.live_session = false;
+        assert_eq!(mid.first_failed(), Some("desktop_installer"));
     }
 
     #[test]
@@ -10386,5 +10424,33 @@ mod tests {
         let mut bad_magic = frame;
         bad_magic[0] ^= 0xFF;
         assert!(unpack_m18_response(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn terminal_install_command_requests_action() {
+        let mut desk = Desktop::new();
+        let _t = desk
+            .open_app(AppKind::Terminal, Rect::new(200, 120, 420, 260))
+            .unwrap();
+        // Type `install` + Enter through the real key path: the
+        // Enter must surface InstallRequest exactly once.
+        for &b in b"install" {
+            desk.key_event(key_ev(b));
+        }
+        let act = desk.key_event(key_ev(b'\n'));
+        assert_eq!(act, DesktopAction::InstallRequest);
+        assert!(term_has(&desk, "install: starting"));
+        // The host shell runs the installer and reports back by
+        // pushing a result line into the terminal.
+        desk.term_push_line("install: done (see M17 log lines)");
+        assert!(term_has(&desk, "install: done"));
+        // The flag was consumed: ordinary commands behave as
+        // before, and a second install request works again.
+        type_into(&mut desk, "ver");
+        assert!(term_has(&desk, "SuperOS 0.19.0"));
+        for &b in b"install" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::InstallRequest);
     }
 }

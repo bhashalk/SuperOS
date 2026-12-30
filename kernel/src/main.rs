@@ -62,9 +62,9 @@ use superos_kernel::{
     IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
     IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
     KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS,
-    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H,
-    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
-    USER_VADDR_LIMIT,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME,
+    SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
+    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -1916,7 +1916,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     );
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1930,6 +1930,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.power,
         report.installer,
         report.recovery,
+        report.desktop_installer,
         report.live_session,
         report.user_app
     );
@@ -1939,6 +1940,15 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         "M18: integration verified ok={} (first_failed={})",
         all_ok,
         report.first_failed().unwrap_or("none")
+    );
+    let _ = writeln!(
+        serial,
+        "M19: release verified ok={} (version {} {}, subsystems {}/{})",
+        all_ok,
+        SUPEROS_VERSION_STR,
+        SUPEROS_CODENAME,
+        report.ok_count(),
+        report.total()
     );
     all_ok
 }
@@ -3704,10 +3714,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     SerialPort::init();
     let mut serial = SerialPort;
 
-    let _ = writeln!(
-        serial,
-        "SuperOS 0.18.0 (M18 Full System Integration) starting on x86_64"
-    );
+    let _ = writeln!(serial, "{} starting on x86_64", SUPEROS_VERSION_LINE);
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
     let mut fw_idt = TablePointer::new(0, 0);
@@ -4352,7 +4359,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let windows_ok = window_phase(&mut serial, gop_info);
 
-    let (desktop_ok, applications_ok, session_ok) =
+    let (desktop_ok, applications_ok, session_ok, installer_cmd_ok) =
         desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
@@ -4375,6 +4382,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             power: power_ok,
             installer: installer_ok,
             recovery: recovery_ok,
+            desktop_installer: installer_cmd_ok,
             live_session: session_ok,
             user_app: false,
         },
@@ -7085,16 +7093,16 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return (false, false, false);
+        return (false, false, false, false);
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return (false, false, false);
+        return (false, false, false, false);
     };
     let sw = rw as i32;
     let sh = rh as i32;
@@ -7137,7 +7145,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.18.0 kernel",
+        "SuperOS 0.19.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7179,7 +7187,7 @@ fn desktop_phase(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return (false, false, false);
+            return (false, false, false, false);
         }
     };
 
@@ -7269,7 +7277,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.18.0 (M18 Full System Integration)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.19.0 (M19 Alpha Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7526,7 +7534,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("0.18.0") {
+                if line.contains("0.19.0") {
                     saw_version = true;
                 }
             }
@@ -7536,6 +7544,48 @@ fn desktop_phase(
             serial,
             "M18: live session keys={} mouse={} focused_term={} ver_executed={} mouse_pos={}x{}",
             skeys, smouse, focused_term, saw_version, mouse.x, mouse.y
+        );
+        ok
+    };
+
+    // -- M19 desktop installer: the Terminal `install`
+    //    command surfaces InstallRequest through the real key
+    //    path (the Terminal was click-focused by the M18
+    //    session above); run the installer phase from the
+    //    shell and push the result back into the terminal.
+    //    With no target disk the phase cleanly skips (ok=true).
+    let installer_cmd_ok = {
+        for &ch in b"install".iter() {
+            desk.key_event(KeyEvent {
+                ascii: ch,
+                pressed: true,
+            });
+        }
+        let act = desk.key_event(KeyEvent {
+            ascii: b'\n',
+            pressed: true,
+        });
+        let mut ok = act == DesktopAction::InstallRequest;
+        if ok {
+            let (inst_ok, _rec_ok) = match storage.as_mut() {
+                Some(m) => installer_phase(serial, Some(&mut **m)),
+                None => installer_phase(serial, None),
+            };
+            desk.term_push_line(if inst_ok {
+                "install: done (see M17 log lines)"
+            } else {
+                "install: failed (see serial log)"
+            });
+            ok = inst_ok
+                && (0..desk.terminal_history_count()).any(|i| {
+                    desk.terminal_line(i)
+                        .is_some_and(|l| l.contains("install: done"))
+                });
+        }
+        let _ = writeln!(
+            serial,
+            "M19: desktop installer verified ok={} (terminal install command -> installer phase)",
+            ok
         );
         ok
     };
@@ -7687,7 +7737,7 @@ fn desktop_phase(
         "M14: applications verified ok={} (terminal commands, files navigation, pointer drag, live input, flush readback)",
         verified
     );
-    (verified13, verified, session_ok)
+    (verified13, verified, session_ok, installer_cmd_ok)
 }
 
 // ---------------------------------------------------------------------

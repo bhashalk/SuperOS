@@ -115,6 +115,7 @@ gate_log() {
   grep -q "M15: audio verified ok=true" "$log" || gate_fail "M15 audio verification missing"
   grep -q "M16: power verified ok=true" "$log" || gate_fail "M16 power verification missing"
   grep -q "M18: integration verified ok=true" "$log" || gate_fail "M18 integration verification missing"
+  grep -q "M19: release verified ok=true" "$log" || gate_fail "M19 release verification missing"
   [ "$QEMU_RC" -eq 0 ] || gate_fail "ACPI S5 did not power off QEMU (rc=$QEMU_RC, expected 0)"
   if [ "$require_m17" = "1" ]; then
     grep -q "M17: installer ok=true" "$log" || gate_fail "M17 installer verification missing"

@@ -97,11 +97,9 @@ jobs:
           echo "--- echo server stdout ---"
           cat /tmp/superos_echo_stdout.log || true
 
-      - name: Checksums
+      - name: Release artifact (versioned image + checksums + verify)
         run: |
-          cd artifacts
-          sha256sum super-os-uefi.img > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          ./scripts/build-release.sh
 
       - name: Upload artifacts
         if: always()
@@ -109,7 +107,7 @@ jobs:
         with:
           name: super-os-uefi-img
           path: |
-            artifacts/super-os-uefi.img
+            artifacts/super-os-*.img
             artifacts/SHA256SUMS.txt
             artifacts/m17-target.img
             boot.log
