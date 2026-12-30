@@ -67,6 +67,10 @@ run_qemu() {
   vars_copy="$(mktemp)"
   cp "$OVMF_VARS" "$vars_copy"
   echo "booting $img (code=$OVMF_CODE vars=$OVMF_VARS) log=$log qemu_log=$qlog $*"
+  # 120 s (was 30 s through M19): M20 boots run the
+  # installer phase three times (early install, Terminal
+  # `install`, Install app) plus ATA note writes; under
+  # TCG on shared CI runners the guest needs the headroom.
   timeout --signal=KILL 120 qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$vars_copy" \

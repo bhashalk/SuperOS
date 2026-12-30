@@ -2550,40 +2550,6 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
     let frame = unsafe { &*frame };
     match frame.vector {
         32 => {
-            // TEMP-DIAG watchdog: PIT IRQ0 keeps arriving even
-            // if the LAPIC timer path stalls; report the
-            // interrupted RIP (relative to this handler) when
-            // mainline progress stops for >300 PIT ticks.
-            {
-                static LAST_PROG32: AtomicU64 = AtomicU64::new(0);
-                static LAST_TICK32: AtomicU64 = AtomicU64::new(0);
-                static WD_DUMPED: AtomicBool = AtomicBool::new(false);
-                let prog = MAIN_PROGRESS.load(Ordering::Relaxed);
-                let now = TICKS.load(Ordering::Relaxed);
-                if prog != LAST_PROG32.load(Ordering::Relaxed) {
-                    LAST_PROG32.store(prog, Ordering::Relaxed);
-                    LAST_TICK32.store(now, Ordering::Relaxed);
-                    WD_DUMPED.store(false, Ordering::Relaxed);
-                } else if now.wrapping_sub(LAST_TICK32.load(Ordering::Relaxed)) > 300
-                    && !WD_DUMPED.swap(true, Ordering::Relaxed)
-                {
-                    let rel = frame
-                        .rip
-                        .wrapping_sub(superos_kernel_handler as *const () as u64);
-                    let mut serial = SerialPort;
-                    let _ = writeln!(
-                        serial,
-                        "WD32 prog={} lapic_ticks={} rip={:#x} rel={} cur={} lock={} holder={}",
-                        prog,
-                        LAPIC_TICKS.load(Ordering::Relaxed),
-                        frame.rip,
-                        rel,
-                        CURRENT_TASK.load(Ordering::Relaxed),
-                        SCHED_LOCK.load(Ordering::Relaxed),
-                        SCHED_HOLDER.load(Ordering::Relaxed)
-                    );
-                }
-            }
             TICKS.fetch_add(1, Ordering::Relaxed);
             if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
                 lapic_eoi();
@@ -2855,10 +2821,6 @@ static LAPIC_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
 /// LAPIC timer ticks seen on vector 64 (M03 self-test evidence).
 static LAPIC_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// TEMP-DIAG: mainline phase progress (incremented between
-/// boot phases); the tick handler dumps scheduler state if
-/// it stalls, to identify a frozen mainline task.
-static MAIN_PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// BSP IDT base, published so APs can lidt the same table.
 static IDT_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
 /// Per-AP "reached long mode" handshake flags, indexed by LAPIC id.
@@ -3102,15 +3064,6 @@ static CURRENT_TASK: AtomicU32 = AtomicU32::new(0);
 /// Scheduler critical-section lock (try-lock from the tick handler).
 static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
 
-/// TEMP-DIAG: who holds SCHED_LOCK (task id; u32::MAX = free),
-/// and a bounded-spin dump in scheduler_yield's acquire loop.
-static SCHED_HOLDER: AtomicU32 = AtomicU32::new(u32::MAX);
-
-fn sched_unlock() {
-    SCHED_HOLDER.store(u32::MAX, Ordering::Relaxed);
-    SCHED_LOCK.store(false, Ordering::Release);
-}
-
 fn task_stack_top(id: usize) -> u64 {
     let capped = id.min(MAX_TASKS - 1);
     let base = core::ptr::addr_of!(TASK_STACKS[capped].0) as u64;
@@ -3270,38 +3223,6 @@ fn switch_context(old_id: usize, new_id: usize) {
 /// resuming handler to release it later. No tick can land between
 /// release and switch — interrupts are off in these paths.
 fn scheduler_on_tick() {
-    // TEMP-DIAG stall detector: if the mainline has not
-    // advanced a phase for >600 ticks, dump the scheduler
-    // state once so the frozen task/state is visible.
-    {
-        static LAST_PROG: AtomicU64 = AtomicU64::new(0);
-        static LAST_TICK: AtomicU64 = AtomicU64::new(0);
-        static DUMPED: AtomicBool = AtomicBool::new(false);
-        let prog = MAIN_PROGRESS.load(Ordering::Relaxed);
-        let now = LAPIC_TICKS.load(Ordering::Relaxed);
-        if prog != LAST_PROG.load(Ordering::Relaxed) {
-            LAST_PROG.store(prog, Ordering::Relaxed);
-            LAST_TICK.store(now, Ordering::Relaxed);
-            DUMPED.store(false, Ordering::Relaxed);
-        } else if now.wrapping_sub(LAST_TICK.load(Ordering::Relaxed)) > 600
-            && !DUMPED.swap(true, Ordering::Relaxed)
-        {
-            let cur = CURRENT_TASK.load(Ordering::Relaxed);
-            let mut states = [0u8; 9];
-            for (i, st) in states.iter_mut().enumerate() {
-                *st = TASKS[i].state.load(Ordering::Relaxed);
-            }
-            let mut serial = SerialPort;
-            let _ = writeln!(
-                serial,
-                "STALL cur={} prog={} lock={} states={:?}",
-                cur,
-                prog,
-                SCHED_LOCK.load(Ordering::Relaxed),
-                states
-            );
-        }
-    }
     if SCHED_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -3309,11 +3230,10 @@ fn scheduler_on_tick() {
         return;
     }
     let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
-    SCHED_HOLDER.store(cur as u32, Ordering::Relaxed);
     TASKS[cur].ticks.fetch_add(1, Ordering::Relaxed);
     let slice = TASKS[cur].slice.fetch_add(1, Ordering::Relaxed) + 1;
     if slice < QUANTUM_TICKS {
-        sched_unlock();
+        SCHED_LOCK.store(false, Ordering::Release);
         return;
     }
     TASKS[cur].slice.store(0, Ordering::Relaxed);
@@ -3325,7 +3245,7 @@ fn scheduler_on_tick() {
             TASKS[nxt].slice.store(0, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             activate_task(nxt as u32);
-            sched_unlock();
+            SCHED_LOCK.store(false, Ordering::Release);
             switch_context(cur, nxt);
             // Resumed in this task's context after being switched back.
         }
@@ -3338,33 +3258,16 @@ fn scheduler_on_tick() {
 /// returns to ordinary code.
 fn scheduler_yield() {
     disable_interrupts();
+    while SCHED_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
     {
-        // TEMP-DIAG: report a stuck scheduler lock instead of
-        // spinning silently with interrupts off.
-        static LOCK_DUMPED: AtomicBool = AtomicBool::new(false);
-        let mut spins: u64 = 0;
-        while SCHED_LOCK
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-            spins += 1;
-            if spins == 20_000_000 && !LOCK_DUMPED.swap(true, Ordering::Relaxed) {
-                let holder = SCHED_HOLDER.load(Ordering::Relaxed);
-                let mut serial = SerialPort;
-                let _ = writeln!(
-                    serial,
-                    "LOCKSPIN holder={} cur={}",
-                    holder,
-                    CURRENT_TASK.load(Ordering::Relaxed)
-                );
-            }
-        }
+        core::hint::spin_loop();
     }
     let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
     match pick_next(cur) {
         None => {
-            sched_unlock();
+            SCHED_LOCK.store(false, Ordering::Release);
             enable_interrupts();
         }
         Some(nxt) => {
@@ -3374,7 +3277,7 @@ fn scheduler_yield() {
             TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             activate_task(nxt as u32);
-            sched_unlock();
+            SCHED_LOCK.store(false, Ordering::Release);
             switch_context(cur, nxt);
             enable_interrupts();
         }
@@ -4471,13 +4374,10 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         isolation_ok
     );
 
-    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let networking_ok = network_phase(&mut serial);
 
-    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let graphics_ok = graphics_phase(&mut serial, gop_info, storage_vfs.as_mut());
 
-    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let windows_ok = window_phase(&mut serial, gop_info);
 
     let (
@@ -4490,10 +4390,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         config_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
-    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let audio_ok = audio_phase(&mut serial);
 
-    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let power_ok = power_phase(&mut serial);
 
     // M18: full-system integration -- aggregated report plus a
@@ -7036,16 +6934,8 @@ fn power_phase(serial: &mut SerialPort) -> bool {
     }
 
     // PCI hardware inventory.
-    let _ = writeln!(serial, "M16: pci scan start");
-    // The full-bus scan issues tens of thousands of CF8/CFC
-    // port pairs from a bare-metal loop; run it with
-    // interrupts off so a timer preemption cannot land
-    // between a CF8 write and its CFC read (or strand the
-    // scan loop inside a context switch).
     let cfg = PciCf8;
-    disable_interrupts();
     let pci_functions = count_pci_functions(&cfg);
-    enable_interrupts();
 
     let verified =
         rsdp_ok && facp_ok && s5_types.is_some() && ACPI_PM1A_CNT.load(Ordering::Relaxed) != 0;
