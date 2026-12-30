@@ -14,7 +14,8 @@
 //!    INIT/SIPI (trampoline at physical 0x8000). Then the M04 scheduler
 //!    preempts between bootstrap and worker tasks on LAPIC ticks.
 //!    Ring-3 tasks enter via SYSCALL; IPC mailboxes connect tasks (M05).
-//! 6. Self-tests: `int3` proves the IDT exception path (handler resumes);
+//!    Heap arena is carved from UEFI conventional memory (M06).
+//! 6. Self-tests: heap allocation (M06); `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
 //! 7. Emit the boot-success marker on serial and halt.
 
@@ -24,19 +25,25 @@
 // fields these milestones do not read yet.
 #![allow(dead_code)]
 
+use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel,
-    parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors,
-    syscall_star_msr, tss_descriptor_pair, TablePointer, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
-    BOOT_OK_MARKER, IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
-    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    brand_string, find_usable_region, huge_1gib_entry, make_idt_entry, memory_map_summary,
+    pack_pixel, parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors,
+    syscall_star_msr, tss_descriptor_pair, HeapArena, HeapStats, TablePointer, AP_TRAMPOLINE_ADDR,
+    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_USER,
+    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
+
+extern crate alloc;
+
+use alloc::{boxed::Box, string::String, vec::Vec};
 
 mod stubs;
 use stubs::superos_stub_address;
@@ -682,6 +689,282 @@ unsafe fn enable_identity_paging() {
         cr0 |= (1 << 31) | (1 << 16); // PG | WP (PE stays set)
         asm!("mov cr0, {src}", src = in(reg) cr0, options(nomem, nostack, preserves_flags));
     }
+}
+
+// ---------------------------------------------------------------------
+// Kernel heap (M06) — global allocator over a UEFI-memory arena
+// ---------------------------------------------------------------------
+
+/// Heap arena size carved from conventional memory at boot.
+const HEAP_SIZE: u64 = 1024 * 1024;
+/// The arena must sit at or above 16 MiB: clear of the AP
+/// trampoline (0x8000), low firmware structures, and the M05
+/// user-program page (0x400000).
+const HEAP_MIN_BASE: u64 = 0x100_0000;
+/// The arena must end inside the identity-mapped 0..4 GiB window.
+const HEAP_MAX_END: u64 = 0x1_0000_0000;
+
+/// `#[global_allocator]` for the kernel: a spin-locked wrapper
+/// around the pure `HeapArena` metadata allocator (see lib.rs).
+/// Lock contention between tasks resolves by timer preemption
+/// (allocations never spin with interrupts off in task context);
+/// nothing allocates from interrupt handlers.
+struct KernelAllocator {
+    arena: UnsafeCell<HeapArena>,
+    lock: AtomicBool,
+    ready: AtomicBool,
+}
+
+// SAFETY: the UnsafeCell is only accessed under `lock`, and the
+// lock/ready flags are atomic.
+unsafe impl Sync for KernelAllocator {}
+
+impl KernelAllocator {
+    const fn new() -> Self {
+        Self {
+            arena: UnsafeCell::new(HeapArena::new()),
+            lock: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    fn acquire(&self) {
+        while self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn release(&self) {
+        self.lock.store(false, Ordering::Release);
+    }
+
+    /// Claim `[base, base + size)` as the arena and zero it, so
+    /// firmware leftovers from previous use never leak into
+    /// kernel allocations.
+    ///
+    /// # Safety
+    /// `base..base+size` must be exclusively kernel-owned RAM
+    /// (from an `EFIConventionalMemory` descriptor, post
+    /// `ExitBootServices`), identity-mapped and writable, and
+    /// must not overlap any live kernel/firmware structure.
+    /// Called once, single-threaded, at boot.
+    unsafe fn init(&self, base: u64, size: u64) -> bool {
+        self.acquire();
+        // SAFETY: `lock` is held; init only writes metadata.
+        let ok = unsafe { &mut *self.arena.get() }.init(base, size);
+        if ok {
+            // SAFETY: per the caller contract above.
+            unsafe { core::ptr::write_bytes(base as *mut u8, 0, size as usize) };
+            self.ready.store(true, Ordering::Release);
+        }
+        self.release();
+        ok
+    }
+
+    fn alloc_addr(&self, size: u64, align: u64) -> Option<u64> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.acquire();
+        // SAFETY: `lock` is held, so this is the only accessor.
+        let result = unsafe { &mut *self.arena.get() }.alloc(size, align);
+        self.release();
+        result
+    }
+
+    fn free_addr(&self, addr: u64) -> bool {
+        if !self.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        self.acquire();
+        // SAFETY: `lock` is held, so this is the only accessor.
+        let freed = unsafe { &mut *self.arena.get() }.free(addr);
+        self.release();
+        freed
+    }
+
+    fn stats(&self) -> HeapStats {
+        self.acquire();
+        // SAFETY: `lock` is held, so this is the only accessor.
+        let stats = unsafe { &*self.arena.get() }.stats();
+        self.release();
+        stats
+    }
+}
+
+#[global_allocator]
+static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator::new();
+
+// SAFETY: `alloc` returns the arena payload for `layout`
+// (zeroed, or null on failure) and `dealloc` only releases
+// pointers `alloc` produced, per the GlobalAlloc contract.
+// Zeroing on alloc and on free is deliberate hardening: stale
+// heap contents never leak into a new allocation, and freed
+// payloads do not retain secrets.
+unsafe impl GlobalAlloc for KernelAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 {
+            return core::ptr::without_provenance_mut(layout.align());
+        }
+        let Some(addr) = self.alloc_addr(layout.size() as u64, layout.align() as u64) else {
+            return core::ptr::null_mut();
+        };
+        let ptr = addr as *mut u8;
+        // SAFETY: `addr` is a fresh arena payload of layout.size().
+        unsafe { core::ptr::write_bytes(ptr, 0, layout.size()) };
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() || layout.size() == 0 {
+            return;
+        }
+        // SAFETY: `ptr` came from `alloc` with this layout.
+        unsafe { core::ptr::write_bytes(ptr, 0, layout.size()) };
+        let _ = self.free_addr(ptr as u64);
+    }
+}
+
+/// Carve the heap arena out of the firmware memory-map snapshot
+/// and install it as the global allocator. The snapshot was
+/// taken before `ExitBootServices`; `EFIConventionalMemory` in
+/// it stays free afterwards, which makes the choice
+/// conservative (post-EBS `BootServices*` memory could be
+/// reclaimed later by a physical frame allocator).
+fn init_kernel_heap(
+    serial: &mut SerialPort,
+    map_ptr: *const u8,
+    map_len: usize,
+    map_desc_size: usize,
+) -> bool {
+    if map_ptr.is_null() || map_len == 0 {
+        let _ = writeln!(serial, "M06: heap unavailable (no firmware memory map)");
+        return false;
+    }
+    // SAFETY: `map_ptr`/`map_len` describe the live MEM_MAP static
+    // buffer filled by fetch_memory_map earlier in boot.
+    let map = unsafe { core::slice::from_raw_parts(map_ptr, map_len) };
+    let Some((base, size)) =
+        find_usable_region(map, map_desc_size, HEAP_MIN_BASE, HEAP_SIZE, HEAP_MAX_END)
+    else {
+        let _ = writeln!(
+            serial,
+            "M06: heap unavailable (no suitable conventional region)"
+        );
+        return false;
+    };
+    // SAFETY: the region is conventional (free) RAM from the
+    // firmware map, at/above 16 MiB and below 4 GiB, inside one
+    // descriptor — it cannot overlap the kernel image, page
+    // tables, GOP framebuffer, trampoline (0x8000) or the user
+    // program page (0x400000), none of which are conventional.
+    let ok = unsafe { KERNEL_ALLOCATOR.init(base, size) };
+    if ok {
+        let _ = writeln!(
+            serial,
+            "M06: heap arena at {:#x} ({} KiB) carved from UEFI conventional memory",
+            base,
+            size / 1024
+        );
+    } else {
+        let _ = writeln!(serial, "M06: heap unavailable (arena init failed)");
+    }
+    ok
+}
+
+/// Boot-time allocator exercise: aligned raw allocations, the
+/// `alloc` crate containers (Box/Vec/String through the global
+/// allocator), the double-free guard, slot reuse, and stats.
+/// Returns a heap-allocated string kept alive by the caller for
+/// the rest of boot, so later evidence can prove the allocator
+/// survived scheduler and syscall activity.
+fn heap_self_test(serial: &mut SerialPort) -> String {
+    let mut ok = true;
+    let mut retained = String::new();
+
+    let raw1 = KERNEL_ALLOCATOR.alloc_addr(128, 64);
+    match raw1 {
+        Some(addr) if addr % 64 == 0 => {
+            // SAFETY: fresh 128-byte arena payload.
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0xC3, 128) };
+            // SAFETY: same payload, first/last byte just written.
+            let first = unsafe { core::ptr::read(addr as *const u8) };
+            let last = unsafe { core::ptr::read((addr as *const u8).add(127)) };
+            ok &= first == 0xC3 && last == 0xC3;
+        }
+        _ => ok = false,
+    }
+
+    let raw2 = KERNEL_ALLOCATOR.alloc_addr(4096, 4096);
+    match raw2 {
+        Some(addr) if addr % 4096 == 0 => {
+            // SAFETY: fresh 4096-byte arena payload.
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0x5A, 4096) };
+        }
+        _ => ok = false,
+    }
+
+    {
+        let boxed = Box::new([0xA5u8; 64]);
+        ok &= boxed[0] == 0xA5 && boxed[63] == 0xA5;
+        let mut numbers: Vec<u32> = Vec::new();
+        for i in 0..100 {
+            numbers.push(i);
+        }
+        ok &= numbers.iter().sum::<u32>() == 4950;
+        let mut text = String::with_capacity(32);
+        text.push_str("SuperOS");
+        ok &= text.as_str() == "SuperOS";
+    } // Box/Vec/String all freed here through the global allocator.
+
+    retained.push_str("SuperOS heap retained");
+    ok &= retained.as_str() == "SuperOS heap retained";
+
+    // Double-free guard: first free succeeds, second is a counted
+    // no-op (exercised on the metadata allocator directly).
+    if let Some(addr) = raw1 {
+        ok &= KERNEL_ALLOCATOR.free_addr(addr);
+        ok &= !KERNEL_ALLOCATOR.free_addr(addr);
+    } else {
+        ok = false;
+    }
+
+    // Freed slots are reusable.
+    let reuse = KERNEL_ALLOCATOR.alloc_addr(128, 64);
+    ok &= reuse.is_some_and(|addr| addr % 64 == 0);
+    if let Some(addr) = raw2 {
+        ok &= KERNEL_ALLOCATOR.free_addr(addr);
+    }
+    if let Some(addr) = reuse {
+        ok &= KERNEL_ALLOCATOR.free_addr(addr);
+    }
+
+    let st = KERNEL_ALLOCATOR.stats();
+    ok &= st.live_allocations == 1; // only `retained` remains
+    ok &= st.invalid_frees >= 1;
+    ok &= st.capacity == HEAP_SIZE;
+    let _ = writeln!(
+        serial,
+        "M06: heap self-test ok={} (raw aligned allocs, Box/Vec/String, double-free guard, reuse)",
+        ok
+    );
+    let _ = writeln!(
+        serial,
+        "M06: heap stats capacity={} KiB used={} KiB free={} KiB largest_free={} KiB live={} peak_live={} B blocks={} invalid_frees={}",
+        st.capacity / 1024,
+        st.used_bytes / 1024,
+        st.free_bytes / 1024,
+        st.largest_free_block / 1024,
+        st.live_allocations,
+        st.peak_live_bytes,
+        st.blocks,
+        st.invalid_frees
+    );
+    retained
 }
 
 // ---------------------------------------------------------------------
@@ -1724,7 +2007,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.5.0 (M05 Syscalls and IPC) starting on x86_64"
+        "SuperOS 0.6.0 (M06 Kernel Heap and Memory Hardening) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -1773,8 +2056,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // Memory map. A static buffer avoids needing a heap this early.
     static mut MEM_MAP: [u8; MEMORY_MAP_CAPACITY] = [0; MEMORY_MAP_CAPACITY];
     let map_ptr = core::ptr::addr_of_mut!(MEM_MAP) as *mut u8;
+    let mut mem_map_len = 0usize;
+    let mut mem_map_desc_size = 0usize;
     match unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) } {
         Some((size, _key, desc_size)) => {
+            mem_map_len = size;
+            mem_map_desc_size = desc_size;
             let bytes = unsafe { core::slice::from_raw_parts(map_ptr, size) };
             let summary = memory_map_summary(bytes, desc_size);
             let _ = writeln!(
@@ -1801,9 +2088,13 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // stale if firmware allocates in between, so re-fetch and retry.
     let mut exited = false;
     for _ in 0..8 {
-        if let Some((_size, key, _desc)) =
+        if let Some((size, key, desc_size)) =
             unsafe { fetch_memory_map(bs, map_ptr, MEMORY_MAP_CAPACITY) }
         {
+            // Keep the snapshot the successful exit used: the map
+            // buffer now holds exactly this fetch's descriptors.
+            mem_map_len = size;
+            mem_map_desc_size = desc_size;
             let status = unsafe { (bs.exit_boot_services)(image_handle, key) };
             if status == EFI_SUCCESS {
                 exited = true;
@@ -1845,6 +2136,17 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
     );
+
+    // ---- M06: carve the heap arena from the memory-map snapshot.
+    // Identity paging is live, so the conventional-memory region
+    // is directly reachable; the MEM_MAP snapshot in the static
+    // buffer is still valid (conventional memory stays free
+    // after ExitBootServices).
+    let heap_ok = init_kernel_heap(&mut serial, map_ptr, mem_map_len, mem_map_desc_size);
+    let mut retained_heap_string = String::new();
+    if heap_ok {
+        retained_heap_string = heap_self_test(&mut serial);
+    }
 
     // ---- M03: CPUID + LAPIC/IOAPIC init + SMP bring-up ----
     // Firmware has exited by now (see the boot-order note at the
@@ -2183,6 +2485,17 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         "M05: syscalls+IPC verified (ring3 write/recv/exit ok={})",
         user_done && received != u64::MAX
     );
+
+    if heap_ok {
+        let heap_stats = KERNEL_ALLOCATOR.stats();
+        let _ = writeln!(
+            serial,
+            "M06: heap retained '{}' ({} bytes, live_allocations={} after scheduler/syscall phases)",
+            retained_heap_string.as_str(),
+            retained_heap_string.len(),
+            heap_stats.live_allocations
+        );
+    }
 
     let _ = writeln!(
         serial,

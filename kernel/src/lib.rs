@@ -41,6 +41,7 @@ const MEMORY_TYPE_CONVENTIONAL: u32 = 7;
 const MIN_DESCRIPTOR_SIZE: usize = 40;
 /// Field offsets inside `EFI_MEMORY_DESCRIPTOR` (version 1).
 const DESC_TYPE_OFFSET: usize = 0;
+const DESC_PHYS_OFFSET: usize = 8;
 const DESC_PAGES_OFFSET: usize = 24;
 
 /// Aggregate view of a UEFI memory map.
@@ -106,6 +107,57 @@ pub fn memory_map_summary(map: &[u8], descriptor_size: usize) -> MemorySummary {
         }
     }
     summary
+}
+
+/// Round `value` up to a multiple of `align` (a power of two),
+/// saturating to `u64::MAX` on overflow so callers' range checks
+/// fail closed instead of wrapping.
+fn align_up_u64(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    value.checked_add(align - 1).unwrap_or(u64::MAX) & !(align - 1)
+}
+
+/// Find the first `size`-byte window inside a single
+/// `EFIConventionalMemory` descriptor that starts at or after
+/// `min_base` (page-aligned up) and ends at or before both the
+/// descriptor end and `max_end`. Returns `(base, size)`.
+/// Conventional memory is the only firmware-reported RAM the
+/// kernel may carve a heap arena from before it owns a physical
+/// frame allocator; the caller additionally bounds the window
+/// away from firmware/kernel structures it knows about.
+pub fn find_usable_region(
+    map: &[u8],
+    descriptor_size: usize,
+    min_base: u64,
+    size: u64,
+    max_end: u64,
+) -> Option<(u64, u64)> {
+    if descriptor_size < MIN_DESCRIPTOR_SIZE || size == 0 {
+        return None;
+    }
+    let entries = map.len() / descriptor_size;
+    for i in 0..entries {
+        let base = i * descriptor_size;
+        if read_u32_le(map, base + DESC_TYPE_OFFSET) != MEMORY_TYPE_CONVENTIONAL {
+            continue;
+        }
+        let region_start = read_u64_le(map, base + DESC_PHYS_OFFSET);
+        let pages = read_u64_le(map, base + DESC_PAGES_OFFSET);
+        let Some(region_end) = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|bytes| region_start.checked_add(bytes))
+        else {
+            continue;
+        };
+        let candidate = align_up_u64(region_start.max(min_base), PAGE_SIZE);
+        let Some(candidate_end) = candidate.checked_add(size) else {
+            continue;
+        };
+        if candidate_end <= region_end && candidate_end <= max_end {
+            return Some((candidate, size));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------
@@ -208,6 +260,282 @@ impl TablePointer {
     /// Pointer for the full 256-entry (16-byte) IDT.
     pub const fn idt(base: u64) -> Self {
         Self::new(base, 256 * 16 - 1)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Kernel heap arena (M06) — external block-table allocator
+// ---------------------------------------------------------------------
+
+/// Every block reserves this many bytes before its payload inside
+/// the arena. Metadata lives in the `HeapArena` table, never in
+/// the arena, so a buffer overflow can corrupt neighbouring
+/// payloads but not allocator bookkeeping (a deliberate hardening
+/// choice over classic in-band free-list headers).
+pub const HEAP_HEADER_SIZE: u64 = 16;
+/// Smallest block the allocator will split off, header included.
+pub const HEAP_MIN_BLOCK: u64 = 32;
+/// Hard bound on simultaneous blocks; splitting past it makes
+/// the allocator consume the whole chosen block instead of
+/// failing, and allocation fails only when no block fits.
+pub const HEAP_MAX_BLOCKS: usize = 1024;
+/// Largest alignment the allocator honours (one 4 KiB page).
+pub const HEAP_MAX_ALIGN: u64 = 4096;
+
+/// Point-in-time heap counters, all in bytes unless noted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeapStats {
+    /// Usable arena capacity after alignment rounding.
+    pub capacity: u64,
+    /// Bytes in used blocks (headers and internal slack included).
+    pub used_bytes: u64,
+    /// Bytes in free blocks (headers included).
+    pub free_bytes: u64,
+    /// Size of the largest single free block, headers included.
+    pub largest_free_block: u64,
+    /// Number of live allocations.
+    pub live_allocations: usize,
+    /// Number of blocks in the table (used + free).
+    pub blocks: usize,
+    /// High-water mark of summed requested sizes.
+    pub peak_live_bytes: u64,
+    /// Rejected double/wild frees since init.
+    pub invalid_frees: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeapBlock {
+    start: u64,
+    size: u64,
+    payload: u64,
+    requested: u64,
+    free: bool,
+}
+
+impl HeapBlock {
+    const EMPTY: Self = Self {
+        start: 0,
+        size: 0,
+        payload: 0,
+        requested: 0,
+        free: true,
+    };
+}
+
+/// Best-fit allocator over one contiguous arena.
+///
+/// Invariants the methods maintain: `blocks[..count]` is sorted
+/// by `start`, partitions `[0, capacity)` with no gaps, and every
+/// block size is a multiple of 16. The allocator deals only in
+/// addresses — it never dereferences the arena — so it is fully
+/// host-testable with dummy base addresses; the kernel-side
+/// wrapper owns the actual memory and zeroes it. `init` with a
+/// page-aligned base (what `find_usable_region` returns) makes
+/// the arena start exactly at `base`.
+#[derive(Debug, Clone, Copy)]
+pub struct HeapArena {
+    start: u64,
+    capacity: u64,
+    blocks: [HeapBlock; HEAP_MAX_BLOCKS],
+    count: usize,
+    live_bytes: u64,
+    peak_live_bytes: u64,
+    invalid_frees: u64,
+    ready: bool,
+}
+
+impl Default for HeapArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeapArena {
+    /// An uninitialised arena; `init` must succeed before use.
+    pub const fn new() -> Self {
+        Self {
+            start: 0,
+            capacity: 0,
+            blocks: [const { HeapBlock::EMPTY }; HEAP_MAX_BLOCKS],
+            count: 0,
+            live_bytes: 0,
+            peak_live_bytes: 0,
+            invalid_frees: 0,
+            ready: false,
+        }
+    }
+
+    /// Claim `[base, base + capacity)` (16-byte aligned inward)
+    /// as one free block. Returns false without touching the
+    /// arena when the usable span is not worth managing.
+    pub fn init(&mut self, base: u64, capacity: u64) -> bool {
+        let Some(raw_end) = base.checked_add(capacity) else {
+            self.ready = false;
+            return false;
+        };
+        let start = align_up_u64(base, 16);
+        let end = raw_end & !0xF;
+        if end <= start || end - start < HEAP_MIN_BLOCK + HEAP_HEADER_SIZE {
+            self.ready = false;
+            return false;
+        }
+        self.start = start;
+        self.capacity = end - start;
+        self.blocks = [const { HeapBlock::EMPTY }; HEAP_MAX_BLOCKS];
+        self.blocks[0] = HeapBlock {
+            start: 0,
+            size: self.capacity,
+            payload: HEAP_HEADER_SIZE,
+            requested: 0,
+            free: true,
+        };
+        self.count = 1;
+        self.live_bytes = 0;
+        self.peak_live_bytes = 0;
+        self.invalid_frees = 0;
+        self.ready = true;
+        true
+    }
+
+    /// Whether `init` has succeeded.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Aligned arena start actually in use.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Usable arena capacity in bytes.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Allocate `size` bytes with the given alignment, returning
+    /// the absolute payload address. Best-fit: the free block
+    /// leaving the smallest remainder wins (ties go to the
+    /// lowest address), which keeps large holes intact. Returns
+    /// `None` for zero/oversized requests, non-power-of-two or
+    /// over-limit alignments, and when nothing fits. A failed
+    /// allocation never mutates the arena.
+    pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        if !self.ready
+            || size == 0
+            || size > self.capacity
+            || !align.is_power_of_two()
+            || align > HEAP_MAX_ALIGN
+        {
+            return None;
+        }
+        let mut best: Option<(usize, u64, u64, u64)> = None; // (idx, payload, total, remainder)
+        for i in 0..self.count {
+            let block = self.blocks[i];
+            if !block.free {
+                continue;
+            }
+            let payload = align_up_u64(block.start + HEAP_HEADER_SIZE, align);
+            let Some(need_end) = payload.checked_add(size) else {
+                continue;
+            };
+            if need_end > block.start + block.size {
+                continue;
+            }
+            let total = align_up_u64(need_end - block.start, 16);
+            let remainder = block.size - total;
+            if best.is_none_or(|(_, _, _, best_remainder)| remainder < best_remainder) {
+                best = Some((i, payload, total, remainder));
+            }
+        }
+        let (idx, payload, total, remainder) = best?;
+        let block_start = self.blocks[idx].start;
+        if remainder >= HEAP_MIN_BLOCK && self.count < HEAP_MAX_BLOCKS {
+            self.blocks.copy_within(idx + 1..self.count, idx + 2);
+            self.blocks[idx + 1] = HeapBlock {
+                start: block_start + total,
+                size: remainder,
+                payload: block_start + total + HEAP_HEADER_SIZE,
+                requested: 0,
+                free: true,
+            };
+            self.count += 1;
+            self.blocks[idx].size = total;
+        }
+        self.blocks[idx].payload = payload;
+        self.blocks[idx].requested = size;
+        self.blocks[idx].free = false;
+        self.live_bytes += size;
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        Some(self.start + payload)
+    }
+
+    /// Free the allocation whose payload is exactly `addr`,
+    /// coalescing with free neighbours on both sides. Returns
+    /// false (and counts an invalid free) for wild pointers,
+    /// interior pointers and double frees — a second free is a
+    /// no-op, never a metadata corruption.
+    pub fn free(&mut self, addr: u64) -> bool {
+        if !self.ready || addr < self.start {
+            return false;
+        }
+        let offset = addr - self.start;
+        let Some(idx) =
+            (0..self.count).find(|&i| !self.blocks[i].free && self.blocks[i].payload == offset)
+        else {
+            self.invalid_frees += 1;
+            return false;
+        };
+        self.blocks[idx].free = true;
+        self.live_bytes = self.live_bytes.saturating_sub(self.blocks[idx].requested);
+        self.blocks[idx].requested = 0;
+        // Coalesce with following free blocks first...
+        let i = idx;
+        while i + 1 < self.count && self.blocks[i + 1].free {
+            self.blocks[i].size += self.blocks[i + 1].size;
+            self.remove_block(i + 1);
+        }
+        // ...then merge into a free predecessor, if any.
+        if i > 0 && self.blocks[i - 1].free {
+            self.blocks[i - 1].size += self.blocks[i].size;
+            self.remove_block(i);
+        }
+        true
+    }
+
+    fn remove_block(&mut self, idx: usize) {
+        debug_assert!(idx < self.count);
+        self.blocks.copy_within(idx + 1..self.count, idx);
+        self.count -= 1;
+        self.blocks[self.count] = HeapBlock::EMPTY;
+    }
+
+    /// Snapshot of the counters. An uninitialised arena reports
+    /// all zeroes.
+    pub fn stats(&self) -> HeapStats {
+        let mut stats = HeapStats {
+            capacity: if self.ready { self.capacity } else { 0 },
+            peak_live_bytes: self.peak_live_bytes,
+            invalid_frees: self.invalid_frees,
+            blocks: if self.ready { self.count } else { 0 },
+            ..HeapStats::default()
+        };
+        if !self.ready {
+            return HeapStats {
+                peak_live_bytes: self.peak_live_bytes,
+                invalid_frees: self.invalid_frees,
+                ..HeapStats::default()
+            };
+        }
+        for block in &self.blocks[..self.count] {
+            if block.free {
+                stats.free_bytes += block.size;
+                stats.largest_free_block = stats.largest_free_block.max(block.size);
+            } else {
+                stats.used_bytes += block.size;
+                stats.live_allocations += 1;
+            }
+        }
+        stats
     }
 }
 
@@ -330,6 +658,14 @@ mod tests {
     fn descriptor(ty: u32, pages: u64) -> [u8; 40] {
         let mut d = [0u8; 40];
         d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d
+    }
+
+    fn descriptor_full(ty: u32, phys: u64, pages: u64) -> [u8; 48] {
+        let mut d = [0u8; 48];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
         d[24..32].copy_from_slice(&pages.to_le_bytes());
         d
     }
@@ -558,5 +894,195 @@ mod tests {
         assert_eq!(KERNEL_GDT.len(), 7);
         assert_eq!(KERNEL_GDT[5], 0);
         assert_eq!(KERNEL_GDT[6], 0);
+    }
+    #[test]
+    fn find_usable_region_skips_low_and_nonconventional() {
+        let mut map = [0u8; 48 * 3];
+        // Huge loader-data region: wrong type, must be skipped.
+        map[0..48].copy_from_slice(&descriptor_full(3, 0x10_0000, 0x1_0000));
+        // Conventional but only 2 MiB starting at 1 MiB: a 1 MiB
+        // window at >= 16 MiB does not fit inside it.
+        map[48..96].copy_from_slice(&descriptor_full(7, 0x10_0000, 0x200));
+        // The winner: conventional, 16 MiB at 64 MiB.
+        map[96..144].copy_from_slice(&descriptor_full(7, 0x400_0000, 0x1000));
+        assert_eq!(
+            find_usable_region(&map, 48, 0x100_0000, 0x10_0000, 0x1_0000_0000),
+            Some((0x400_0000, 0x10_0000))
+        );
+    }
+
+    #[test]
+    fn find_usable_region_aligns_up_inside_big_region() {
+        let mut map = [0u8; 48];
+        map[..48].copy_from_slice(&descriptor_full(7, 0x10_0000, 0x1_0000));
+        assert_eq!(
+            find_usable_region(&map, 48, 0x100_0000, 0x10_0000, 0x1_0000_0000),
+            Some((0x100_0000, 0x10_0000))
+        );
+    }
+
+    #[test]
+    fn find_usable_region_respects_max_end_and_bad_inputs() {
+        let mut map = [0u8; 48];
+        map[..48].copy_from_slice(&descriptor_full(7, 0x100_0000, 0x1000));
+        // Window would end 512 KiB past max_end.
+        assert_eq!(
+            find_usable_region(&map, 48, 0x100_0000, 0x10_0000, 0x100_0000 + 0x8_0000),
+            None
+        );
+        assert_eq!(find_usable_region(&map, 32, 0, 4096, u64::MAX), None);
+        assert_eq!(find_usable_region(&map, 48, 0, 0, u64::MAX), None);
+        assert_eq!(find_usable_region(&[], 48, 0, 4096, u64::MAX), None);
+    }
+
+    fn heap_partition_ok(h: &HeapArena) -> bool {
+        if !h.is_ready() {
+            return h.capacity == 0;
+        }
+        let mut off = 0u64;
+        for b in &h.blocks[..h.count] {
+            if b.start != off || b.size == 0 || b.size % 16 != 0 {
+                return false;
+            }
+            off += b.size;
+        }
+        off == h.capacity
+    }
+
+    #[test]
+    fn heap_init_aligns_inward_and_rejects_tiny() {
+        let mut h = HeapArena::new();
+        assert!(!h.is_ready());
+        assert_eq!(h.alloc(16, 16), None);
+        assert_eq!(h.stats().capacity, 0);
+        assert!(!h.init(0x10_0000, 16));
+        assert!(!h.is_ready());
+        assert!(h.init(0x1003, 64 * 1024));
+        assert_eq!(h.start(), 0x1010);
+        assert_eq!(h.alloc(24, 8), Some(0x1020));
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_alloc_alignment_and_nonoverlap() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x10_0000, 1024 * 1024));
+        let a = h.alloc(100, 16).unwrap();
+        let b = h.alloc(37, 64).unwrap();
+        let c = h.alloc(128, 4096).unwrap();
+        assert_eq!(a % 16, 0);
+        assert_eq!(b % 64, 0);
+        assert_eq!(c % 4096, 0);
+        let spans = [(a, 100), (b, 37), (c, 128)];
+        for i in 0..spans.len() {
+            for j in i + 1..spans.len() {
+                let (s1, n1) = spans[i];
+                let (s2, n2) = spans[j];
+                assert!(s1 + n1 <= s2 || s2 + n2 <= s1, "overlap {spans:?}");
+            }
+        }
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_free_reuses_best_fit_hole() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x20_0000, 256 * 1024));
+        let x = h.alloc(8192, 16).unwrap();
+        let _sep1 = h.alloc(16, 16).unwrap();
+        let y = h.alloc(1024, 16).unwrap();
+        let _sep2 = h.alloc(16, 16).unwrap();
+        let _z = h.alloc(4096, 16).unwrap();
+        assert!(h.free(x));
+        assert!(h.free(y));
+        // The 1024-byte hole fits 512 with far less remainder
+        // than the 8192-byte hole, so best-fit must pick y.
+        assert_eq!(h.alloc(512, 16), Some(y));
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_coalesces_back_to_whole_arena() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x30_0000, 64 * 1024));
+        let a = h.alloc(1000, 16).unwrap();
+        let b = h.alloc(2000, 16).unwrap();
+        let c = h.alloc(3000, 16).unwrap();
+        assert!(h.free(b));
+        assert!(heap_partition_ok(&h));
+        assert!(h.free(a));
+        assert!(h.free(c));
+        let st = h.stats();
+        assert_eq!(st.blocks, 1);
+        assert_eq!(st.free_bytes, st.capacity);
+        assert_eq!(st.largest_free_block, st.capacity);
+        assert_eq!(st.live_allocations, 0);
+        let whole = h.alloc(st.capacity - 16, 16).unwrap();
+        assert!(h.free(whole));
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_double_and_wild_free_rejected() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x40_0000, 64 * 1024));
+        let a = h.alloc(128, 16).unwrap();
+        assert!(h.free(a));
+        assert!(!h.free(a)); // double free: counted, harmless
+        assert!(!h.free(h.start() + 8)); // interior/wild pointer
+        assert!(!h.free(0));
+        assert_eq!(h.stats().invalid_frees, 2);
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_rejects_bad_requests_without_mutating() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x50_0000, 64 * 1024));
+        let before = h.stats();
+        assert_eq!(h.alloc(0, 16), None);
+        assert_eq!(h.alloc(64, 3), None); // not a power of two
+        assert_eq!(h.alloc(64, 8192), None); // past HEAP_MAX_ALIGN
+        assert_eq!(h.alloc(h.capacity() + 1, 16), None);
+        assert_eq!(h.alloc(h.capacity(), 16), None); // header needs room
+        assert_eq!(h.stats(), before);
+    }
+
+    #[test]
+    fn heap_peak_and_stats_track_lifetime() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x60_0000, 64 * 1024));
+        let a = h.alloc(100, 16).unwrap();
+        let _b = h.alloc(200, 16).unwrap();
+        let st = h.stats();
+        assert_eq!(st.live_allocations, 2);
+        assert_eq!(st.peak_live_bytes, 300);
+        assert_eq!(st.used_bytes + st.free_bytes, st.capacity);
+        assert!(h.free(a));
+        let st = h.stats();
+        assert_eq!(st.live_allocations, 1);
+        assert_eq!(st.peak_live_bytes, 300); // high-water mark sticks
+        assert!(heap_partition_ok(&h));
+    }
+
+    #[test]
+    fn heap_many_small_allocations_then_free_all() {
+        let mut h = HeapArena::new();
+        assert!(h.init(0x70_0000, 1024 * 1024));
+        let mut ptrs = [0u64; 512];
+        let mut prev = 0u64;
+        for slot in ptrs.iter_mut() {
+            let p = h.alloc(16, 16).unwrap();
+            assert!(p > prev);
+            prev = p;
+            *slot = p;
+        }
+        for &p in ptrs.iter().rev() {
+            assert!(h.free(p));
+        }
+        let st = h.stats();
+        assert_eq!(st.live_allocations, 0);
+        assert_eq!(st.blocks, 1);
+        assert!(heap_partition_ok(&h));
     }
 }
