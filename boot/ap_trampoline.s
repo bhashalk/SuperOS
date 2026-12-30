@@ -37,7 +37,7 @@ gdtr16:
 gdt:
     .quad 0x0000000000000000     # null
     .quad 0x00cf9a000000ffff     # 32-bit code: P, DPL0, exec/read, G+D/B
-    .quad 0x00cf9200000000ffff   # data:        P, DPL0, read/write, G+D/B
+    .quad 0x00cf92000000ffff   # data:        P, DPL0, read/write, G+D/B
     .quad 0x00af9a000000ffff     # 64-bit code: P, DPL0, exec/read, G+L
 gdt_end:
 
