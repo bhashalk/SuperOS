@@ -4192,15 +4192,22 @@ impl E1000 {
             self.tx_frames.max(u64::from(self.tx_diag))
         );
         let ring = rx_ring();
-        for i in 0..4 {
+        for i in 0..8 {
             let status =
                 unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].status)) };
             let len =
                 unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].length)) };
+            let err =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].errors)) };
+            let addr = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[i].addr)) };
             let _ = writeln!(
                 serial,
-                "M10: e1000 dump[{tag}] rxdesc{i} status=0x{status:04x} len={len}"
+                "M10: e1000 dump[{tag}] rxdesc{i} status=0x{status:04x} len={len} err=0x{err:04x} addr=0x{addr:x}"
             );
+        }
+        for i in 0..2 {
+            let b = &ring.bufs[i];
+            let _ = writeln!(serial, "M10: e1000 dump[{tag}] rxbuf{i} {:02x?}", &b[0..24]);
         }
         let txring = tx_ring();
         for i in 0..2 {
@@ -4210,6 +4217,8 @@ impl E1000 {
                 serial,
                 "M10: e1000 dump[{tag}] txdesc{i} status=0x{status:02x}"
             );
+            let b = &txring.bufs[i];
+            let _ = writeln!(serial, "M10: e1000 dump[{tag}] txbuf{i} {:02x?}", &b[0..24]);
         }
     }
 
