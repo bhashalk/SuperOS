@@ -5825,7 +5825,12 @@ const AC97_PO_SR: u16 = 0x16;
 const AC97_PO_PICB: u16 = 0x18;
 const AC97_PO_CR: u16 = 0x1B;
 const AC97_SR_BCIS: u16 = 0x0008;
-const AC97_CR_RPBM: u8 = 0x02; // run/pause bus master
+// CR bits: IOCE(4) interrupt on BCIS, FEIE(3), LVBIE(2),
+const AC97_CR_IOCE: u8 = 0x10;
+// RR(1) reset, RPBM(0) run/pause bus master. (RPBM is bit 0 —
+// writing bit 1 instead triggers a register reset, which reads
+// back as CR=0.)
+const AC97_CR_RPBM: u8 = 0x01; // run/pause bus master
 
 static mut AC97_BUF_A: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
 static mut AC97_BUF_B: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
@@ -5947,7 +5952,7 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
 
     // Start the PO engine: clear status bits (write-1-to-clear),
     // point BDBAR at the BDL, set LVI=1 (final descriptor), then
-    // set RPBM in CR — that bit fetches the first descriptor,
+    // set RPBM (bit 0) in CR — that bit fetches the first descriptor,
     // clears DCH, and activates the voice.
     unsafe {
         outw(nabm + AC97_PO_SR, (1 << 4) | (1 << 3) | (1 << 2)); // FIFOE/BCIS/LVBCI clear
@@ -5957,7 +5962,7 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     let bdbar_rb = unsafe { inl(nabm + AC97_PO_BDBAR) };
     let lvi_rb = unsafe { inb(nabm + AC97_PO_LVI) };
     unsafe {
-        outb(nabm + AC97_PO_CR, AC97_CR_RPBM | 8); // RPBM + IOCE for BCIS
+        outb(nabm + AC97_PO_CR, AC97_CR_RPBM | AC97_CR_IOCE); // + IOCE for BCIS
     }
     let (sr0, civ0, picb0, cr0, piv0) = unsafe {
         (
