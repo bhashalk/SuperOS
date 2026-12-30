@@ -5948,38 +5948,55 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     // Start the PO engine: clear status bits (write-1-to-clear),
     // point BDBAR at the BDL, set LVI=1 (final descriptor), then
     // set RPBM in CR — that bit fetches the first descriptor,
-    // clears DCH, and activates the voice. Completion surfaces
-    // as BCIS after each IOC descriptor and LVBCI+DCH at the end.
+    // clears DCH, and activates the voice.
     unsafe {
         outw(nabm + AC97_PO_SR, (1 << 4) | (1 << 3) | (1 << 2)); // FIFOE/BCIS/LVBCI clear
         outl(nabm + AC97_PO_BDBAR, bdl_addr as u32);
         outb(nabm + AC97_PO_LVI, 1);
+    }
+    let bdbar_rb = unsafe { inl(nabm + AC97_PO_BDBAR) };
+    let lvi_rb = unsafe { inb(nabm + AC97_PO_LVI) };
+    unsafe {
         outb(nabm + AC97_PO_CR, AC97_CR_RPBM | 8); // RPBM + IOCE for BCIS
     }
-    let (sr0, civ0, picb0) = unsafe {
+    let (sr0, civ0, picb0, cr0, piv0) = unsafe {
         (
             inw(nabm + AC97_PO_SR),
             inb(nabm + AC97_PO_CIV),
             inw(nabm + AC97_PO_PICB),
+            inb(nabm + AC97_PO_CR),
+            inb(nabm + AC97_PO_PICB + 2),
         )
     };
+    let _ = writeln!(
+        serial,
+        "M15: ac97 bdbar={:#010x} lvi_rb={} cr={:#04x} sr0={:#06x} civ0={} picb0={} piv0={}",
+        bdbar_rb, lvi_rb, cr0, sr0, civ0, picb0, piv0
+    );
     let mut eof_ok = false;
+    let mut lvbci_ok = false;
     for k in 0..8 {
         if wait_poll(50, || unsafe { inw(nabm + AC97_PO_SR) } & AC97_SR_BCIS != 0) {
             eof_ok = true;
             break;
         }
-        let (srx, civx, picbx) = unsafe {
+        if wait_poll(1, || unsafe { inw(nabm + AC97_PO_SR) } & 0x0004 != 0) {
+            lvbci_ok = true;
+            eof_ok = true;
+            break;
+        }
+        let (srx, civx, picbx, crx) = unsafe {
             (
                 inw(nabm + AC97_PO_SR),
                 inb(nabm + AC97_PO_CIV),
                 inw(nabm + AC97_PO_PICB),
+                inb(nabm + AC97_PO_CR),
             )
         };
         let _ = writeln!(
             serial,
-            "M15: ac97 running poll={} sr={:#06x} civ={} picb={}",
-            k, srx, civx, picbx
+            "M15: ac97 running poll={} sr={:#06x} civ={} picb={} cr={:#04x}",
+            k, srx, civx, picbx, crx
         );
     }
     let sr_after = unsafe { inw(nabm + AC97_PO_SR) };
@@ -5988,8 +6005,8 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     }
     let _ = writeln!(
         serial,
-        "M15: ac97 start sr0={:#06x} civ0={} picb0={} eof={} sr_end={:#06x}",
-        sr0, civ0, picb0, eof_ok, sr_after
+        "M15: ac97 start eof={} lvbci={} sr_end={:#06x}",
+        eof_ok, lvbci_ok, sr_after
     );
 
     let ok = buf_ok && eof_ok;
