@@ -48,7 +48,7 @@ VOLUME_ID = 0x5355_5052  # "SUPR"
 # a 44-byte phrase (1408 bytes, three 512-byte clusters). The
 # kernel recomputes the same pattern and compares byte-for-byte.
 SUPEROS_TXT = b"SuperOS M08 storage and VFS self-test file.\n" * 32
-SUPEROS_CFG = b"user=builder\naccent=0\n"
+SUPEROS_CFG = b"user=builder\nusers=builder,alice,guest\naccent=0\n"
 
 
 def _font_psf() -> bytes:

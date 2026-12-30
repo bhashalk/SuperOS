@@ -1930,7 +1930,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     );
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1950,6 +1950,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.config,
         report.vfs_dirs,
         report.settings,
+        report.profiles,
         report.live_session,
         report.user_app
     );
@@ -2000,6 +2001,11 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         serial,
         "M24: settings verified ok={} (accent theme + config write-back)",
         report.settings
+    );
+    let _ = writeln!(
+        serial,
+        "M25: profiles verified ok={} (switch user + config write-back)",
+        report.profiles
     );
     all_ok
 }
@@ -4435,6 +4441,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         config_ok,
         vfs_dirs_ok,
         settings_ok,
+        profiles_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
@@ -4463,6 +4470,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             config: config_ok,
             vfs_dirs: vfs_dirs_ok,
             settings: settings_ok,
+            profiles: profiles_ok,
             live_session: session_ok,
             user_app: false,
         },
@@ -7212,11 +7220,11 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
         return (
-            false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false,
         );
     };
     let rw = info.width.min(1024);
@@ -7224,7 +7232,7 @@ fn desktop_phase(
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
         return (
-            false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false,
         );
     };
     let sw = rw as i32;
@@ -7323,7 +7331,7 @@ fn desktop_phase(
                 "M13: desktop verified ok=false (app window open failed)"
             );
             return (
-                false, false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, false, false,
             );
         }
     };
@@ -7733,6 +7741,7 @@ fn desktop_phase(
     //    lifecycle on the ESP (create + read-back + delete).
     desk.set_user_name(&config.user[..config.user_len]);
     desk.set_accent(config.accent);
+    desk.set_user_profiles(&config);
     let _ = writeln!(
         serial,
         "M20: config loaded ok={} user={}",
@@ -7993,6 +8002,97 @@ fn desktop_phase(
         ok
     };
 
+    // -- M25 profiles: `switch` to a configured user applies
+    //    it in the shell (About follows) and writes
+    //    /SUPEROS.CFG back; unknown names are rejected
+    //    without touching the file (net-zero: the boot user
+    //    is restored before the block ends).
+    let profiles_ok = {
+        // Refocus the Terminal (Settings took focus in M24).
+        let trect = desk
+            .wm()
+            .get(term_id)
+            .map(|w| w.rect)
+            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+        for (fx, fy) in [
+            (trect.x + trect.w - 40, trect.y + 14),
+            (trect.x + 10, trect.y + 40),
+            (trect.x + trect.w - 40, trect.y + trect.h - 30),
+        ] {
+            if desk.wm().focused() == Some(term_id) {
+                break;
+            }
+            desk.pointer_down(fx, fy);
+            desk.pointer_up(fx, fy, sw, sh);
+        }
+        let type_line = |desk: &mut Desktop, text: &[u8]| {
+            for &ch in text {
+                desk.key_event(KeyEvent {
+                    ascii: ch,
+                    pressed: true,
+                });
+            }
+            desk.key_event(KeyEvent {
+                ascii: b'\n',
+                pressed: true,
+            })
+        };
+        let boot_user: Vec<u8> = config.user[..config.user_len].to_vec();
+        let do_switch = |desk: &mut Desktop,
+                         storage: &mut Option<&mut VfsMount<AtaBlockDevice>>,
+                         target: &str|
+         -> bool {
+            let cmd = format!("switch {target}");
+            let act = type_line(desk, cmd.as_bytes());
+            if act != DesktopAction::SwitchUserRequest {
+                return false;
+            }
+            let name: Vec<u8> = desk.pending_path().to_vec();
+            if !config.is_user(&name) {
+                let shown = core::str::from_utf8(&name).unwrap_or("?");
+                desk.term_push_line(&format!("switch: unknown user {shown}"));
+                return false;
+            }
+            desk.set_user_name(&name);
+            desk.refresh_about();
+            let shown = core::str::from_utf8(&name).unwrap_or("?");
+            let about_ok = desk.about_line(2) == Some(shown);
+            let saved = write_superos_config(storage, &desk.superos_config());
+            desk.term_push_line(&format!(
+                "switch: user is now {}",
+                desk.superos_config().user_str()
+            ));
+            about_ok && saved && desk.superos_config().user_str() == shown
+        };
+        let mut ok = desk.wm().focused() == Some(term_id);
+        if ok {
+            // Known profile: applies, About follows, cfg written.
+            ok = do_switch(&mut desk, &mut storage, "alice")
+                && desk.superos_config().user_str() == "alice";
+        }
+        if ok {
+            // Unknown profile: rejected, current user untouched.
+            let act = type_line(&mut desk, b"switch mallory");
+            ok = act == DesktopAction::SwitchUserRequest;
+            if ok {
+                let name: Vec<u8> = desk.pending_path().to_vec();
+                ok = !config.is_user(&name);
+                if ok {
+                    let shown = core::str::from_utf8(&name).unwrap_or("?");
+                    desk.term_push_line(&format!("switch: unknown user {shown}"));
+                    ok = desk.superos_config().user_str() == "alice";
+                }
+            }
+        }
+        if ok {
+            // Restore the boot user (config ends as shipped).
+            let home = core::str::from_utf8(&boot_user).unwrap_or("user");
+            ok = do_switch(&mut desk, &mut storage, home) && desk.superos_config() == config;
+        }
+        let _ = writeln!(serial, "M25: profiles verified ok={}", ok);
+        ok
+    };
+
     // -- Render and probe (rectangles derived from live state).
     let theme = desk.theme();
     desk.render(&mut fb, &theme);
@@ -8151,6 +8251,7 @@ fn desktop_phase(
         config_ok,
         vfs_dirs_ok,
         settings_ok,
+        profiles_ok,
     )
 }
 

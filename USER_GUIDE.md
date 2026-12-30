@@ -65,6 +65,7 @@ Apps (double-click an icon, or use the Start menu):
 | `mv <src> <dst>` | Rename/move a file or directory |
 | `rmdir <dir>` | Remove an empty directory |
 | `install` | Run the installer (same as the Install app) |
+| `switch <user>` | Switch current user profile |
 
 `note`/`del` are real file operations: the file persists on
 the ESP and can be inspected in Files or from the host with
@@ -89,6 +90,7 @@ The ESP ships a small provisioning file, read at boot:
 
 ```
 user=builder
+users=builder,alice,guest
 accent=0
 ```
 
@@ -99,6 +101,11 @@ ignored; missing keys fall back to defaults (`user`).
 live from the Settings app (desktop icon or Start menu): the
 choice is applied immediately and written back to
 `/SUPEROS.CFG`, so it survives reboots.
+
+`users=` lists the switchable profiles (comma-separated, up
+to 4). `switch <user>` changes the current user and writes
+the new `user=` back to `/SUPEROS.CFG`; names not in the
+list are rejected.
 
 ## Networking
 
@@ -124,7 +131,7 @@ the Terminal `ip` command shows which source was used.
 ## Known limitations
 
 - Single ESP on the primary IDE channel (LBA28 PIO).
-- No user accounts or package system yet; Settings covers
-  the accent color only for now.
+- No package system yet; user profiles are switchable
+  names only (no per-user home directory or isolation).
 - Audio is PC speaker + AC'97 only; networking is
   kernel-side (no user socket API).

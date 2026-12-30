@@ -2912,6 +2912,8 @@ pub struct SystemReport {
     pub vfs_dirs: bool,
     /// Settings accent applied + /SUPEROS.CFG written back (M24).
     pub settings: bool,
+    /// User profile switching proven (switch + write-back) (M25).
+    pub profiles: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2923,7 +2925,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        19
+        20
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2946,6 +2948,7 @@ impl SystemReport {
             self.config,
             self.vfs_dirs,
             self.settings,
+            self.profiles,
             self.live_session,
             self.user_app,
         ]
@@ -2962,7 +2965,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 19] = [
+        const NAMES: [&str; 20] = [
             "storage",
             "isolation",
             "networking",
@@ -2980,6 +2983,7 @@ impl SystemReport {
             "config",
             "vfs_dirs",
             "settings",
+            "profiles",
             "live_session",
             "user_app",
         ];
@@ -3001,6 +3005,7 @@ impl SystemReport {
             self.config,
             self.vfs_dirs,
             self.settings,
+            self.profiles,
             self.live_session,
             self.user_app,
         ];
@@ -3111,6 +3116,10 @@ pub fn m18_response_valid(resp: &M18AppResponse, want_op: u32, want_arg: u32) ->
 pub struct SuperOsConfig {
     pub user: [u8; 16],
     pub user_len: usize,
+    /// User profiles (`users=` list, M25); at most 4 names.
+    pub users: [[u8; 16]; 4],
+    /// Valid profile count in `users`.
+    pub user_count: usize,
     pub accent: u32,
 }
 
@@ -3119,6 +3128,13 @@ impl SuperOsConfig {
     pub const DEFAULT: Self = Self {
         user: [b'u', b's', b'e', b'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         user_len: 4,
+        users: [
+            [b'u', b's', b'e', b'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0; 16],
+            [0; 16],
+            [0; 16],
+        ],
+        user_count: 1,
         accent: 0,
     };
 
@@ -3136,6 +3152,17 @@ impl SuperOsConfig {
                 let n = core::cmp::min(v.len(), 15);
                 cfg.user[..n].copy_from_slice(&v[..n]);
                 cfg.user_len = n;
+            } else if let Some(v) = line.strip_prefix(b"users=".as_slice()) {
+                cfg.users = [[0; 16]; 4];
+                cfg.user_count = 0;
+                for token in v.split(|b| *b == b',') {
+                    if token.is_empty() || cfg.user_count >= cfg.users.len() {
+                        continue;
+                    }
+                    let n = core::cmp::min(token.len(), 15);
+                    cfg.users[cfg.user_count][..n].copy_from_slice(&token[..n]);
+                    cfg.user_count += 1;
+                }
             } else if let Some(v) = line.strip_prefix(b"accent=".as_slice()) {
                 let mut acc: u32 = 0;
                 let mut any = false;
@@ -3160,18 +3187,40 @@ impl SuperOsConfig {
         core::str::from_utf8(&self.user[..end]).unwrap_or("")
     }
 
+    /// True when `name` is one of the configured profiles.
+    pub fn is_user(&self, name: &[u8]) -> bool {
+        self.users[..self.user_count.min(self.users.len())]
+            .iter()
+            .any(|u| {
+                let len = u.iter().position(|&b| b == 0).unwrap_or(u.len());
+                &u[..len] == name
+            })
+    }
+
     /// Serialize to the on-disk provisioning form
     /// (`user=<name>\naccent=<n>\n`, M24 write-back).
     /// Returns the number of bytes written (truncated to
     /// the buffer length when too small).
     pub fn write_to(&self, buf: &mut [u8]) -> usize {
-        let mut tmp = [0u8; 40];
+        let mut tmp = [0u8; 128];
         let mut n = 0usize;
         tmp[n..n + 5].copy_from_slice(b"user=");
         n += 5;
         let ulen = self.user_len.min(self.user.len());
         tmp[n..n + ulen].copy_from_slice(&self.user[..ulen]);
         n += ulen;
+        let count = self.user_count.min(self.users.len());
+        tmp[n..n + 7].copy_from_slice(b"\nusers=");
+        n += 7;
+        for (i, u) in self.users[..count].iter().enumerate() {
+            if i > 0 {
+                tmp[n] = b',';
+                n += 1;
+            }
+            let len = u.iter().position(|&b| b == 0).unwrap_or(u.len());
+            tmp[n..n + len].copy_from_slice(&u[..len]);
+            n += len;
+        }
         tmp[n..n + 8].copy_from_slice(b"\naccent=");
         n += 8;
         let mut digits = [0u8; 10];
@@ -3658,10 +3707,19 @@ impl Desktop {
 
     /// Config snapshot (user + accent) for /SUPEROS.CFG
     /// write-back (M24).
+    /// Seed the shell's user profiles from the boot config
+    /// (M25) so switch write-backs preserve the `users=` list.
+    pub fn set_user_profiles(&mut self, cfg: &SuperOsConfig) {
+        self.profiles = cfg.users;
+        self.profile_count = cfg.user_count.min(cfg.users.len());
+    }
+
     pub fn superos_config(&self) -> SuperOsConfig {
         SuperOsConfig {
             user: self.sys.user,
             user_len: self.sys.user_len as usize,
+            users: self.profiles,
+            user_count: self.profile_count,
             accent: self.accent,
         }
     }
@@ -6295,6 +6353,11 @@ pub enum DesktopAction {
     /// should write the new accent back to /SUPEROS.CFG and
     /// report the outcome (M24).
     AccentRequest,
+    /// The Terminal `switch <user>` command was entered; the
+    /// host shell should switch the current profile when the
+    /// pending name is configured and write /SUPEROS.CFG
+    /// back (M25).
+    SwitchUserRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -6962,6 +7025,9 @@ pub struct Desktop {
     rmdir_requested: bool,
     accent: u32,
     config_save: ConfigSaveStatus,
+    profiles: [[u8; 16]; 4],
+    profile_count: usize,
+    switch_requested: bool,
 }
 
 impl Default for Desktop {
@@ -7017,6 +7083,9 @@ impl Desktop {
             rmdir_requested: false,
             accent: 0,
             config_save: ConfigSaveStatus::Idle,
+            profiles: [[0; 16]; 4],
+            profile_count: 0,
+            switch_requested: false,
         }
     }
 
@@ -7372,6 +7441,15 @@ impl Desktop {
     }
 
     /// One retained terminal history line, by index.
+    /// About window line `i` as text (None when out of range).
+    pub fn about_line(&self, i: usize) -> Option<&str> {
+        if i < self.about_count {
+            self.about_lines.get(i).map(line_str)
+        } else {
+            None
+        }
+    }
+
     pub fn terminal_line(&self, i: usize) -> Option<&str> {
         if i < self.terminal_count {
             self.terminal_lines.get(i).map(line_str)
@@ -7441,6 +7519,10 @@ impl Desktop {
                         self.rmdir_requested = false;
                         return DesktopAction::RmdirRequest;
                     }
+                    if self.switch_requested {
+                        self.switch_requested = false;
+                        return DesktopAction::SwitchUserRequest;
+                    }
                 }
                 DesktopAction::None
             }
@@ -7508,6 +7590,7 @@ impl Desktop {
             self.term_push_line("install - install SuperOS to a target disk");
             self.term_push_line("note <text> / del - NOTE.TXT file ops");
             self.term_push_line("mkdir <dir> / mv <src> <dst> / rmdir <dir>");
+            self.term_push_line("switch <user> - switch user profile");
         } else if cmd == b"echo" {
             let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
             self.term_push_line(arg_text);
@@ -7570,6 +7653,21 @@ impl Desktop {
                 self.pending_path_len = arg_len;
                 self.rmdir_requested = true;
                 self.term_push_line("rmdir: removing directory...");
+            }
+        } else if cmd == b"switch" {
+            // First token of the argument is the profile name.
+            let end = arg[..arg_len]
+                .iter()
+                .position(|&b| b == b' ')
+                .unwrap_or(arg_len);
+            if end == 0 {
+                self.term_push_line("switch: usage: switch <user>");
+            } else {
+                self.pending_path = [0; TERM_INPUT_MAX];
+                self.pending_path[..end].copy_from_slice(&arg[..end]);
+                self.pending_path_len = end;
+                self.switch_requested = true;
+                self.term_push_line("switch: switching user...");
             }
         } else if cmd == b"mv" {
             let sp = arg[..arg_len].iter().position(|&b| b == b' ');
@@ -11424,6 +11522,7 @@ mod tests {
             config: true,
             vfs_dirs: true,
             settings: true,
+            profiles: true,
             live_session: true,
             user_app: true,
         }
@@ -11432,15 +11531,15 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 19);
-        assert_eq!(report.ok_count(), 19);
+        assert_eq!(report.total(), 20);
+        assert_eq!(report.ok_count(), 20);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 17);
+        assert_eq!(broken.ok_count(), 18);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -11909,7 +12008,7 @@ mod tests {
         let cfg = desk.superos_config();
         let mut buf = [0u8; 64];
         let n = cfg.write_to(&mut buf);
-        assert_eq!(&buf[..n], b"user=builder\naccent=3\n");
+        assert_eq!(&buf[..n], b"user=builder\nusers=\naccent=3\n");
         let parsed = SuperOsConfig::parse(&buf[..n]);
         assert_eq!(parsed, cfg);
         // Save status transitions.
@@ -11923,5 +12022,84 @@ mod tests {
         assert_ne!(act, DesktopAction::AccentRequest);
         assert_eq!(desk.accent(), 3);
         assert_eq!(desk.config_save_status(), ConfigSaveStatus::Failed);
+    }
+
+    #[test]
+    fn config_users_list_parse() {
+        let cfg = SuperOsConfig::parse(b"user=builder\nusers=builder,alice,guest\naccent=2\n");
+        assert_eq!(cfg.user_count, 3);
+        assert!(cfg.is_user(b"builder"));
+        assert!(cfg.is_user(b"alice"));
+        assert!(cfg.is_user(b"guest"));
+        assert!(!cfg.is_user(b"mallory"));
+        assert!(!cfg.is_user(b""));
+        assert_eq!(cfg.accent, 2);
+        // Round-trip through write_to is byte-exact.
+        let mut buf = [0u8; 128];
+        let n = cfg.write_to(&mut buf);
+        assert_eq!(
+            &buf[..n],
+            b"user=builder\nusers=builder,alice,guest\naccent=2\n"
+        );
+        assert_eq!(SuperOsConfig::parse(&buf[..n]), cfg);
+        // No users= line: the single default profile remains.
+        let d = SuperOsConfig::parse(b"accent=1\n");
+        assert_eq!(d.user_count, 1);
+        assert!(d.is_user(b"user"));
+        // At most 4 profiles are kept.
+        let many = SuperOsConfig::parse(b"users=a,b,c,d,e\n");
+        assert_eq!(many.user_count, 4);
+        assert!(many.is_user(b"a") && many.is_user(b"d"));
+        assert!(!many.is_user(b"e"));
+        // Long names truncate to 15 bytes.
+        let long = SuperOsConfig::parse(b"users=averyverylongusername\n");
+        assert!(long.is_user(b"averyverylongus"));
+        assert!(!long.is_user(b"averyverylongusername"));
+        // An explicit empty list means zero profiles.
+        let none = SuperOsConfig::parse(b"users=\n");
+        assert_eq!(none.user_count, 0);
+        assert!(!none.is_user(b"user"));
+    }
+
+    #[test]
+    fn terminal_switch_user_action() {
+        let mut desk = Desktop::new();
+        let _t = desk
+            .open_app(AppKind::Terminal, Rect::new(200, 120, 420, 260))
+            .unwrap();
+        desk.set_user_name(b"builder");
+        let cfg = SuperOsConfig::parse(b"user=builder\nusers=builder,alice\naccent=0\n");
+        desk.set_user_profiles(&cfg);
+        // `switch alice` surfaces SwitchUserRequest + the name.
+        for &b in b"switch alice" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(
+            desk.key_event(key_ev(b'\n')),
+            DesktopAction::SwitchUserRequest
+        );
+        assert_eq!(desk.pending_path(), b"alice");
+        assert!(term_has(&desk, "switch: switching"));
+        // Kernel-side handling for a known profile: apply,
+        // persist via the snapshot, About follows.
+        assert!(cfg.is_user(desk.pending_path()));
+        let mut name = [0u8; 16];
+        let nlen = desk.pending_path().len();
+        name[..nlen].copy_from_slice(desk.pending_path());
+        desk.set_user_name(&name[..nlen]);
+        let snap = desk.superos_config();
+        assert_eq!(snap.user_str(), "alice");
+        assert_eq!(snap.user_count, 2);
+        assert!(snap.is_user(b"builder") && snap.is_user(b"alice"));
+        desk.refresh_about();
+        assert_eq!(desk.about_line(2), Some("alice"));
+        // Bare `switch` is a usage error and requests nothing.
+        for &b in b"switch" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::None);
+        assert!(term_has(&desk, "switch: usage"));
+        // Unknown profiles never validate against the config.
+        assert!(!cfg.is_user(b"mallory"));
     }
 }
