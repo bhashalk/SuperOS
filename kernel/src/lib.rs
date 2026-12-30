@@ -4562,9 +4562,13 @@ impl FadtInfo {
     }
 }
 
-/// Parse a FADT slice (needs at least through RESET_VALUE).
+/// Parse a FADT slice. ACPI 1.0 FADTs are 116 bytes; 2.0+
+/// extends the table (RESET_VALUE lands at offset 122). The
+/// fields through Flags end at offset 110 and are always
+/// read; the RESET_REG tail is read only when present
+/// (absent fields report as 0).
 pub fn parse_fadt(bytes: &[u8]) -> Option<FadtInfo> {
-    if !bytes.starts_with(b"FACP") || bytes.len() < 123 {
+    if !bytes.starts_with(b"FACP") || bytes.len() < 110 {
         return None;
     }
     let u32_at = |off: usize| -> Option<u32> {
@@ -4572,15 +4576,19 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<FadtInfo> {
             bytes.get(off..off + 4)?.try_into().ok()?,
         ))
     };
+    let reset_address = match bytes.get(114..122) {
+        Some(raw) => u64::from_le_bytes(raw.try_into().ok()?),
+        None => 0,
+    };
     Some(FadtInfo {
         dsdt_address: u32_at(40)?,
         pm1a_evt_blk: u32_at(56)?,
         pm1a_cnt_blk: u32_at(64)?,
         pm1b_cnt_blk: u32_at(68)?,
         flags: u32_at(106)?,
-        reset_register_space: *bytes.get(110)?,
-        reset_value: *bytes.get(122)?,
-        reset_address: u64::from_le_bytes(bytes.get(114..122)?.try_into().ok()?),
+        reset_register_space: bytes.get(110).copied().unwrap_or(0),
+        reset_value: bytes.get(122).copied().unwrap_or(0),
+        reset_address,
     })
 }
 
@@ -4685,12 +4693,33 @@ pub fn s5_pm1_cnt_value(slp_typ: u8) -> u16 {
 }
 
 /// MMIO base address from an HPET table's base-address GAS
-/// (offset 44; system-memory space 0 only).
+/// (system-memory space only; see layout notes in the body).
 pub fn hpet_base_address(table: &[u8]) -> Option<u64> {
-    if !table.starts_with(b"HPET") || table.len() < 56 || table[44] != 0 {
+    if !table.starts_with(b"HPET") || table.len() < 52 {
         return None;
     }
-    Some(u64::from_le_bytes(table.get(48..56)?.try_into().ok()?))
+    // Spec layout: 36-byte header, 32-bit Event Timer Block
+    // Identifier, GAS at offset 40 (space byte; address at 44).
+    // Some firmware pads the identifier to 64 bits (GAS at 44,
+    // address at 48); that layout is accepted too when the spec
+    // layout does not yield a sane (nonzero, page-aligned,
+    // sub-4GiB) memory base.
+    let sane = |addr: u64| addr != 0 && addr < 0x1_0000_0000 && addr & 0xFFF == 0;
+    if table[40] == 0 {
+        if let Some(raw) = table.get(44..52) {
+            let addr = u64::from_le_bytes(raw.try_into().ok()?);
+            if sane(addr) {
+                return Some(addr);
+            }
+        }
+    }
+    if table.len() >= 56 && table[44] == 0 {
+        let addr = u64::from_le_bytes(table.get(48..56)?.try_into().ok()?);
+        if sane(addr) {
+            return Some(addr);
+        }
+    }
+    None
 }
 
 /// Number of timers from an HPET capabilities register
@@ -8898,6 +8927,14 @@ mod tests {
         let mut no_reset = m16_fadt();
         m16_put_u32(&mut no_reset, 106, 1);
         assert!(!parse_fadt(&no_reset).unwrap().reset_register_supported());
+        // ACPI 1.0 116-byte FADT: core fields present, the
+        // RESET_REG tail (address/value at 114+) is absent.
+        let short = &m16_fadt()[..116];
+        let f1 = parse_fadt(short).expect("1.0 fadt");
+        assert_eq!(f1.pm1a_cnt_blk, 0x804);
+        assert_eq!(f1.dsdt_address, 0x00AB_C000);
+        assert_eq!(f1.reset_address, 0);
+        assert_eq!(f1.reset_value, 0);
         assert!(parse_fadt(&m16_fadt()[..100]).is_none());
         let mut bad = m16_fadt();
         bad[0] = b'X';
@@ -8947,13 +8984,21 @@ mod tests {
 
     #[test]
     fn hpet_table_and_timer_helpers() {
-        let mut t = vec![0u8; 56];
+        // Spec layout: GAS space byte at 40, address at 44.
+        let mut t = vec![0u8; 64];
         t[0..4].copy_from_slice(b"HPET");
-        t[44] = 0;
-        m16_put_u64(&mut t, 48, 0xFED0_0000);
+        t[40] = 0;
+        m16_put_u64(&mut t, 44, 0xFED0_0000);
         assert_eq!(hpet_base_address(&t), Some(0xFED0_0000));
-        t[44] = 1; // system-I/O space: not a memory base we can read
+        t[40] = 1; // system-I/O space: not a memory base we can read
         assert_eq!(hpet_base_address(&t), None);
+        // Padded layout: 64-bit identifier, GAS at 44, addr at 48.
+        let mut t2 = vec![0u8; 64];
+        t2[0..4].copy_from_slice(b"HPET");
+        t2[40] = 0x01; // identifier byte: spec probe must not take it
+        t2[44] = 0;
+        m16_put_u64(&mut t2, 48, 0xFED0_0000);
+        assert_eq!(hpet_base_address(&t2), Some(0xFED0_0000));
         assert_eq!(hpet_base_address(&t[..40]), None);
         assert_eq!(hpet_num_timers(0), 1);
         assert_eq!(hpet_num_timers(2u64 << 32), 3);

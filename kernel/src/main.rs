@@ -6194,7 +6194,7 @@ fn acpi_walk_root(root_addr: u64, entry_size: usize) -> Option<AcpiInventory> {
 fn read_fadt(addr: u64) -> Option<FadtInfo> {
     let header = phys_slice(addr, 36)?;
     let len = table_length(header)?;
-    if !(123..=8192).contains(&len) {
+    if !(110..=8192).contains(&len) {
         return None;
     }
     parse_fadt(phys_slice(addr, len)?)
@@ -6300,20 +6300,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
             bst_present = bst;
             bif_present = bif;
         } else {
-            match phys_slice(facp_addr, 36) {
-                Some(h) => {
-                    let _ = writeln!(
-                        serial,
-                        "M16: acpi fadt parse failed addr={:#x} lenf={:?} hdr={:02x?}",
-                        facp_addr,
-                        table_length(h),
-                        &h[..16]
-                    );
-                }
-                None => {
-                    let _ = writeln!(serial, "M16: acpi fadt unreadable at {:#x}", facp_addr);
-                }
-            }
+            let _ = writeln!(serial, "M16: acpi fadt parse failed");
         }
     }
     match s5_types {
@@ -6364,13 +6351,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
             }
         }
         if !hpet_ok {
-            let base = phys_slice(hpet_addr, 64).and_then(hpet_base_address);
-            let gas = phys_slice(hpet_addr, 64).map(|t| (t[44], t[45], t[46], t[47]));
-            let _ = writeln!(
-                serial,
-                "M16: hpet present but unusable base={:?} gas={:?}",
-                base, gas
-            );
+            let _ = writeln!(serial, "M16: hpet present but unusable");
         }
     } else {
         let _ = writeln!(serial, "M16: hpet absent");
