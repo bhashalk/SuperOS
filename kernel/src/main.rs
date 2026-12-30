@@ -4009,7 +4009,6 @@ struct E1000 {
     tx_tail: usize,
     rx_frames: u64,
     tx_frames: u64,
-    tx_diag: u32,
 }
 
 impl E1000 {
@@ -4195,7 +4194,7 @@ impl E1000 {
             self.rx_head,
             self.tx_tail,
             self.rx_frames,
-            self.tx_frames.max(u64::from(self.tx_diag))
+            self.tx_frames
         );
         let ring = rx_ring();
         for i in 0..8 {
@@ -4938,7 +4937,6 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         tx_tail: 0,
         rx_frames: 0,
         tx_frames: 0,
-        tx_diag: 0,
     };
     let nic_ready = nic.init(serial);
     let _ = register_device(DeviceInfo {

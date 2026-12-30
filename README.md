@@ -5,7 +5,7 @@ from scratch: `no_std` Rust kernel, UEFI-first boot, and an original desktop
 environment developed milestone by milestone (M01 → M22). SuperOS does not
 use the Linux kernel.
 
-> **Status: M09 (Process Isolation and Security) — complete.**
+> **Status: M10 (Networking Stack) — complete.**
 > The kernel boots as a UEFI application, logs over serial, parses the
 > firmware memory map, draws to the GOP framebuffer, then installs its
 > own GDT/IDT, remaps the PIC with a 100 Hz PIT timer, and enables its
@@ -15,16 +15,16 @@ use the Linux kernel.
 > A preemptive scheduler (M04) runs kernel workers plus a ring-3
 > user task that enters via `SYSCALL` and exchanges IPC messages
 > with the bootstrap task (M05), and a kernel heap carved from
-> UEFI conventional memory serves as the global allocator (M06), a device registry + PS/2 keyboard driver sit on IOAPIC IRQ routing (M07), an ATA PIO driver mounts the boot disk's FAT32 ESP through a VFS (M08), and ring-3 processes run in per-task page tables with fault containment and validated syscall pointers (M09).
+> UEFI conventional memory serves as the global allocator (M06), a device registry + PS/2 keyboard driver sit on IOAPIC IRQ routing (M07), an ATA PIO driver mounts the boot disk's FAT32 ESP through a VFS (M08), ring-3 processes run in per-task page tables with fault containment and validated syscall pointers (M09), and a PCI/e1000 driver carries a small ARP/IPv4/ICMP/DHCP/UDP/TCP stack proven against a host echo server (M10).
 > The serial marker `SUPEROS_BOOT_OK`
-> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M09.md`](docs/milestones/M09.md).
+> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M10.md`](docs/milestones/M10.md).
 
 ## Architecture (current and planned)
 
 ```
 SuperOS Desktop Experience      (planned: M11-M14)
   Desktop shell | compositor/window manager | applications
-System Services                 (planned: M10, M15-M16)
+System Services                 (planned: M15-M16)
   Audio | network | storage | input | device management
 SuperOS Kernel                  (this crate, `kernel/`)
   Memory | scheduler | syscalls/IPC | VFS | drivers | security
