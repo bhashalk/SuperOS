@@ -5882,32 +5882,30 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
         info.loc.bus, info.loc.device, info.loc.function, nam, nabm
     );
 
-    // Cold-reset pulse via NABM GLOB_CNT bit 2 (assert, then
-    // deassert). Primary-codec-ready is NAM 0x00 bit 15. Some
-    // emulations model the ready bit as plain storage set by
-    // the device reset, so poll it before touching the codec
-    // reset register; only if that fails, write the register
-    // reset and poll once more (real-hardware behaviour).
-    unsafe {
-        outl(nabm + 0x2C, 0);
-        sleep_ticks_ms(10);
-        outl(nabm + 0x2C, 0x0000_0004);
-    }
-    let glob_ok = wait_poll(200, || unsafe { inl(nabm + 0x2C) } & 0x4 != 0);
-    let glob_raw = unsafe { inl(nabm + 0x2C) };
-    let mut codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
-    if !codec_ok {
+    // Codec-ready discovery. Spec sequence: pulse NABM GLOB_CNT
+    // bit 2 (CRST assert -> deassert), then NAM 0x00 bit 15 reads
+    // 1. Some emulations model that bit as plain storage set
+    // only by the device reset (and cleared by a register
+    // write), so check it first, pulse only if clear, and fall
+    // back to the codec-ID registers (0x7C/0x7E) as liveness
+    // proof — the DMA EOF below is the functional gate anyway.
+    let nam0_initial = unsafe { inw(nam) };
+    let mut ready_bit = nam0_initial & 0x8000 != 0;
+    if !ready_bit {
         unsafe {
-            outw(nam, 0x0000);
+            outl(nabm + 0x2C, 0);
+            sleep_ticks_ms(10);
+            outl(nabm + 0x2C, 0x0000_0004);
         }
-        codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
+        ready_bit = wait_poll(100, || unsafe { inw(nam) } & 0x8000 != 0);
     }
-    let (sts_raw, nam0_raw, id0_raw, id1_raw) =
-        unsafe { (inw(nabm + 0x2A), inw(nam), inw(nam + 0x7C), inw(nam + 0x7E)) };
+    let (id0_raw, id1_raw) = unsafe { (inw(nam + 0x7C), inw(nam + 0x7E)) };
+    let id_ok = id0_raw != 0 && id0_raw != 0xFFFF && id1_raw != 0xFFFF;
+    let codec_ok = ready_bit || id_ok;
     let _ = writeln!(
         serial,
-        "M15: ac97 glob_reset={} codec_ready={} glob={:#010x} sts={:#06x} nam0={:#06x} id={:#06x}{:#06x}",
-        glob_ok, codec_ok, glob_raw, sts_raw, nam0_raw, id0_raw, id1_raw
+        "M15: ac97 ready_bit={} id_ok={} nam0_init={:#06x} id={:#06x}{:#06x}",
+        ready_bit, id_ok, nam0_initial, id0_raw, id1_raw
     );
     if !codec_ok {
         return false;
