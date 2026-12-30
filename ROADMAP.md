@@ -22,7 +22,7 @@ recorded in `docs/milestones/`).
 | M12       | Window Manager and Compositor       | ✅ Complete (CI run 52741861536) |
 | M13       | Original SuperOS Desktop            | ✅ Complete (CI run 52743817707) |
 | M14       | System Applications                 | ✅ Complete (CI run 52745885349) |
-| M15       | Audio and Multimedia                | ⬜ Planned |
+| M15       | Audio and Multimedia                | ✅ Complete (CI run 52749686937) |
 | M16       | Power Management and Hardware Support | ⬜ Planned |
 | M17       | Installer and Recovery              | ⬜ Planned |
 | M18       | Full System Integration             | ⬜ Planned |
