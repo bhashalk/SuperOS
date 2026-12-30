@@ -12,7 +12,7 @@ recorded in `docs/milestones/`).
 | M02       | CPU Foundations (GDT/IDT, paging)   | ✅ Complete (CI run 52699347681) |
 | M03       | CPU Architecture and SMP            | ✅ Complete (CI run 52702746810) |
 | M04       | Process and Thread Scheduler        | ✅ Complete (CI run 52703688629) |
-| M05       | System Calls and IPC                | ⬜ Planned |
+| M05       | System Calls and IPC                | ✅ Complete (CI run 52706156067) |
 | M06       | Kernel Heap and Memory Hardening    | ⬜ Planned |
 | M07       | Driver Framework                    | ⬜ Planned |
 | M08       | Storage and VFS (FAT32 first)       | ⬜ Planned |
