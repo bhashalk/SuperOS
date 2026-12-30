@@ -1872,6 +1872,7 @@ const M08_TXT_REPEATS: u64 = 32;
 /// the aggregated subsystem report and the final verdict. The
 /// live-session flag was earned earlier in the desktop phase.
 fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool {
+    let _ = writeln!(serial, "M18: integration phase start");
     let mut rounds_ok = 0u32;
     let mut app_pid = 0u32;
     for (op, arg) in [(M18_APP_OP_SUM, 1000u32), (M18_APP_OP_XOR, 0x1234_5678u32)] {
@@ -6932,6 +6933,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
     }
 
     // PCI hardware inventory.
+    let _ = writeln!(serial, "M16: pci scan start");
     let cfg = PciCf8;
     let pci_functions = count_pci_functions(&cfg);
 
