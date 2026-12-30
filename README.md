@@ -1,0 +1,113 @@
+# SuperOS
+
+An independent desktop operating system for x86_64 PCs and laptops, built
+from scratch: `no_std` Rust kernel, UEFI-first boot, and an original desktop
+environment developed milestone by milestone (M01 → M22). SuperOS does not
+use the Linux kernel.
+
+> **Status: M01 (Kernel Foundation) — implemented and locally verified.**
+> The kernel boots as a UEFI application, logs over serial, parses the
+> firmware memory map, draws to the GOP framebuffer, exits boot services,
+> and reports success. QEMU/OVMF boot validation runs in GitHub Actions CI
+> on every push. See [`docs/milestones/M01.md`](docs/milestones/M01.md).
+
+## Architecture (current and planned)
+
+```
+SuperOS Desktop Experience      (planned: M11-M14)
+  Desktop shell | compositor/window manager | applications
+System Services                 (planned: M07-M10, M15-M16)
+  Audio | network | storage | input | device management
+SuperOS Kernel                  (this crate, `kernel/`)
+  Memory | scheduler | syscalls/IPC | VFS | drivers | security
+Hardware Abstraction Layer
+  CPU | GPU (GOP framebuffer) | RAM | storage | USB
+Physical hardware / UEFI firmware
+```
+
+| Component          | Technology                              |
+| ------------------ | --------------------------------------- |
+| Kernel             | Rust `#![no_std]`, zero dependencies    |
+| CPU architecture   | x86_64                                  |
+| Boot               | UEFI (custom Rust loader path)          |
+| Memory pages       | 4 KiB                                   |
+| Interrupts         | IDT / APIC (M02+)                       |
+| Graphics           | GOP linear framebuffer → GPU drivers    |
+| Filesystem         | VFS + FAT32 first (M08)                 |
+| Testing            | Rust unit tests + QEMU/OVMF boot tests  |
+| CI/CD              | GitHub Actions                          |
+
+Rust is the primary OS language. Assembly is used only where CPU-specific
+operations require it; Python only for build tooling. See [`ROADMAP.md`](ROADMAP.md)
+for the full milestone plan and [`AGENTS.md`](AGENTS.md) for development rules.
+
+## Repository layout
+
+```
+SuperOS/
+├── kernel/                 # the no_std kernel crate (lib + UEFI binary)
+│   └── src/
+│       ├── lib.rs          # pure logic: pixel packing, memory-map summary
+│       └── main.rs         # UEFI entry point, serial, GOP, ExitBootServices
+├── tools/
+│   └── build_image.py      # stdlib-only GPT + FAT32 ESP image builder
+├── scripts/
+│   ├── build-image.sh      # build kernel + disk image
+│   └── boot-test.sh        # QEMU/OVMF boot test (checks serial marker)
+├── docs/
+│   ├── audit/              # Phase 0 repository audit
+│   └── milestones/         # per-milestone scope and evidence reports
+├── artifacts/              # built images (git-ignored, CI uploads them)
+└── .github/workflows/      # CI: fmt, clippy, tests, build, QEMU boot
+```
+
+## Building
+
+Prerequisites: Rust (the exact toolchain is pinned in
+[`rust-toolchain.toml`](rust-toolchain.toml): 1.85.1 + the
+`x86_64-unknown-uefi` target), Python 3. No other tools are needed to
+produce the bootable image.
+
+```bash
+./scripts/build-image.sh
+# -> artifacts/super-os-uefi.img  (GPT disk image, FAT32 ESP, EFI/BOOT/BOOTX64.EFI)
+```
+
+Equivalent manual steps:
+
+```bash
+cargo build --release --target x86_64-unknown-uefi -p superos-kernel
+python3 tools/build_image.py \
+  target/x86_64-unknown-uefi/release/superos-kernel.efi \
+  artifacts/super-os-uefi.img
+```
+
+## Booting in QEMU
+
+Requires `qemu-system-x86_64` and OVMF firmware (Debian/Ubuntu packages
+`qemu-system-x86` and `ovmf`; paths auto-detected, or set `OVMF_CODE` /
+`OVMF_VARS`):
+
+```bash
+./scripts/boot-test.sh artifacts/super-os-uefi.img boot.log
+cat boot.log   # look for SUPEROS_BOOT_OK
+```
+
+CI performs the same boot test on every push and uploads the image, its
+SHA-256 checksum, and the serial boot log as workflow artifacts.
+
+## Testing and quality gates
+
+```bash
+cargo fmt --all --check                                        # formatting
+cargo clippy --target x86_64-unknown-uefi -p superos-kernel -- -D warnings
+cargo test -p superos-kernel --lib                             # host unit tests
+```
+
+Rules: no milestone is marked complete without evidence (test output,
+boot log, image hash) recorded in `docs/milestones/`. Boot success is
+never claimed without an actual boot log.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

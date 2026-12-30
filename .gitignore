@@ -1,0 +1,7 @@
+/target/
+artifacts/*
+!artifacts/.gitkeep
+*.img
+*.log
+boot.log
+.DS_Store

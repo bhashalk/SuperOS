@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-boot:
+    name: Build, test, boot (QEMU/OVMF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned toolchain + UEFI target)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.1"
+          targets: x86_64-unknown-uefi
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (UEFI target)
+        run: cargo clippy --target x86_64-unknown-uefi -p superos-kernel -- -D warnings
+
+      - name: Unit tests (host library)
+        run: cargo test -p superos-kernel --lib
+
+      - name: Build kernel (release)
+        run: cargo build --release --target x86_64-unknown-uefi -p superos-kernel
+
+      - name: Build UEFI disk image
+        run: |
+          EFI="$(find target/x86_64-unknown-uefi/release -maxdepth 1 -name '*.efi' | sort | head -n 1)"
+          echo "kernel binary: $EFI"
+          mkdir -p artifacts
+          python3 tools/build_image.py "$EFI" artifacts/super-os-uefi.img
+
+      - name: Install QEMU + OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+
+      - name: Boot test (QEMU/OVMF, serial log)
+        run: |
+          ./scripts/boot-test.sh artifacts/super-os-uefi.img boot.log
+          echo "--- serial log ---"
+          cat boot.log
+
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum super-os-uefi.img > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-os-uefi-img
+          path: |
+            artifacts/super-os-uefi.img
+            artifacts/SHA256SUMS.txt
+            boot.log

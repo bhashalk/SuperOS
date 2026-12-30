@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Boot SuperOS in QEMU with OVMF (UEFI) firmware and check the serial log
+# for the kernel's boot-success marker.
+#
+# Usage: scripts/boot-test.sh <image.img> <serial-log>
+#
+# Exit status: 0 = boot marker found, 1 = boot failed, 2 = environment
+# problem (missing QEMU/OVMF/image).
+set -u
+
+IMG="${1:-}"
+LOG="${2:-}"
+if [ -z "$IMG" ] || [ -z "$LOG" ]; then
+  echo "usage: $0 <image.img> <serial-log>" >&2
+  exit 2
+fi
+[ -f "$IMG" ] || { echo "image not found: $IMG" >&2; exit 2; }
+command -v qemu-system-x86_64 >/dev/null 2>&1 || {
+  echo "qemu-system-x86_64 not found (install qemu-system-x86)" >&2
+  exit 2
+}
+
+find_first() {
+  for p in "$@"; do
+    if [ -f "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+OVMF_CODE="${OVMF_CODE:-$(find_first \
+  /usr/share/OVMF/OVMF_CODE.fd \
+  /usr/share/OVMF/OVMF_CODE_4M.fd \
+  /usr/share/qemu/OVMF.fd \
+  /usr/share/ovmf/OVMF.fd 2>/dev/null || true)}"
+OVMF_VARS="${OVMF_VARS:-$(find_first \
+  /usr/share/OVMF/OVMF_VARS.fd \
+  /usr/share/OVMF/OVMF_VARS_4M.fd \
+  /usr/share/qemu/OVMF_VARS.fd 2>/dev/null || true)}"
+
+if [ -z "$OVMF_CODE" ] || [ -z "$OVMF_VARS" ]; then
+  echo "OVMF firmware not found; set OVMF_CODE and OVMF_VARS" >&2
+  exit 2
+fi
+
+# OVMF variables are writable flash; boot from a private copy.
+VARS_COPY="$(mktemp)"
+cp "$OVMF_VARS" "$VARS_COPY"
+trap 'rm -f "$VARS_COPY"' EXIT
+
+echo "booting $IMG (code=$OVMF_CODE vars=$OVMF_VARS) log=$LOG"
+timeout --signal=KILL 30 qemu-system-x86_64 \
+  -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+  -drive if=pflash,format=raw,file="$VARS_COPY" \
+  -drive file="$IMG",format=raw,if=ide,index=0 \
+  -serial "file:$LOG" \
+  -display none \
+  -no-reboot \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -m 256M
+rc=$?
+echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
+
+if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
+  echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK found in serial log"
+  exit 0
+fi
+
+echo "BOOT TEST FAIL: marker not found; serial log follows" >&2
+cat "$LOG" >&2
+exit 1

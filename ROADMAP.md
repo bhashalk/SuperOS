@@ -1,0 +1,43 @@
+# SuperOS Roadmap
+
+A bootable, installable, independent x86_64 desktop OS — own kernel, own
+boot path, own desktop — built by milestones. No milestone is marked
+complete without verified evidence (build logs, test results, boot logs
+recorded in `docs/milestones/`).
+
+| Milestone | Target                              | Status |
+| --------- | ----------------------------------- | ------ |
+| M00       | Read-only repository audit          | ✅ Preliminary audit done (`docs/audit/`) |
+| M01       | Kernel Foundation (UEFI boot)       | 🟡 Implemented; local gates pass, CI boot validation pending |
+| M02       | CPU Foundations (GDT/IDT, paging)   | ⬜ Planned |
+| M03       | CPU Architecture and SMP            | ⬜ Planned |
+| M04       | Process and Thread Scheduler        | ⬜ Planned |
+| M05       | System Calls and IPC                | ⬜ Planned |
+| M06       | Kernel Heap and Memory Hardening    | ⬜ Planned |
+| M07       | Driver Framework                    | ⬜ Planned |
+| M08       | Storage and VFS (FAT32 first)       | ⬜ Planned |
+| M09       | Process Isolation and Security      | ⬜ Planned |
+| M10       | Networking Stack                    | ⬜ Planned |
+| M11       | Graphics and Display Engine         | ⬜ Planned |
+| M12       | Window Manager and Compositor       | ⬜ Planned |
+| M13       | Original SuperOS Desktop            | ⬜ Planned |
+| M14       | System Applications                 | ⬜ Planned |
+| M15       | Audio and Multimedia                | ⬜ Planned |
+| M16       | Power Management and Hardware Support | ⬜ Planned |
+| M17       | Installer and Recovery              | ⬜ Planned |
+| M18       | Full System Integration             | ⬜ Planned |
+| M19       | Alpha Release                       | ⬜ Planned |
+| M20       | Beta Release                        | ⬜ Planned |
+| M21       | Release Candidate                   | ⬜ Planned |
+| M22       | SuperOS 1.0 Stable                  | ⬜ Planned |
+
+## Notes
+
+- **Phase 0 outcome:** the previously referenced SuperOS repository and
+  its historical M01/M02 commits could not be located or verified, so by
+  owner decision development restarts cleanly at M01 with evidence-based
+  gates. Details in `docs/audit/Phase0-preliminary-audit.md`.
+- **Boot & testing:** QEMU + OVMF with serial-log verification, unit
+  tests on the host, and (from M19) real-hardware validation.
+- **Releases:** bootable USB images with SHA-256 checksums, only after
+  the release gates for that milestone pass.
