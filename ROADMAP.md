@@ -27,7 +27,7 @@ recorded in `docs/milestones/`).
 | M17       | Installer and Recovery              | ✅ Complete (CI run 52761554062) |
 | M18       | Full System Integration             | ✅ Complete (CI run 52764138005) |
 | M19       | Alpha Release                       | ✅ Complete (CI run 52765632326) |
-| M20       | Beta Release                        | ⬜ Planned |
+| M20       | Beta Release                        | ✅ Complete (CI run 52778691372) |
 | M21       | Release Candidate                   | ⬜ Planned |
 | M22       | SuperOS 1.0 Stable                  | ⬜ Planned |
 
