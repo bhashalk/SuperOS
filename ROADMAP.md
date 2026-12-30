@@ -20,7 +20,7 @@ recorded in `docs/milestones/`).
 | M10       | Networking Stack                    | ✅ Complete (CI run 52716527539) |
 | M11       | Graphics and Display Engine         | ✅ Complete (CI run 52740745055) |
 | M12       | Window Manager and Compositor       | ✅ Complete (CI run 52741861536) |
-| M13       | Original SuperOS Desktop            | ⬜ Planned |
+| M13       | Original SuperOS Desktop            | ✅ Complete (CI run 52743817707) |
 | M14       | System Applications                 | ⬜ Planned |
 | M15       | Audio and Multimedia                | ⬜ Planned |
 | M16       | Power Management and Hardware Support | ⬜ Planned |
