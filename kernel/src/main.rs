@@ -35,7 +35,9 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use superos_kernel::{
     brand_string, builtin_font, composite, decode_mouse_packet, draw_cursor, encode_arp,
     encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo, encode_ipv4,
@@ -45,17 +47,18 @@ use superos_kernel::{
     parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
     parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
     parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AppKind, AtaIdentify,
-    BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry,
-    DeviceState, DhcpOffer, FaultAction, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr,
-    KeyEvent, MacAddr, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
-    TablePointer, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
-    AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
-    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, window_close_rect,
+    AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo,
+    DeviceRegistry, DeviceState, DhcpOffer, FaultAction, FilesEntry, Framebuffer, HeapArena,
+    HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
+    PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient, TcpState,
+    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
+    CONTENT_PITCH, DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT,
+    IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP,
+    IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
+    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
+    SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
+    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2034,6 +2037,18 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
                 unsafe { outb(0x20, 0x20) }; // EOI to master PIC
             }
         }
+        44 => {
+            // PS/2 mouse IRQ12 (M14): bytes -> packet ring.
+            ps2_mouse_irq_handler();
+            if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+                lapic_eoi();
+            } else {
+                unsafe {
+                    outb(0xA0, 0x20); // EOI to slave PIC first
+                    outb(0x20, 0x20); // then to master PIC
+                }
+            }
+        }
         34..=47 => {
             if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
                 lapic_eoi();
@@ -3187,7 +3202,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.13.0 (M13 Original SuperOS Desktop) starting on x86_64"
+        "SuperOS 0.14.0 (M14 System Applications) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3821,7 +3836,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let windows_ok = window_phase(&mut serial, gop_info);
 
-    let desktop_ok = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
+    let (desktop_ok, applications_ok) =
+        desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
@@ -3876,6 +3892,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M13: desktop ready={} (original SuperOS desktop shell)",
         desktop_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M14: applications ready={} (terminal, files, about, live input)",
+        applications_ok
     );
 
     let _ = writeln!(
@@ -5478,6 +5500,110 @@ fn ps2_mouse_poll(state: &mut MouseState, sw: i32, sh: i32, deadline: u64) -> us
     packets
 }
 
+// ---------------------------------------------------------------------
+// M14: PS/2 mouse interrupt path (IRQ12 -> vector 44). The IRQ12
+// handler assembles 3-byte packets from port 0x60 into a small
+// ring; the desktop phase drains the ring into Desktop pointer
+// events. Bytes are only consumed while the aux-data status bit
+// is set, so keyboard bytes are never stolen.
+// ---------------------------------------------------------------------
+
+const IRQ_PS2_MOUSE: u32 = 12;
+const VECTOR_IRQ12: u8 = 44;
+const MOUSE_RING_CAPACITY: usize = 64;
+
+static MOUSE_RING_DX: [AtomicI32; MOUSE_RING_CAPACITY] =
+    [const { AtomicI32::new(0) }; MOUSE_RING_CAPACITY];
+static MOUSE_RING_DY: [AtomicI32; MOUSE_RING_CAPACITY] =
+    [const { AtomicI32::new(0) }; MOUSE_RING_CAPACITY];
+static MOUSE_RING_BTNS: [AtomicU8; MOUSE_RING_CAPACITY] =
+    [const { AtomicU8::new(0) }; MOUSE_RING_CAPACITY];
+static MOUSE_RING_HEAD: AtomicU64 = AtomicU64::new(0);
+static MOUSE_RING_TAIL: AtomicU64 = AtomicU64::new(0);
+static MOUSE_ASM_BYTES: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
+static MOUSE_ASM_HAVE: AtomicUsize = AtomicUsize::new(0);
+
+fn mouse_ring_push(pkt: MousePacket) {
+    let head = MOUSE_RING_HEAD.load(Ordering::Relaxed);
+    let tail = MOUSE_RING_TAIL.load(Ordering::Relaxed);
+    if head.wrapping_sub(tail) >= MOUSE_RING_CAPACITY as u64 {
+        return; // ring full: drop the packet
+    }
+    let slot = (head % MOUSE_RING_CAPACITY as u64) as usize;
+    MOUSE_RING_DX[slot].store(pkt.dx, Ordering::Relaxed);
+    MOUSE_RING_DY[slot].store(pkt.dy, Ordering::Relaxed);
+    let btns = u8::from(pkt.left) | (u8::from(pkt.right) << 1) | (u8::from(pkt.middle) << 2);
+    MOUSE_RING_BTNS[slot].store(btns, Ordering::Relaxed);
+    MOUSE_RING_HEAD.store(head + 1, Ordering::Release);
+}
+
+fn mouse_ring_pop() -> Option<MousePacket> {
+    let tail = MOUSE_RING_TAIL.load(Ordering::Relaxed);
+    let head = MOUSE_RING_HEAD.load(Ordering::Relaxed);
+    if head == tail {
+        return None;
+    }
+    let slot = (tail % MOUSE_RING_CAPACITY as u64) as usize;
+    MOUSE_RING_TAIL.store(tail + 1, Ordering::Release);
+    let btns = MOUSE_RING_BTNS[slot].load(Ordering::Relaxed);
+    Some(MousePacket {
+        dx: MOUSE_RING_DX[slot].load(Ordering::Relaxed),
+        dy: MOUSE_RING_DY[slot].load(Ordering::Relaxed),
+        left: btns & 1 != 0,
+        right: btns & 2 != 0,
+        middle: btns & 4 != 0,
+    })
+}
+
+/// IRQ12 handler body: drain a bounded number of aux bytes,
+/// assemble 3-byte packets (resync on the sync bit), push the
+/// decoded motion/button packets to the ring.
+fn ps2_mouse_irq_handler() {
+    let mut budget = 12usize;
+    while budget > 0 && unsafe { inb(PS2_STATUS_PORT) } & 0x20 != 0 {
+        budget -= 1;
+        let byte = unsafe { inb(PS2_DATA_PORT) };
+        let have = MOUSE_ASM_HAVE.load(Ordering::Relaxed);
+        if have == 0 && byte & 0x08 == 0 {
+            continue; // resync to a packet boundary
+        }
+        if have < 3 {
+            MOUSE_ASM_BYTES[have].store(byte, Ordering::Relaxed);
+        }
+        if have == 2 {
+            MOUSE_ASM_HAVE.store(0, Ordering::Relaxed);
+            let raw = [
+                MOUSE_ASM_BYTES[0].load(Ordering::Relaxed),
+                MOUSE_ASM_BYTES[1].load(Ordering::Relaxed),
+                MOUSE_ASM_BYTES[2].load(Ordering::Relaxed),
+            ];
+            if let Some(pkt) = decode_mouse_packet(&raw) {
+                mouse_ring_push(pkt);
+            }
+        } else {
+            MOUSE_ASM_HAVE.store(have + 1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Route IRQ12 to vector 44 — via the IOAPIC when it is the
+/// active delivery path, else via the legacy PIC (unmask the
+/// IRQ2 cascade on the master and slave line 12) — and verify
+/// the mask state by read-back.
+fn mouse_irq12_enable() -> bool {
+    if IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+        Ioapic::new(IOAPIC_BASE_ADDR).route(IRQ_PS2_MOUSE, VECTOR_IRQ12, 0, false)
+    } else {
+        unsafe {
+            let master = inb(0x21) & !0x04u8; // IRQ2 cascade
+            outb(0x21, master);
+            let slave = inb(0xA1) & !0x10u8; // IRQ12 = slave bit 4
+            outb(0xA1, slave);
+            inb(0x21) & 0x04 == 0 && inb(0xA1) & 0x10 == 0
+        }
+    }
+}
+
 /// Boot-time window-manager proof (M12): three overlapping
 /// windows (focus raises Terminal), compositor paint into the
 /// shared back buffer, occlusion/focus/background probes,
@@ -5618,92 +5744,150 @@ fn app_default_rect(app: AppKind) -> Rect {
     }
 }
 
+/// True when any retained terminal history line contains `needle`.
+fn terminal_has(desk: &Desktop, needle: &str) -> bool {
+    (0..desk.terminal_history_count()).any(|i| {
+        desk.terminal_line(i)
+            .map(|l| l.contains(needle))
+            .unwrap_or(false)
+    })
+}
+
+/// One full pointer click (press + release) through the shell API.
+fn pointer_click(desk: &mut Desktop, x: i32, y: i32, sw: i32, sh: i32) -> DesktopAction {
+    desk.pointer_down(x, y);
+    desk.pointer_up(x, y, sw, sh)
+}
+
+/// List a directory on the ESP via the VFS (prepends the ".."
+/// pseudo-entry outside the root).
+fn esp_list(m: &mut VfsMount<AtaBlockDevice>, path: &str) -> Vec<FilesEntry> {
+    let mut out: Vec<FilesEntry> = Vec::new();
+    if path != "/" {
+        out.push(FilesEntry::new("..", 0, true));
+    }
+    let _ = m.list_path(path, &mut |entry| {
+        out.push(FilesEntry::new(
+            entry.name_str(),
+            entry.size,
+            entry.is_directory(),
+        ));
+        true
+    });
+    out
+}
+
+/// Read the first lines of a text file on the ESP (for the
+/// Files file view): up to 8 lines, each clipped to 48 chars.
+fn esp_file_lines(m: &mut VfsMount<AtaBlockDevice>, path: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut buf = [0u8; 512];
+    let n = m.read_at_path(path, 0, &mut buf).unwrap_or(0);
+    let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
+    for raw in text.split('\n') {
+        if lines.len() >= 8 {
+            break;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        lines.push(line.chars().take(48).collect());
+    }
+    if lines.len() > 1 && lines.last().map(String::is_empty).unwrap_or(false) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Join a child name onto a directory path ("/" is the root).
+fn join_child(cur: &str, name: &str) -> String {
+    if cur == "/" {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("{cur}/{name}")
+    }
+}
+
+/// Parent directory of a path ("/EFI/BOOT" -> "/EFI", "/EFI" -> "/").
+fn parent_of(cur: &str) -> String {
+    match cur.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(i) => String::from(&cur[..i]),
+    }
+}
+
 fn desktop_phase(
     serial: &mut SerialPort,
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> bool {
+) -> (bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return false;
+        return (false, false);
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return false;
+        return (false, false);
     };
     let sw = rw as i32;
     let sh = rh as i32;
+    let mut storage = storage;
 
-    // Real ESP root listing for the Files window (retained M08 mount).
-    let mut listing: Vec<String> = Vec::new();
-    let mut saw_txt = false;
-    let mut saw_font = false;
-    let mut saw_efi = false;
-    if let Some(mount) = storage {
-        let _ = mount.list_path("/", &mut |entry| {
-            match entry.name_str() {
-                "SUPEROS.TXT" => saw_txt = true,
-                "FONT.PSF" => saw_font = true,
-                "EFI" => saw_efi = true,
-                _ => {}
-            }
-            if entry.is_directory() {
-                listing.push(alloc::format!("{}/", entry.name_str()));
-            } else {
-                listing.push(alloc::format!("{} {}", entry.name_str(), entry.size));
-            }
-            true
-        });
-    }
-    let esp_ok = saw_txt && saw_font && saw_efi && !listing.is_empty();
-    if listing.is_empty() {
-        listing.push(String::from("ESP not mounted"));
-    }
+    // Real ESP root listing (retained M08 mount) + kernel mirror
+    // used to resolve Files navigation actions.
+    let mut cur_path = String::from("/");
+    let mut cur_entries = match storage.as_mut() {
+        Some(m) => esp_list(m, "/"),
+        None => Vec::new(),
+    };
+    let saw_txt = cur_entries.iter().any(|e| e.name_str() == "SUPEROS.TXT");
+    let saw_font = cur_entries.iter().any(|e| e.name_str() == "FONT.PSF");
+    let saw_efi = cur_entries.iter().any(|e| e.name_str() == "EFI");
+    let esp_ok = saw_txt && saw_font && saw_efi && !cur_entries.is_empty();
     let _ = writeln!(
         serial,
         "M13: ESP listing entries={} saw_txt={} saw_font={} saw_efi={}",
-        listing.len(),
+        cur_entries.len(),
         saw_txt,
         saw_font,
         saw_efi
     );
 
     // Window contents from real boot state.
-    let ip_line: &str = if networking_ok {
-        "IPv4 10.0.2.15/24 gw 10.0.2.2"
+    let ip_text: &str = if networking_ok {
+        "10.0.2.15/24 gw 10.0.2.2"
     } else {
-        "IPv4 none (link down)"
+        ""
     };
     let m08_line = if esp_ok {
         "M08 ESP mounted"
     } else {
         "M08 ESP missing"
     };
+    let ip_line: &str = if networking_ok {
+        "IPv4 10.0.2.15/24 gw 10.0.2.2"
+    } else {
+        "IPv4 none (link down)"
+    };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.13.0 kernel",
+        "SuperOS 0.14.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
         "M13 desktop ready",
     ];
-    let dev_line = alloc::format!(
-        "Devices {}/{}",
-        device_registry_initialized_count(),
-        device_registry_count()
-    );
-    let about_lines: [&str; 5] = [
-        "SuperOS 0.13.0",
-        "Original SuperOS Desktop",
-        dev_line.as_str(),
-        "CPU x86_64 UEFI",
-        ip_line,
-    ];
 
     // Assemble the shell: icons, clock, contents, app windows.
     let mut desk = Desktop::new();
+    desk.set_system_info(SystemInfo::new(
+        ip_text,
+        "x86_64 UEFI",
+        cur_entries.len(),
+        device_registry_initialized_count(),
+        device_registry_count(),
+        USER_TASK_COUNT,
+    ));
     let computer = desk.add_icon(IconKind::Computer, "Computer", 24, 24);
     let folder = desk.add_icon(IconKind::Folder, "ESP Drive", 24, 140);
     let text_file = desk.add_icon(IconKind::File, "SUPEROS.TXT", 24, 256);
@@ -5717,25 +5901,23 @@ fn desktop_phase(
     let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32; // PIT ~100 Hz
     desk.set_clock_secs(secs);
     desk.set_terminal_lines(&term_lines);
-    let file_refs: Vec<&str> = listing.iter().map(|s| s.as_str()).collect();
-    desk.set_files_lines(&file_refs);
-    desk.set_about_lines(&about_lines);
+    desk.set_files_listing("/", &cur_entries);
 
     let term = desk.open_app(AppKind::Terminal, app_default_rect(AppKind::Terminal));
     let files = desk.open_app(AppKind::Files, app_default_rect(AppKind::Files));
     let about = desk.open_app(AppKind::About, app_default_rect(AppKind::About));
-    let (term_id, _files_id, _about_id) = match (term, files, about) {
+    let (term_id, files_id, _about_id) = match (term, files, about) {
         (Some(t), Some(f), Some(a)) => (t, f, a),
         _ => {
             let _ = writeln!(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return false;
+            return (false, false);
         }
     };
 
-    // -- Scripted clicks through the shell router ---------------------
+    // -- M13 scripted clicks through the shell router -------------
     // 1. ESP Drive icon: first click selects, second opens Files.
     let (icon_select_ok, icon_open_ok) = match folder {
         Some(icon_id) => {
@@ -5780,7 +5962,8 @@ fn desktop_phase(
     };
 
     // 4. Click inside the Terminal body (only Terminal covers it):
-    //    focuses/raises Terminal so it ends on top.
+    //    focuses/raises Terminal so it ends on top (and focused
+    //    for the keyboard proof below).
     let window_ok = desk.click(140, 120, sw, sh) == DesktopAction::FocusWindow(term_id);
 
     let _ = writeln!(
@@ -5803,7 +5986,197 @@ fn desktop_phase(
         clock_str
     );
 
-    // -- Render and probe ---------------------------------------------
+    // -- M14 keyboard proof: synthetic key events through the same
+    //    key_event path the IRQ1 ring feeds.
+    let send_line = |desk: &mut Desktop, s: &str| {
+        for &b in s.as_bytes() {
+            desk.key_event(KeyEvent {
+                ascii: b,
+                pressed: true,
+            });
+        }
+        desk.key_event(KeyEvent {
+            ascii: b'\n',
+            pressed: true,
+        });
+    };
+    send_line(&mut desk, "help");
+    let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
+    send_line(&mut desk, "ver");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.14.0 (M14 System Applications)");
+    send_line(&mut desk, "ls");
+    let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
+    send_line(&mut desk, "ip");
+    let ip_ok = if networking_ok {
+        terminal_has(&desk, "10.0.2.15/24")
+    } else {
+        terminal_has(&desk, "ip: none")
+    };
+    let _ = writeln!(
+        serial,
+        "M14: terminal cmds help={} ver={} ls={} ip={}",
+        help_ok, ver_ok, ls_ok, ip_ok
+    );
+
+    // -- M14 Files navigation proof (real VFS listings/reads).
+    //    Clicks land on the uncovered right strip of the Files
+    //    window (x = right-40); the kernel resolves the returned
+    //    FilesActivate index against its mirror listing.
+    let files_rect = desk
+        .wm()
+        .get(files_id)
+        .map(|w| w.rect)
+        .unwrap_or_else(|| app_default_rect(AppKind::Files));
+    let click_x = files_rect.x + files_rect.w - 40;
+    let line_y = |line: usize| files_rect.y + TITLE_BAR_H + 10 + line as i32 * CONTENT_PITCH + 10;
+    let mut nav_dir_ok = false;
+    let mut nav_back_ok = false;
+    let mut nav_file_ok = false;
+    let mut nav_listing_ok = false;
+    if let Some(idx) = cur_entries
+        .iter()
+        .position(|e| e.name_str() == "EFI" && e.is_dir)
+    {
+        let act = pointer_click(&mut desk, click_x, line_y(idx + 1), sw, sh);
+        if act == DesktopAction::FilesActivate(idx) {
+            if let Some(entry) = desk.files_entry(idx) {
+                if entry.is_dir {
+                    let new_path = join_child(&cur_path, entry.name_str());
+                    let entries = match storage.as_mut() {
+                        Some(m) => esp_list(m, &new_path),
+                        None => Vec::new(),
+                    };
+                    desk.set_files_listing(&new_path, &entries);
+                    cur_path = new_path;
+                    cur_entries = entries;
+                    nav_dir_ok = desk.files_path_str() == "/EFI";
+                }
+            }
+        }
+    }
+    if nav_dir_ok {
+        // Entry 0 in /EFI is the ".." pseudo-entry (line 1).
+        let act = pointer_click(&mut desk, click_x, line_y(1), sw, sh);
+        if act == DesktopAction::FilesActivate(0) {
+            let parent = parent_of(&cur_path);
+            let entries = match storage.as_mut() {
+                Some(m) => esp_list(m, &parent),
+                None => Vec::new(),
+            };
+            desk.set_files_listing(&parent, &entries);
+            cur_path = parent;
+            cur_entries = entries;
+            nav_back_ok = desk.files_path_str() == "/";
+        }
+    }
+    if nav_back_ok {
+        if let Some(idx) = cur_entries
+            .iter()
+            .position(|e| e.name_str() == "SUPEROS.TXT" && !e.is_dir)
+        {
+            let act = pointer_click(&mut desk, click_x, line_y(idx + 1), sw, sh);
+            if act == DesktopAction::FilesActivate(idx) {
+                let path = join_child(&cur_path, "SUPEROS.TXT");
+                let lines = match storage.as_mut() {
+                    Some(m) => esp_file_lines(m, &path),
+                    None => Vec::new(),
+                };
+                let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                desk.show_file("SUPEROS.TXT", &refs);
+                nav_file_ok = desk.is_viewing_file() && !lines.is_empty();
+            }
+        }
+    }
+    if nav_file_ok {
+        let act = pointer_click(&mut desk, click_x, line_y(2), sw, sh);
+        if act == DesktopAction::FilesBack {
+            desk.show_listing();
+            nav_listing_ok = !desk.is_viewing_file();
+        }
+    }
+    let _ = writeln!(
+        serial,
+        "M14: files nav dir={} back={} file={} listing={}",
+        nav_dir_ok, nav_back_ok, nav_file_ok, nav_listing_ok
+    );
+
+    // -- M14 pointer drag + close-button proofs.
+    let t_rect0 = desk
+        .wm()
+        .get(term_id)
+        .map(|w| w.rect)
+        .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+    desk.pointer_down(t_rect0.x + 104, t_rect0.y + 18);
+    desk.pointer_move(t_rect0.x + 154, t_rect0.y + 68);
+    desk.pointer_move(t_rect0.x + 194, t_rect0.y + 98);
+    let drag_action = desk.pointer_up(t_rect0.x + 194, t_rect0.y + 98, sw, sh);
+    let t_rect1 = desk.wm().get(term_id).map(|w| w.rect);
+    let drag_ok = drag_action == DesktopAction::FocusWindow(term_id)
+        && t_rect1
+            == Some(Rect::new(
+                t_rect0.x + 90,
+                t_rect0.y + 80,
+                t_rect0.w,
+                t_rect0.h,
+            ));
+
+    let temp_id = desk
+        .wm_mut()
+        .create(Rect::new(620, 60, 220, 130), "Temp", rgb(80, 90, 70))
+        .unwrap_or(0);
+    let mut close_ok = false;
+    if temp_id != 0 {
+        if let Some(w) = desk.wm().get(temp_id) {
+            let cr = window_close_rect(&w);
+            desk.pointer_down(cr.x + 6, cr.y + 6);
+            let act = desk.pointer_up(cr.x + 6, cr.y + 6, sw, sh);
+            close_ok =
+                act == DesktopAction::CloseWindow(temp_id) && desk.wm().get(temp_id).is_none();
+        }
+    }
+    let _ = writeln!(serial, "M14: pointer drag={} close={}", drag_ok, close_ok);
+
+    // -- M14 live input: enable IRQ12, then drain the keyboard
+    //    and mouse rings into the shell for a bounded window.
+    //    (Headless CI delivers no packets; the setup itself is
+    //    verified by the IRQ12 enable read-back.)
+    let irq12_ok = mouse_irq12_enable();
+    let mut mouse = MouseState::new(sw / 2, sh / 2);
+    let mut keys_live = 0usize;
+    let mut mouse_live = 0usize;
+    let mut prev_left = false;
+    let deadline = tick_deadline(50);
+    while !ticks_past(deadline) {
+        let mut any = false;
+        while let Some(ev) = key_ring_pop() {
+            keys_live += 1;
+            desk.key_event(ev);
+            any = true;
+        }
+        while let Some(pkt) = mouse_ring_pop() {
+            mouse_live += 1;
+            mouse.update(&pkt, sw, sh);
+            if pkt.left && !prev_left {
+                desk.pointer_down(mouse.x, mouse.y);
+            } else if !pkt.left && prev_left {
+                desk.pointer_up(mouse.x, mouse.y, sw, sh);
+            } else if desk.dragging().is_some() {
+                let _ = desk.pointer_move(mouse.x, mouse.y);
+            }
+            prev_left = pkt.left;
+            any = true;
+        }
+        if !any {
+            core::hint::spin_loop();
+        }
+    }
+    let _ = writeln!(
+        serial,
+        "M14: live input irq12={} keys={} mouse_packets={}",
+        irq12_ok, keys_live, mouse_live
+    );
+
+    // -- Render and probe (rectangles derived from live state).
     desk.render(&mut fb, &DEFAULT_THEME);
 
     let probe_start = fb.get_pixel(sb.x + 2, sb.y + 4) == Some(rgb(14, 116, 144));
@@ -5816,27 +6189,60 @@ fn desktop_phase(
     let probe_bg = fb.get_pixel(2, 0) == Some(bg);
     let probe_computer = fb.get_pixel(40, 40) == Some(rgb(56, 189, 248));
     let probe_folder = fb.get_pixel(40, 165) == Some(rgb(245, 158, 11));
-    let probe_title = fb.get_pixel(440, 92) == Some(DEFAULT_THEME.title_focused);
 
-    let term_ink = match desk.wm().get(term_id) {
-        Some(w) => count_color_in(
-            &fb,
-            rgb(74, 222, 128),
-            w.rect.x + 10,
-            w.rect.y + TITLE_BAR_H + 10,
-            w.rect.w - 20,
-            w.rect.h - TITLE_BAR_H - 20,
-        ),
-        None => 0,
+    let trect = desk
+        .wm()
+        .get(term_id)
+        .map(|w| w.rect)
+        .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+    let focused = desk.wm().focused() == Some(term_id);
+    let expected_title = if focused {
+        DEFAULT_THEME.title_focused
+    } else {
+        DEFAULT_THEME.title_unfocused
     };
+    let probe_title = fb.get_pixel(trect.x + trect.w - 70, trect.y + 14) == Some(expected_title);
+
+    let term_ink = count_color_in(
+        &fb,
+        rgb(74, 222, 128),
+        trect.x + 10,
+        trect.y + TITLE_BAR_H + 10,
+        trect.w - 20,
+        trect.h - TITLE_BAR_H - 20,
+    );
+    let prompt_y =
+        trect.y + TITLE_BAR_H + 10 + desk.terminal_history_count() as i32 * CONTENT_PITCH;
+    let prompt_ink = count_color_in(&fb, rgb(74, 222, 128), trect.x + 10, prompt_y, 240, 20);
+
+    let frect = desk
+        .wm()
+        .get(files_id)
+        .map(|w| w.rect)
+        .unwrap_or_else(|| app_default_rect(AppKind::Files));
     let files_ink = count_color_in(
         &fb,
         rgb(226, 232, 240),
-        app_default_rect(AppKind::Files).x + 150,
-        app_default_rect(AppKind::Files).y + 40,
+        frect.x + frect.w - 270,
+        frect.y + 40,
         250,
         200,
     );
+
+    let arect = desk
+        .wm()
+        .get(_about_id)
+        .map(|w| w.rect)
+        .unwrap_or_else(|| app_default_rect(AppKind::About));
+    let about_ink = count_color_in(
+        &fb,
+        rgb(252, 211, 77),
+        arect.x + 10,
+        arect.y + TITLE_BAR_H + 10,
+        300,
+        170,
+    );
+
     let clock_ink = count_color_in(&fb, rgb(240, 244, 248), sw - 118, sh - 28, 112, 20);
 
     // Reopen the start menu and render the final frame.
@@ -5856,13 +6262,13 @@ fn desktop_phase(
     );
 
     // Mouse cursor, flush to GOP, readback-verify a known pixel.
-    draw_cursor(&mut fb, sw / 2, sh / 2, rgb(240, 244, 248));
+    draw_cursor(&mut fb, mouse.x, mouse.y, rgb(240, 244, 248));
     flush_framebuffer(&info, &fb);
     let readback_ok =
         gop_read_pixel(&info, sb.x + 2, sb.y + 4) == pack_pixel(info.format, 14, 116, 144);
     let _ = writeln!(serial, "M13: GOP flush readback ok={}", readback_ok);
 
-    let verified = icons_ok
+    let verified13 = icons_ok
         && icon_select_ok
         && icon_open_ok
         && start_ok
@@ -5885,9 +6291,39 @@ fn desktop_phase(
     let _ = writeln!(
         serial,
         "M13: desktop verified ok={} (shell, icons, start menu, taskbar, click routing, flush readback)",
+        verified13
+    );
+
+    let _ = writeln!(
+        serial,
+        "M14: probes term_text={} prompt={} files_text={} about_text={} clock={}",
+        term_ink > 100,
+        prompt_ink > 40,
+        files_ink > 40,
+        about_ink > 100,
+        clock_ink > 40
+    );
+
+    let verified = verified13
+        && help_ok
+        && ver_ok
+        && ls_ok
+        && ip_ok
+        && nav_dir_ok
+        && nav_back_ok
+        && nav_file_ok
+        && nav_listing_ok
+        && drag_ok
+        && close_ok
+        && irq12_ok
+        && prompt_ink > 40
+        && about_ink > 100;
+    let _ = writeln!(
+        serial,
+        "M14: applications verified ok={} (terminal commands, files navigation, pointer drag, live input, flush readback)",
         verified
     );
-    verified
+    (verified13, verified)
 }
 
 // ---------------------------------------------------------------------

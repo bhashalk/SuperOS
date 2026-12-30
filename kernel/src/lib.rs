@@ -4329,6 +4329,13 @@ pub enum DesktopAction {
     ToggleStart,
     /// The Shutdown menu entry was activated.
     Shutdown,
+    /// A Files listing entry was activated (index into the
+    /// current listing; entry 0 may be the ".." pseudo-entry).
+    FilesActivate(usize),
+    /// Back out of the file view, or up one directory.
+    FilesBack,
+    /// A window's close button was activated.
+    CloseWindow(u32),
 }
 
 /// One desktop icon (glyph + label cell).
@@ -4403,6 +4410,169 @@ fn line_str(line: &[u8; CONTENT_LINE_MAX]) -> &str {
     core::str::from_utf8(&line[..end]).unwrap_or("")
 }
 
+/// Vertical pitch between window content lines (px).
+pub const CONTENT_PITCH: i32 = 24;
+/// Terminal prompt prefix drawn before the input line.
+pub const TERM_PROMPT: &str = "user@superOS:~$ ";
+/// Max characters held in the terminal input buffer.
+pub const TERM_INPUT_MAX: usize = 32;
+/// History lines retained behind the terminal prompt (the
+/// prompt itself always gets the next line slot).
+pub const TERM_HISTORY_MAX: usize = 7;
+
+/// One entry in a Files-window directory listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesEntry {
+    /// Entry name bytes (8.3 FAT names from the ESP).
+    pub name: [u8; 24],
+    /// Valid name byte count.
+    pub len: u8,
+    /// File size in bytes (0 for directories).
+    pub size: u32,
+    /// True for directories.
+    pub is_dir: bool,
+}
+
+impl FilesEntry {
+    /// Empty entry (len 0).
+    pub const EMPTY: Self = Self {
+        name: [0; 24],
+        len: 0,
+        size: 0,
+        is_dir: false,
+    };
+
+    /// Build an entry from a name/size/kind triple.
+    pub fn new(name: &str, size: u32, is_dir: bool) -> Self {
+        let mut e = Self::EMPTY;
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(e.name.len());
+        e.name[..n].copy_from_slice(&bytes[..n]);
+        e.len = n as u8;
+        e.size = size;
+        e.is_dir = is_dir;
+        e
+    }
+
+    /// Entry name as UTF-8 ("" on invalid bytes).
+    pub fn name_str(&self) -> &str {
+        let end = (self.len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..end]).unwrap_or("")
+    }
+}
+
+/// Kernel-supplied system facts shown by the About window and
+/// answered by the Terminal (`ip`, `devices`, `uptime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemInfo {
+    /// IPv4 summary line ("10.0.2.15/24 gw 10.0.2.2").
+    pub ip: [u8; 48],
+    /// Valid ip byte count.
+    pub ip_len: u8,
+    /// CPU description ("x86_64 UEFI", or the CPUID brand).
+    pub cpu: [u8; 32],
+    /// Valid cpu byte count.
+    pub cpu_len: u8,
+    /// Entries on the ESP root volume.
+    pub esp_entries: usize,
+    /// Initialised devices / total devices in the registry.
+    pub devices_ready: usize,
+    pub devices_total: usize,
+    /// Ring-3 user tasks.
+    pub tasks: usize,
+}
+
+impl SystemInfo {
+    /// All-zero info (About falls back to placeholder text).
+    pub const EMPTY: Self = Self {
+        ip: [0; 48],
+        ip_len: 0,
+        cpu: [0; 32],
+        cpu_len: 0,
+        esp_entries: 0,
+        devices_ready: 0,
+        devices_total: 0,
+        tasks: 0,
+    };
+
+    /// Build from plain values (strings truncated to fit).
+    pub fn new(
+        ip: &str,
+        cpu: &str,
+        esp_entries: usize,
+        devices_ready: usize,
+        devices_total: usize,
+        tasks: usize,
+    ) -> Self {
+        let mut s = Self::EMPTY;
+        let ib = ip.as_bytes();
+        let n = ib.len().min(s.ip.len());
+        s.ip[..n].copy_from_slice(&ib[..n]);
+        s.ip_len = n as u8;
+        let cb = cpu.as_bytes();
+        let n = cb.len().min(s.cpu.len());
+        s.cpu[..n].copy_from_slice(&cb[..n]);
+        s.cpu_len = n as u8;
+        s.esp_entries = esp_entries;
+        s.devices_ready = devices_ready;
+        s.devices_total = devices_total;
+        s.tasks = tasks;
+        s
+    }
+
+    /// IP summary as UTF-8 ("" when unset).
+    pub fn ip_str(&self) -> &str {
+        let end = (self.ip_len as usize).min(self.ip.len());
+        core::str::from_utf8(&self.ip[..end]).unwrap_or("")
+    }
+
+    /// CPU description as UTF-8 ("" when unset).
+    pub fn cpu_str(&self) -> &str {
+        let end = (self.cpu_len as usize).min(self.cpu.len());
+        core::str::from_utf8(&self.cpu[..end]).unwrap_or("")
+    }
+}
+
+/// Append `s` to a fixed content line at `pos` (clamped).
+fn line_put(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, s: &str) {
+    for &b in s.as_bytes() {
+        if *pos < dst.len() {
+            dst[*pos] = b;
+            *pos += 1;
+        }
+    }
+}
+
+/// Append a decimal `u32` to a fixed content line at `pos`.
+fn line_put_dec(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if *pos < dst.len() {
+            dst[*pos] = tmp[n];
+            *pos += 1;
+        }
+    }
+}
+
+/// Close-button hit rectangle for a window: the rightmost of
+/// the three title-bar control squares painted by
+/// `paint_windows` (12×12 at `right-16, y+8`).
+pub fn window_close_rect(win: &Window) -> Rect {
+    Rect::new(win.rect.right() - 16, win.rect.y + 8, 12, 12)
+}
+
 /// The desktop shell: window manager + icons + taskbar +
 /// start menu + per-app window contents.
 #[derive(Clone, Debug)]
@@ -4415,12 +4585,26 @@ pub struct Desktop {
     start_open: bool,
     clock_secs: u32,
     window_apps: [Option<(u32, AppKind)>; MAX_WINDOWS],
+    sys: SystemInfo,
     terminal_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
     terminal_count: usize,
-    files_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    term_input: [u8; TERM_INPUT_MAX],
+    term_input_len: usize,
+    files_path: [u8; 64],
+    files_path_len: u8,
+    files_entries: [FilesEntry; 8],
     files_count: usize,
+    viewing_file: bool,
+    view_name: [u8; 24],
+    view_name_len: u8,
+    view_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    view_count: usize,
     about_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
     about_count: usize,
+    drag_id: Option<u32>,
+    drag_last_x: i32,
+    drag_last_y: i32,
+    press_close: Option<u32>,
 }
 
 impl Default for Desktop {
@@ -4441,12 +4625,26 @@ impl Desktop {
             start_open: false,
             clock_secs: 0,
             window_apps: [None; MAX_WINDOWS],
+            sys: SystemInfo::EMPTY,
             terminal_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
             terminal_count: 0,
-            files_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            term_input: [0; TERM_INPUT_MAX],
+            term_input_len: 0,
+            files_path: [0; 64],
+            files_path_len: 0,
+            files_entries: [FilesEntry::EMPTY; 8],
             files_count: 0,
+            viewing_file: false,
+            view_name: [0; 24],
+            view_name_len: 0,
+            view_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            view_count: 0,
             about_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
             about_count: 0,
+            drag_id: None,
+            drag_last_x: 0,
+            drag_last_y: 0,
+            press_close: None,
         }
     }
 
@@ -4510,17 +4708,12 @@ impl Desktop {
 
     /// Terminal window text lines (truncated to fit).
     pub fn set_terminal_lines(&mut self, lines: &[&str]) {
-        copy_lines(&mut self.terminal_lines, &mut self.terminal_count, lines);
-    }
-
-    /// Files window listing lines (from the real ESP).
-    pub fn set_files_lines(&mut self, lines: &[&str]) {
-        copy_lines(&mut self.files_lines, &mut self.files_count, lines);
-    }
-
-    /// About window text lines.
-    pub fn set_about_lines(&mut self, lines: &[&str]) {
-        copy_lines(&mut self.about_lines, &mut self.about_count, lines);
+        self.terminal_count = 0;
+        self.term_input_len = 0;
+        self.term_input = [0; TERM_INPUT_MAX];
+        for line in lines {
+            self.term_push_line(line);
+        }
     }
 
     fn sync_apps(&mut self) {
@@ -4646,8 +4839,20 @@ impl Desktop {
         for z in (0..self.wm.count()).rev() {
             if let Some(w) = self.wm.window_at_z(z) {
                 if w.rect.contains(x, y) {
-                    self.wm.focus(w.id);
-                    return DesktopAction::FocusWindow(w.id);
+                    let id = w.id;
+                    if window_close_rect(&w).contains(x, y) {
+                        self.wm.focus(id);
+                        self.wm.close(id);
+                        self.sync_apps();
+                        return DesktopAction::CloseWindow(id);
+                    }
+                    self.wm.focus(id);
+                    if self.app_of_window(id) == Some(AppKind::Files) {
+                        if let Some(action) = self.files_hit(&w, x, y) {
+                            return action;
+                        }
+                    }
+                    return DesktopAction::FocusWindow(id);
                 }
             }
         }
@@ -4666,10 +4871,511 @@ impl Desktop {
         DesktopAction::None
     }
 
+    /// Install kernel-supplied system facts (About + Terminal).
+    pub fn set_system_info(&mut self, info: SystemInfo) {
+        self.sys = info;
+    }
+
+    /// Rebuild the About window lines from the system facts and
+    /// the current clock. Called by `render` so the uptime line
+    /// is always live.
+    pub fn refresh_about(&mut self) {
+        let sys = self.sys;
+        let clock = self.clock_secs;
+        self.about_count = 0;
+
+        let mut line = [0u8; CONTENT_LINE_MAX];
+        let mut pos = 0usize;
+        line_put(&mut line, &mut pos, "SuperOS 0.14.0");
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(
+            &mut line,
+            &mut pos,
+            if sys.cpu_len > 0 {
+                sys.cpu_str()
+            } else {
+                "x86_64 UEFI"
+            },
+        );
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(
+            &mut line,
+            &mut pos,
+            if sys.ip_len > 0 {
+                sys.ip_str()
+            } else {
+                "IPv4 none (network down)"
+            },
+        );
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(&mut line, &mut pos, "Devices ");
+        line_put_dec(&mut line, &mut pos, sys.devices_ready as u32);
+        line_put(&mut line, &mut pos, "/");
+        line_put_dec(&mut line, &mut pos, sys.devices_total as u32);
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(&mut line, &mut pos, "Tasks ");
+        line_put_dec(&mut line, &mut pos, sys.tasks as u32);
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(&mut line, &mut pos, "ESP entries ");
+        line_put_dec(&mut line, &mut pos, sys.esp_entries as u32);
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        let mut hm = [0u8; 8];
+        format_hms(clock, &mut hm);
+        line_put(&mut line, &mut pos, "Uptime ");
+        line_put(&mut line, &mut pos, core::str::from_utf8(&hm).unwrap_or(""));
+        self.about_push(&line);
+
+        line = [0; CONTENT_LINE_MAX];
+        pos = 0;
+        line_put(&mut line, &mut pos, "M14 System Applications");
+        self.about_push(&line);
+    }
+
+    fn about_push(&mut self, line: &[u8; CONTENT_LINE_MAX]) {
+        if self.about_count < self.about_lines.len() {
+            self.about_lines[self.about_count] = *line;
+            self.about_count += 1;
+        }
+    }
+
+    /// Append one line to the terminal history, scrolling the
+    /// oldest line out when the history is full. The prompt
+    /// line is always drawn after the retained history.
+    pub fn term_push_line(&mut self, text: &str) {
+        if self.terminal_count >= TERM_HISTORY_MAX {
+            self.terminal_lines.copy_within(1..self.terminal_count, 0);
+            self.terminal_count -= 1;
+        }
+        let slot = &mut self.terminal_lines[self.terminal_count];
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(CONTENT_LINE_MAX);
+        slot[..n].copy_from_slice(&bytes[..n]);
+        slot[n..].fill(0);
+        self.terminal_count += 1;
+    }
+
+    /// Current terminal input being typed (prompt excluded).
+    pub fn terminal_input_str(&self) -> &str {
+        let n = self.term_input_len.min(TERM_INPUT_MAX);
+        core::str::from_utf8(&self.term_input[..n]).unwrap_or("")
+    }
+
+    /// One retained terminal history line, by index.
+    pub fn terminal_line(&self, i: usize) -> Option<&str> {
+        if i < self.terminal_count {
+            self.terminal_lines.get(i).map(line_str)
+        } else {
+            None
+        }
+    }
+
+    /// Number of retained terminal history lines.
+    pub fn terminal_history_count(&self) -> usize {
+        self.terminal_count
+    }
+
+    fn focused_app(&self) -> Option<AppKind> {
+        self.wm.focused().and_then(|id| self.app_of_window(id))
+    }
+
+    /// Route one keyboard event into the shell. Tab cycles
+    /// window focus, Esc closes the start menu, and when the
+    /// Terminal is focused, printable keys edit its input line
+    /// and Enter executes the command.
+    pub fn key_event(&mut self, ev: KeyEvent) -> DesktopAction {
+        if !ev.pressed {
+            return DesktopAction::None;
+        }
+        self.sync_apps();
+        match ev.ascii {
+            27 => {
+                self.start_open = false;
+                self.selected_icon = None;
+                DesktopAction::None
+            }
+            b'\t' => {
+                if self.focus_next() {
+                    match self.wm.focused() {
+                        Some(id) => DesktopAction::FocusWindow(id),
+                        None => DesktopAction::None,
+                    }
+                } else {
+                    DesktopAction::None
+                }
+            }
+            b'\n' => {
+                if self.focused_app() == Some(AppKind::Terminal) {
+                    self.execute_terminal();
+                }
+                DesktopAction::None
+            }
+            8 => {
+                if self.focused_app() == Some(AppKind::Terminal) && self.term_input_len > 0 {
+                    self.term_input_len -= 1;
+                }
+                DesktopAction::None
+            }
+            32..=126 => {
+                if self.focused_app() == Some(AppKind::Terminal)
+                    && self.term_input_len < TERM_INPUT_MAX
+                {
+                    self.term_input[self.term_input_len] = ev.ascii;
+                    self.term_input_len += 1;
+                }
+                DesktopAction::None
+            }
+            _ => DesktopAction::None,
+        }
+    }
+
+    /// Execute the terminal input line: echo it into the
+    /// history, clear the input, then run the command.
+    fn execute_terminal(&mut self) {
+        // Snapshot echo line, command word and argument into
+        // locals so the appends below need no borrows of self.
+        let input_len = self.term_input_len.min(TERM_INPUT_MAX);
+        let mut echo = [0u8; CONTENT_LINE_MAX];
+        echo[..TERM_PROMPT.len()].copy_from_slice(TERM_PROMPT.as_bytes());
+        echo[TERM_PROMPT.len()..TERM_PROMPT.len() + input_len]
+            .copy_from_slice(&self.term_input[..input_len]);
+        let echo_len = TERM_PROMPT.len() + input_len;
+
+        let split = self.term_input[..input_len]
+            .iter()
+            .position(|&b| b == b' ')
+            .unwrap_or(input_len);
+        let mut cmd = [0u8; TERM_INPUT_MAX];
+        cmd[..split].copy_from_slice(&self.term_input[..split]);
+        let cmd_len = split;
+
+        let mut arg_start = split;
+        while arg_start < input_len && self.term_input[arg_start] == b' ' {
+            arg_start += 1;
+        }
+        let mut arg = [0u8; TERM_INPUT_MAX];
+        let arg_len = input_len - arg_start;
+        arg[..arg_len].copy_from_slice(&self.term_input[arg_start..input_len]);
+
+        self.term_input_len = 0;
+        self.term_input = [0; TERM_INPUT_MAX];
+
+        let cmd = &cmd[..cmd_len];
+        if cmd == b"clear" {
+            self.terminal_count = 0;
+            return;
+        }
+
+        let echo_text = core::str::from_utf8(&echo[..echo_len]).unwrap_or("");
+        self.term_push_line(echo_text);
+
+        if cmd == b"help" {
+            self.term_push_line("cmds: help echo ip ls ver uptime devices clear");
+        } else if cmd == b"echo" {
+            let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
+            self.term_push_line(arg_text);
+        } else if cmd == b"ip" {
+            let sys = self.sys;
+            if sys.ip_len > 0 {
+                self.term_push_line(sys.ip_str());
+            } else {
+                self.term_push_line("ip: none (network down)");
+            }
+        } else if cmd == b"ls" {
+            let entries = self.files_entries;
+            let count = self.files_count.min(entries.len());
+            if count == 0 {
+                self.term_push_line("(empty)");
+            } else {
+                for entry in entries[..count].iter() {
+                    let mut line = [0u8; CONTENT_LINE_MAX];
+                    let mut pos = 0usize;
+                    line_put(&mut line, &mut pos, entry.name_str());
+                    if entry.is_dir && entry.name_str() != ".." {
+                        line_put(&mut line, &mut pos, "/");
+                    }
+                    let text = core::str::from_utf8(&line[..pos]).unwrap_or("");
+                    self.term_push_line(text);
+                }
+            }
+        } else if cmd == b"ver" {
+            self.term_push_line("SuperOS 0.14.0 (M14 System Applications)");
+        } else if cmd == b"uptime" {
+            let mut hm = [0u8; 8];
+            format_hms(self.clock_secs, &mut hm);
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, "uptime ");
+            line_put(&mut line, &mut pos, core::str::from_utf8(&hm).unwrap_or(""));
+            let text = core::str::from_utf8(&line[..pos]).unwrap_or("");
+            self.term_push_line(text);
+        } else if cmd == b"devices" {
+            let sys = self.sys;
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, "devices ");
+            line_put_dec(&mut line, &mut pos, sys.devices_ready as u32);
+            line_put(&mut line, &mut pos, "/");
+            line_put_dec(&mut line, &mut pos, sys.devices_total as u32);
+            let text = core::str::from_utf8(&line[..pos]).unwrap_or("");
+            self.term_push_line(text);
+        } else if cmd.is_empty() {
+            // Bare Enter: the echoed prompt line is the output.
+        } else {
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, "sh: unknown command: ");
+            line_put(&mut line, &mut pos, core::str::from_utf8(cmd).unwrap_or(""));
+            let text = core::str::from_utf8(&line[..pos]).unwrap_or("");
+            self.term_push_line(text);
+        }
+    }
+
+    /// Replace the Files listing: current path label plus up to
+    /// eight entries (entry 0 may be the ".." pseudo-entry).
+    pub fn set_files_listing(&mut self, path: &str, entries: &[FilesEntry]) {
+        let bytes = path.as_bytes();
+        let n = bytes.len().min(self.files_path.len());
+        self.files_path[..n].copy_from_slice(&bytes[..n]);
+        self.files_path[n..].fill(0);
+        self.files_path_len = n as u8;
+        let count = entries.len().min(self.files_entries.len());
+        self.files_entries[..count].copy_from_slice(&entries[..count]);
+        self.files_count = count;
+        self.viewing_file = false;
+    }
+
+    /// Show a file's text lines in the Files window (the entry
+    /// list is retained; `show_listing` returns to it).
+    pub fn show_file(&mut self, name: &str, lines: &[&str]) {
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(self.view_name.len());
+        self.view_name[..n].copy_from_slice(&bytes[..n]);
+        self.view_name[n..].fill(0);
+        self.view_name_len = n as u8;
+        copy_lines(&mut self.view_lines, &mut self.view_count, lines);
+        self.viewing_file = true;
+    }
+
+    /// Leave the file view and show the directory listing again.
+    pub fn show_listing(&mut self) {
+        self.viewing_file = false;
+    }
+
+    /// True while the Files window shows a file, not a listing.
+    pub fn is_viewing_file(&self) -> bool {
+        self.viewing_file
+    }
+
+    /// Entry `idx` of the current listing (for kernel routing
+    /// of `DesktopAction::FilesActivate`).
+    pub fn files_entry(&self, idx: usize) -> Option<FilesEntry> {
+        if idx < self.files_count {
+            Some(self.files_entries[idx])
+        } else {
+            None
+        }
+    }
+
+    /// Number of entries in the current Files listing.
+    pub fn files_entry_count(&self) -> usize {
+        self.files_count
+    }
+
+    /// Current Files path label ("/", "/EFI", ...).
+    pub fn files_path_str(&self) -> &str {
+        let end = (self.files_path_len as usize).min(self.files_path.len());
+        core::str::from_utf8(&self.files_path[..end]).unwrap_or("")
+    }
+
+    /// Map a click inside the Files window body to a navigation
+    /// action: the header row (or any row while viewing a file)
+    /// goes back; entry rows activate their entry.
+    fn files_hit(&self, win: &Window, x: i32, y: i32) -> Option<DesktopAction> {
+        if x < win.rect.x + 1 || x >= win.rect.right() - 1 {
+            return None;
+        }
+        let text_top = win.rect.y + TITLE_BAR_H + 10;
+        if y < text_top || y >= win.rect.bottom() - 1 {
+            return None;
+        }
+        if self.viewing_file {
+            return Some(DesktopAction::FilesBack);
+        }
+        let line = ((y - text_top) / CONTENT_PITCH) as usize;
+        if line == 0 {
+            return Some(DesktopAction::FilesBack);
+        }
+        let idx = line - 1;
+        if idx < self.files_count {
+            Some(DesktopAction::FilesActivate(idx))
+        } else {
+            None
+        }
+    }
+
+    fn draw_files(&self, fb: &mut Framebuffer, win: &Window, font: &BitmapFont, clip: Rect) {
+        let color = rgb(226, 232, 240);
+        let x = win.rect.x + 10;
+        let y0 = win.rect.y + TITLE_BAR_H + 10;
+        let header: &str = if self.viewing_file {
+            let end = (self.view_name_len as usize).min(self.view_name.len());
+            core::str::from_utf8(&self.view_name[..end]).unwrap_or("")
+        } else {
+            self.files_path_str()
+        };
+        fb.draw_text_clipped(x, y0, header, font, color, clip);
+        if self.viewing_file {
+            for (i, line) in self.view_lines.iter().enumerate().take(self.view_count) {
+                fb.draw_text_clipped(
+                    x,
+                    y0 + (i as i32 + 1) * CONTENT_PITCH,
+                    line_str(line),
+                    font,
+                    color,
+                    clip,
+                );
+            }
+        } else {
+            for (i, entry) in self.files_entries.iter().take(self.files_count).enumerate() {
+                let mut line = [0u8; CONTENT_LINE_MAX];
+                let mut pos = 0usize;
+                line_put(&mut line, &mut pos, entry.name_str());
+                if entry.name_str() == ".." {
+                    // Parent pseudo-entry: plain "..".
+                } else if entry.is_dir {
+                    line_put(&mut line, &mut pos, "/");
+                } else {
+                    line_put(&mut line, &mut pos, " ");
+                    line_put_dec(&mut line, &mut pos, entry.size);
+                }
+                let text = core::str::from_utf8(&line[..pos]).unwrap_or("");
+                fb.draw_text_clipped(
+                    x,
+                    y0 + (i as i32 + 1) * CONTENT_PITCH,
+                    text,
+                    font,
+                    color,
+                    clip,
+                );
+            }
+        }
+    }
+
+    fn draw_terminal_prompt(
+        &self,
+        fb: &mut Framebuffer,
+        win: &Window,
+        font: &BitmapFont,
+        color: GfxColor,
+        clip: Rect,
+    ) {
+        if self.terminal_count >= CONTENT_LINES {
+            return;
+        }
+        let mut line = [0u8; CONTENT_LINE_MAX];
+        line[..TERM_PROMPT.len()].copy_from_slice(TERM_PROMPT.as_bytes());
+        let ilen = self.term_input_len.min(TERM_INPUT_MAX);
+        line[TERM_PROMPT.len()..TERM_PROMPT.len() + ilen].copy_from_slice(&self.term_input[..ilen]);
+        let text = core::str::from_utf8(&line[..TERM_PROMPT.len() + ilen]).unwrap_or("");
+        fb.draw_text_clipped(
+            win.rect.x + 10,
+            win.rect.y + TITLE_BAR_H + 10 + self.terminal_count as i32 * CONTENT_PITCH,
+            text,
+            font,
+            color,
+            clip,
+        );
+    }
+
+    /// Left pointer press: focus the topmost window under the
+    /// point; on a title bar (outside the close button) begin a
+    /// drag, on the close button arm it for `pointer_up`.
+    pub fn pointer_down(&mut self, x: i32, y: i32) -> DesktopAction {
+        self.sync_apps();
+        self.drag_id = None;
+        self.press_close = None;
+        for z in (0..self.wm.count()).rev() {
+            if let Some(w) = self.wm.window_at_z(z) {
+                if w.rect.contains(x, y) {
+                    let id = w.id;
+                    self.wm.focus(id);
+                    if window_close_rect(&w).contains(x, y) {
+                        self.press_close = Some(id);
+                    } else if y < w.rect.y + TITLE_BAR_H {
+                        self.drag_id = Some(id);
+                        self.drag_last_x = x;
+                        self.drag_last_y = y;
+                    }
+                    return DesktopAction::FocusWindow(id);
+                }
+            }
+        }
+        DesktopAction::None
+    }
+
+    /// Pointer motion: while dragging, move the window by the
+    /// pointer delta. Returns true when a window moved.
+    pub fn pointer_move(&mut self, x: i32, y: i32) -> bool {
+        let Some(id) = self.drag_id else {
+            return false;
+        };
+        let dx = x - self.drag_last_x;
+        let dy = y - self.drag_last_y;
+        self.drag_last_x = x;
+        self.drag_last_y = y;
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.wm.move_by(id, dx, dy)
+    }
+
+    /// Left pointer release: finish a close-button press (when
+    /// released over the button), finish a drag (clamping the
+    /// window on-screen), otherwise route a full click.
+    pub fn pointer_up(&mut self, x: i32, y: i32, sw: i32, sh: i32) -> DesktopAction {
+        if let Some(id) = self.press_close.take() {
+            if let Some(w) = self.wm.get(id) {
+                if window_close_rect(&w).contains(x, y) {
+                    self.wm.close(id);
+                    self.sync_apps();
+                    return DesktopAction::CloseWindow(id);
+                }
+            }
+        }
+        if let Some(id) = self.drag_id.take() {
+            self.wm.clamp_all(sw, sh);
+            return DesktopAction::FocusWindow(id);
+        }
+        self.click(x, y, sw, sh)
+    }
+
+    /// Window currently being dragged by the pointer, if any.
+    pub fn dragging(&self) -> Option<u32> {
+        self.drag_id
+    }
+
     fn lines_for(&self, app: AppKind) -> (&[[u8; CONTENT_LINE_MAX]], usize, GfxColor) {
         match app {
             AppKind::Terminal => (&self.terminal_lines, self.terminal_count, rgb(74, 222, 128)),
-            AppKind::Files => (&self.files_lines, self.files_count, rgb(226, 232, 240)),
+            AppKind::Files => (&self.view_lines[..0], 0, rgb(226, 232, 240)),
             AppKind::About => (&self.about_lines, self.about_count, rgb(252, 211, 77)),
         }
     }
@@ -4686,16 +5392,35 @@ impl Desktop {
                 win.rect.w - 2,
                 win.rect.h - TITLE_BAR_H - 2,
             );
-            let (lines, count, color) = self.lines_for(app);
-            for (i, line) in lines.iter().enumerate().take(count) {
-                fb.draw_text_clipped(
-                    win.rect.x + 10,
-                    win.rect.y + TITLE_BAR_H + 10 + i as i32 * 24,
-                    line_str(line),
-                    &font,
-                    color,
-                    clip,
-                );
+            match app {
+                AppKind::Files => self.draw_files(fb, &win, &font, clip),
+                AppKind::Terminal => {
+                    let (lines, count, color) = self.lines_for(app);
+                    for (i, line) in lines.iter().enumerate().take(count) {
+                        fb.draw_text_clipped(
+                            win.rect.x + 10,
+                            win.rect.y + TITLE_BAR_H + 10 + i as i32 * CONTENT_PITCH,
+                            line_str(line),
+                            &font,
+                            color,
+                            clip,
+                        );
+                    }
+                    self.draw_terminal_prompt(fb, &win, &font, color, clip);
+                }
+                AppKind::About => {
+                    let (lines, count, color) = self.lines_for(app);
+                    for (i, line) in lines.iter().enumerate().take(count) {
+                        fb.draw_text_clipped(
+                            win.rect.x + 10,
+                            win.rect.y + TITLE_BAR_H + 10 + i as i32 * CONTENT_PITCH,
+                            line_str(line),
+                            &font,
+                            color,
+                            clip,
+                        );
+                    }
+                }
             }
         }
     }
@@ -4827,6 +5552,7 @@ impl Desktop {
     /// contents, taskbar, and the start menu when open.
     pub fn render(&mut self, fb: &mut Framebuffer, theme: &Theme) {
         self.sync_apps();
+        self.refresh_about();
         paint_background(fb, theme);
         self.draw_icons(fb);
         paint_windows(fb, &self.wm, theme);
@@ -7268,7 +7994,14 @@ mod tests {
         let (mut desk, _computer, _folder, _txt) = demo_desktop();
         desk.set_clock_secs(3723); // 01:02:03
         desk.set_terminal_lines(&["SuperOS 0.13.0 kernel", "IPv4 10.0.2.15", "M08/M10 ready"]);
-        desk.set_files_lines(&["SUPEROS.TXT 1408", "FONT.PSF 3832", "EFI"]);
+        desk.set_files_listing(
+            "/",
+            &[
+                FilesEntry::new("SUPEROS.TXT", 1408, false),
+                FilesEntry::new("FONT.PSF", 3832, false),
+                FilesEntry::new("EFI", 0, true),
+            ],
+        );
         let t = desk
             .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
             .unwrap();
@@ -7316,5 +8049,382 @@ mod tests {
             fb.get_pixel(menu.x + 15, menu.y + 15),
             Some(AppKind::Terminal.body_color())
         );
+    }
+
+    fn key_ev(ascii: u8) -> KeyEvent {
+        KeyEvent {
+            ascii,
+            pressed: true,
+        }
+    }
+
+    fn type_into(desk: &mut Desktop, s: &str) {
+        for &b in s.as_bytes() {
+            desk.key_event(key_ev(b));
+        }
+        desk.key_event(key_ev(b'\n'));
+    }
+
+    fn term_has(desk: &Desktop, needle: &str) -> bool {
+        (0..desk.terminal_history_count()).any(|i| {
+            desk.terminal_line(i)
+                .map(|l| l.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn demo_system_info() -> SystemInfo {
+        SystemInfo::new("10.0.2.15/24 gw 10.0.2.2", "TestCPU 3000", 3, 11, 11, 3)
+    }
+
+    fn demo_root_entries() -> [FilesEntry; 3] {
+        [
+            FilesEntry::new("SUPEROS.TXT", 1408, false),
+            FilesEntry::new("FONT.PSF", 3832, false),
+            FilesEntry::new("EFI", 0, true),
+        ]
+    }
+
+    #[test]
+    fn pointer_drag_moves_window_and_release_ends_it() {
+        let mut desk = Desktop::new();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        // Press on the title bar (clear of the control squares).
+        assert_eq!(desk.pointer_down(200, 90), DesktopAction::FocusWindow(t));
+        assert_eq!(desk.dragging(), Some(t));
+        assert!(desk.pointer_move(260, 140));
+        assert_eq!(
+            desk.wm().get(t).unwrap().rect,
+            Rect::new(156, 122, 460, 270)
+        );
+        assert!(desk.wm().damage().is_some());
+        // Release finishes the drag; later motion moves nothing.
+        assert_eq!(
+            desk.pointer_up(300, 170, 1024, 768),
+            DesktopAction::FocusWindow(t)
+        );
+        assert_eq!(desk.dragging(), None);
+        assert!(!desk.pointer_move(400, 300));
+        assert_eq!(
+            desk.wm().get(t).unwrap().rect,
+            Rect::new(156, 122, 460, 270)
+        );
+    }
+
+    #[test]
+    fn pointer_drag_clamps_on_release() {
+        let mut desk = Desktop::new();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        desk.pointer_down(200, 90);
+        desk.pointer_move(-400, -300);
+        desk.pointer_up(-400, -300, 800, 600);
+        let rect = desk.wm().get(t).unwrap().rect;
+        assert_eq!(rect.x, 0);
+        assert_eq!(rect.y, 0);
+    }
+
+    #[test]
+    fn pointer_press_release_on_icon_selects_then_opens() {
+        let (mut desk, _computer, folder, _txt) = demo_desktop();
+        let rect = desk.icon_rect(folder).unwrap();
+        let (cx, cy) = (rect.x + 28, rect.y + rect.h / 2);
+        assert_eq!(desk.pointer_down(cx, cy), DesktopAction::None);
+        assert_eq!(
+            desk.pointer_up(cx, cy, 1024, 768),
+            DesktopAction::SelectIcon(folder)
+        );
+        // Second press/release activates: Files opens.
+        desk.pointer_down(cx, cy);
+        assert_eq!(
+            desk.pointer_up(cx, cy, 1024, 768),
+            DesktopAction::OpenApp(AppKind::Files)
+        );
+        let f = desk
+            .open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        assert_eq!(desk.wm().count(), 1);
+        // Activation cleared the selection: press/release once
+        // re-selects, twice re-activates the same window.
+        desk.pointer_down(cx, cy);
+        assert_eq!(
+            desk.pointer_up(cx, cy, 1024, 768),
+            DesktopAction::SelectIcon(folder)
+        );
+        desk.pointer_down(cx, cy);
+        assert_eq!(
+            desk.pointer_up(cx, cy, 1024, 768),
+            DesktopAction::OpenApp(AppKind::Files)
+        );
+        assert_eq!(
+            desk.open_app(AppKind::Files, Rect::new(0, 0, 10, 10)),
+            Some(f)
+        );
+        assert_eq!(desk.wm().count(), 1);
+    }
+
+    #[test]
+    fn close_button_closes_window_via_click_and_pointer() {
+        let mut desk = Desktop::new();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        let close = window_close_rect(&desk.wm().get(t).unwrap());
+        let down = desk.pointer_down(close.x + 6, close.y + 6);
+        assert_eq!(down, DesktopAction::FocusWindow(t));
+        // Releasing off the button does not close.
+        assert_eq!(
+            desk.pointer_up(150, 90, 1024, 768),
+            DesktopAction::FocusWindow(t)
+        );
+        assert!(desk.wm().get(t).is_some());
+        // Press + release on the button closes it.
+        desk.pointer_down(close.x + 6, close.y + 6);
+        assert_eq!(
+            desk.pointer_up(close.x + 6, close.y + 6, 1024, 768),
+            DesktopAction::CloseWindow(t)
+        );
+        assert!(desk.wm().get(t).is_none());
+        assert_eq!(desk.app_of_window(t), None);
+        // Plain click routing honours the button too.
+        let a = desk
+            .open_app(AppKind::About, Rect::new(150, 330, 380, 210))
+            .unwrap();
+        let close_a = window_close_rect(&desk.wm().get(a).unwrap());
+        assert_eq!(
+            desk.click(close_a.x + 6, close_a.y + 6, 1024, 768),
+            DesktopAction::CloseWindow(a)
+        );
+        assert_eq!(desk.wm().count(), 0);
+    }
+
+    #[test]
+    fn terminal_typing_executes_commands() {
+        let mut desk = Desktop::new();
+        desk.set_system_info(demo_system_info());
+        desk.set_files_listing("/", &demo_root_entries());
+        desk.set_terminal_lines(&["SuperOS 0.14.0 kernel", "M08/M10 ready"]);
+        desk.set_clock_secs(3723); // 01:02:03
+        desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        assert_eq!(desk.wm().focused(), Some(t));
+
+        // Release events never type.
+        desk.key_event(KeyEvent {
+            ascii: b'x',
+            pressed: false,
+        });
+        assert_eq!(desk.terminal_input_str(), "");
+
+        type_into(&mut desk, "ver");
+        assert!(term_has(&desk, "SuperOS 0.14.0 (M14 System Applications)"));
+        assert!(term_has(&desk, "user@superOS:~$ ver"));
+        type_into(&mut desk, "help");
+        assert!(term_has(&desk, "cmds: help echo ip ls"));
+        type_into(&mut desk, "echo hello world");
+        assert!(term_has(&desk, "hello world"));
+        type_into(&mut desk, "ip");
+        assert!(term_has(&desk, "10.0.2.15/24 gw 10.0.2.2"));
+        type_into(&mut desk, "devices");
+        assert!(term_has(&desk, "devices 11/11"));
+        type_into(&mut desk, "uptime");
+        assert!(term_has(&desk, "uptime 01:02:03"));
+        type_into(&mut desk, "ls");
+        assert!(term_has(&desk, "SUPEROS.TXT"));
+        assert!(term_has(&desk, "EFI/"));
+        type_into(&mut desk, "xyzzy");
+        assert!(term_has(&desk, "sh: unknown command: xyzzy"));
+        // Bare Enter echoes another prompt line; at the cap the
+        // oldest line scrolls out and the count stays pinned.
+        assert_eq!(desk.terminal_history_count(), TERM_HISTORY_MAX);
+        desk.key_event(key_ev(b'\n'));
+        assert_eq!(desk.terminal_history_count(), TERM_HISTORY_MAX);
+        // Clear wipes the history (and leaves a bare prompt).
+        type_into(&mut desk, "clear");
+        assert_eq!(desk.terminal_history_count(), 0);
+        type_into(&mut desk, "ver");
+        assert!(term_has(&desk, "SuperOS 0.14.0"));
+    }
+
+    #[test]
+    fn terminal_backspace_edits_input() {
+        let mut desk = Desktop::new();
+        desk.open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        for &b in b"vex" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.terminal_input_str(), "vex");
+        desk.key_event(key_ev(8));
+        assert_eq!(desk.terminal_input_str(), "ve");
+        desk.key_event(key_ev(b'r'));
+        assert_eq!(desk.terminal_input_str(), "ver");
+        desk.key_event(key_ev(b'\n'));
+        assert!(term_has(&desk, "SuperOS 0.14.0"));
+        // Backspace on empty input is a harmless no-op.
+        desk.key_event(key_ev(8));
+        assert_eq!(desk.terminal_input_str(), "");
+    }
+
+    #[test]
+    fn terminal_keys_only_land_when_terminal_focused() {
+        let mut desk = Desktop::new();
+        desk.open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        let f = desk
+            .open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        assert_eq!(desk.wm().focused(), Some(f));
+        type_into(&mut desk, "ver");
+        assert_eq!(desk.terminal_input_str(), "");
+        assert_eq!(desk.terminal_history_count(), 0);
+        // Tab cycles focus back to the Terminal (wraps z-order).
+        let action = desk.key_event(key_ev(b'\t'));
+        assert_eq!(
+            action,
+            DesktopAction::FocusWindow(desk.wm().focused().unwrap())
+        );
+        assert_eq!(
+            desk.app_of_window(desk.wm().focused().unwrap()),
+            Some(AppKind::Terminal)
+        );
+        type_into(&mut desk, "ver");
+        assert!(term_has(&desk, "SuperOS 0.14.0"));
+        // Esc closes an open start menu.
+        let sb = Desktop::start_button_rect(768);
+        desk.click(sb.x + 10, sb.y + 10, 1024, 768);
+        assert!(desk.start_open());
+        desk.key_event(key_ev(27));
+        assert!(!desk.start_open());
+    }
+
+    #[test]
+    fn files_clicks_route_navigation_actions() {
+        let mut desk = Desktop::new();
+        desk.set_files_listing("/", &demo_root_entries());
+        let f = desk
+            .open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
+            .unwrap();
+        let text_top = 170 + TITLE_BAR_H + 10;
+        // Entry rows: line3 = EFI (header + idx2).
+        let y_efi = text_top + 3 * CONTENT_PITCH + 5;
+        assert_eq!(
+            desk.click(500, y_efi, 1024, 768),
+            DesktopAction::FilesActivate(2)
+        );
+        let entry = desk.files_entry(2).unwrap();
+        assert_eq!(entry.name_str(), "EFI");
+        assert!(entry.is_dir);
+        // Header row goes back.
+        assert_eq!(
+            desk.click(500, text_top + 5, 1024, 768),
+            DesktopAction::FilesBack
+        );
+        // Title bar and empty rows just focus the window.
+        assert_eq!(
+            desk.click(500, 180, 1024, 768),
+            DesktopAction::FocusWindow(f)
+        );
+        let y_empty = text_top + 6 * CONTENT_PITCH + 5;
+        assert_eq!(
+            desk.click(500, y_empty, 1024, 768),
+            DesktopAction::FocusWindow(f)
+        );
+        // Nested listing: ".." is entry 0 on line 1.
+        desk.set_files_listing(
+            "/EFI",
+            &[
+                FilesEntry::new("..", 0, true),
+                FilesEntry::new("BOOT", 0, true),
+            ],
+        );
+        assert_eq!(desk.files_path_str(), "/EFI");
+        let y_parent = text_top + CONTENT_PITCH + 5;
+        assert_eq!(
+            desk.click(500, y_parent, 1024, 768),
+            DesktopAction::FilesActivate(0)
+        );
+        assert_eq!(desk.files_entry(0).unwrap().name_str(), "..");
+        // File view: any body click goes back to the listing.
+        desk.show_file("BOOTX64.EFI", &["MZ header line", "second line"]);
+        assert!(desk.is_viewing_file());
+        assert_eq!(desk.click(500, y_efi, 1024, 768), DesktopAction::FilesBack);
+        desk.show_listing();
+        assert!(!desk.is_viewing_file());
+        assert_eq!(desk.files_entry_count(), 2);
+    }
+
+    #[test]
+    fn about_refresh_uses_system_info_and_clock() {
+        let mut desk = Desktop::new();
+        desk.set_system_info(demo_system_info());
+        desk.set_clock_secs(65);
+        desk.open_app(AppKind::About, Rect::new(150, 330, 380, 210))
+            .unwrap();
+        let mut px = vec![0u32; 64 * 48];
+        let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+        let about_line = |i: usize| line_str(&desk.about_lines[i]);
+        assert_eq!(about_line(0), "SuperOS 0.14.0");
+        assert_eq!(about_line(1), "TestCPU 3000");
+        assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
+        assert_eq!(about_line(3), "Devices 11/11");
+        assert_eq!(about_line(4), "Tasks 3");
+        assert_eq!(about_line(5), "ESP entries 3");
+        assert_eq!(about_line(6), "Uptime 00:01:05");
+        // Clock advances refresh the uptime line on re-render.
+        desk.set_clock_secs(3661);
+        desk.render(&mut fb, &DEFAULT_THEME);
+        assert_eq!(line_str(&desk.about_lines[6]), "Uptime 01:01:01");
+        // Fresh desktop (no info installed) uses fallbacks.
+        let mut bare = Desktop::new();
+        bare.refresh_about();
+        assert_eq!(line_str(&bare.about_lines[1]), "x86_64 UEFI");
+        assert_eq!(line_str(&bare.about_lines[2]), "IPv4 none (network down)");
+    }
+
+    #[test]
+    fn render_shows_terminal_prompt_with_input() {
+        let (mut desk, _, _, _) = demo_desktop();
+        let t = desk
+            .open_app(AppKind::Terminal, Rect::new(96, 72, 460, 270))
+            .unwrap();
+        for &b in b"ver" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.terminal_input_str(), "ver");
+        let mut px = vec![0u32; 1024 * 768];
+        let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+        let rect = desk.wm().get(t).unwrap().rect;
+        let prompt_y = rect.y + TITLE_BAR_H + 10; // history empty: first row
+        assert_eq!(desk.terminal_history_count(), 0);
+        let ink = count_color(&fb, rgb(74, 222, 128), rect.x + 10, prompt_y, 320, 20);
+        assert!(ink > 100, "prompt ink={ink}");
+    }
+
+    #[test]
+    fn system_info_and_entry_constructors_truncate() {
+        let info = SystemInfo::new(
+            "1234567890123456789012345678901234567890123456789012345",
+            "12345678901234567890123456789012345",
+            3,
+            11,
+            11,
+            3,
+        );
+        assert_eq!(info.ip_len, 48);
+        assert_eq!(info.cpu_len, 32);
+        assert_eq!(info.ip_str().len(), 48);
+        let entry = FilesEntry::new("123456789012345678901234567890", 9, false);
+        assert_eq!(entry.len, 24);
+        assert_eq!(entry.name_str().len(), 24);
+        assert_eq!(entry.size, 9);
     }
 }

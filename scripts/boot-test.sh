@@ -81,8 +81,16 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
             # M13+ gate: the desktop shell (icons, start menu,
             # taskbar, click routing) must verify.
             if grep -q "M13: desktop verified ok=true" "$LOG"; then
-              echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13 verifications found in serial log"
-              exit 0
+              # M14+ gate: the system applications (terminal
+              # commands, Files navigation, pointer drag, live
+              # input) must verify.
+              if grep -q "M14: applications verified ok=true" "$LOG"; then
+                echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13/M14 verifications found in serial log"
+                exit 0
+              fi
+              echo "BOOT TEST FAIL: M08-M13 verified but M14 applications verification missing" >&2
+              cat "$LOG" >&2
+              exit 1
             fi
             echo "BOOT TEST FAIL: M08-M12 verified but M13 desktop verification missing" >&2
             cat "$LOG" >&2
