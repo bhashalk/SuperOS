@@ -10,7 +10,7 @@ recorded in `docs/milestones/`).
 | M00       | Read-only repository audit          | ✅ Preliminary audit done (`docs/audit/`) |
 | M01       | Kernel Foundation (UEFI boot)       | ✅ Complete (CI run 52697280885) |
 | M02       | CPU Foundations (GDT/IDT, paging)   | ✅ Complete (CI run 52699347681) |
-| M03       | CPU Architecture and SMP            | 🔄 Implemented, CI pending |
+| M03       | CPU Architecture and SMP            | ✅ Complete (CI run 52702746810) |
 | M04       | Process and Thread Scheduler        | ⬜ Planned |
 | M05       | System Calls and IPC                | ⬜ Planned |
 | M06       | Kernel Heap and Memory Hardening    | ⬜ Planned |
