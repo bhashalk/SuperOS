@@ -2820,6 +2820,11 @@ impl Apic {
 static LAPIC_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
 /// LAPIC timer ticks seen on vector 64 (M03 self-test evidence).
 static LAPIC_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// TEMP-DIAG: mainline phase progress (incremented between
+/// boot phases); the tick handler dumps scheduler state if
+/// it stalls, to identify a frozen mainline task.
+static MAIN_PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// BSP IDT base, published so APs can lidt the same table.
 static IDT_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
 /// Per-AP "reached long mode" handshake flags, indexed by LAPIC id.
@@ -3222,6 +3227,38 @@ fn switch_context(old_id: usize, new_id: usize) {
 /// resuming handler to release it later. No tick can land between
 /// release and switch — interrupts are off in these paths.
 fn scheduler_on_tick() {
+    // TEMP-DIAG stall detector: if the mainline has not
+    // advanced a phase for >600 ticks, dump the scheduler
+    // state once so the frozen task/state is visible.
+    {
+        static LAST_PROG: AtomicU64 = AtomicU64::new(0);
+        static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+        static DUMPED: AtomicBool = AtomicBool::new(false);
+        let prog = MAIN_PROGRESS.load(Ordering::Relaxed);
+        let now = LAPIC_TICKS.load(Ordering::Relaxed);
+        if prog != LAST_PROG.load(Ordering::Relaxed) {
+            LAST_PROG.store(prog, Ordering::Relaxed);
+            LAST_TICK.store(now, Ordering::Relaxed);
+            DUMPED.store(false, Ordering::Relaxed);
+        } else if now.wrapping_sub(LAST_TICK.load(Ordering::Relaxed)) > 600
+            && !DUMPED.swap(true, Ordering::Relaxed)
+        {
+            let cur = CURRENT_TASK.load(Ordering::Relaxed);
+            let mut states = [0u8; 9];
+            for (i, st) in states.iter_mut().enumerate() {
+                *st = TASKS[i].state.load(Ordering::Relaxed);
+            }
+            let mut serial = SerialPort;
+            let _ = writeln!(
+                serial,
+                "STALL cur={} prog={} lock={} states={:?}",
+                cur,
+                prog,
+                SCHED_LOCK.load(Ordering::Relaxed),
+                states
+            );
+        }
+    }
     if SCHED_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -4373,10 +4410,13 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         isolation_ok
     );
 
+    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let networking_ok = network_phase(&mut serial);
 
+    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let graphics_ok = graphics_phase(&mut serial, gop_info, storage_vfs.as_mut());
 
+    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let windows_ok = window_phase(&mut serial, gop_info);
 
     let (
@@ -4389,8 +4429,10 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         config_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
+    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let audio_ok = audio_phase(&mut serial);
 
+    MAIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
     let power_ok = power_phase(&mut serial);
 
     // M18: full-system integration -- aggregated report plus a
@@ -7688,12 +7730,81 @@ fn desktop_phase(
         ok
     };
     let vfs_write_ok = {
-        // TEMP-DIAG-A: block stubbed to bisect post-session hang.
+        // Refocus the Terminal (the Install app took focus).
+        // Try title-bar/body points that fall outside the
+        // Install window until the Terminal holds focus.
+        let trect = desk
+            .wm()
+            .get(term_id)
+            .map(|w| w.rect)
+            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+        for (fx, fy) in [
+            (trect.x + trect.w - 40, trect.y + 14),
+            (trect.x + 10, trect.y + 40),
+            (trect.x + trect.w - 40, trect.y + trect.h - 30),
+        ] {
+            if desk.wm().focused() == Some(term_id) {
+                break;
+            }
+            desk.pointer_down(fx, fy);
+            desk.pointer_up(fx, fy, sw, sh);
+        }
+        let type_line = |desk: &mut Desktop, text: &[u8]| {
+            for &ch in text {
+                desk.key_event(KeyEvent {
+                    ascii: ch,
+                    pressed: true,
+                });
+            }
+            desk.key_event(KeyEvent {
+                ascii: b'\n',
+                pressed: true,
+            })
+        };
+        let mut ok;
+        // `note beta-ready`: write /NOTE.TXT and read it back.
+        let act = type_line(&mut desk, b"note beta-ready");
+        ok = act == DesktopAction::NoteRequest;
+        if ok {
+            let payload: Vec<u8> = desk.pending_note().to_vec();
+            let written = match storage.as_mut() {
+                Some(m) => {
+                    m.write_file_create("/NOTE.TXT", &payload).is_ok()
+                        && esp_read_all(m, "/NOTE.TXT").as_deref() == Some(payload.as_slice())
+                }
+                None => false,
+            };
+            desk.term_push_line(if written {
+                "note: written and verified"
+            } else {
+                "note: write failed"
+            });
+            ok = written;
+        }
+        // `del`: remove /NOTE.TXT and confirm it is gone.
+        if ok {
+            let act = type_line(&mut desk, b"del");
+            ok = act == DesktopAction::DeleteNoteRequest;
+            if ok {
+                let deleted = match storage.as_mut() {
+                    Some(m) => m.delete_file("/NOTE.TXT").is_ok() && m.lookup("/NOTE.TXT").is_err(),
+                    None => false,
+                };
+                desk.term_push_line(if deleted {
+                    "del: NOTE.TXT removed"
+                } else {
+                    "del: remove failed"
+                });
+                ok = deleted;
+            }
+        }
         let _ = writeln!(
             serial,
-            "M20: vfs write verified ok=false term_focused=diagA"
+            "M20: vfs write verified ok={} term_focused={}",
+            ok,
+            desk.wm().focused() == Some(term_id)
         );
-        false
+        ok
     };
 
     // -- Render and probe (rectangles derived from live state).
