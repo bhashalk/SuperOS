@@ -1,18 +1,16 @@
-//! Interrupt stubs for vectors 0..=47 (M02).
-//!
-//! Each stub normalises the stack frame to a uniform layout and jumps
-//! to `superos_common_handler`:
+//! Interrupt stubs for the installed vectors (M02+M03).
 //! ```text
 //!   [rsp+0]  vector number (pushed by the stub)
 //!   [rsp+8]  error code (pushed by CPU, or a dummy 0 from the stub)
 //!   [rsp+16] RIP, [rsp+24] CS, [rsp+32] RFLAGS (pushed by CPU)
 //! ```
 //! Vectors with a CPU-pushed error code (8, 10-14, 17, 21, 29, 30) skip
-//! the dummy push. The common handler saves the caller-saved registers
-//! plus rbp, aligns the stack, and calls the Rust dispatcher
-//! (`superos_kernel_handler`), matching `InterruptFrame` in `main.rs`.
-//! The stubs below were generated once and are maintained as plain
-//! source; keep the stub order and `superos_stub_address` in sync.
+//! the dummy push. Installed vectors: 0-47 (exceptions + PIC IRQs),
+//! 64 (LAPIC timer), 65 (IPI), 255 (LAPIC spurious). The common handler
+//! saves registers, aligns the stack, and calls the Rust dispatcher
+//! (`superos_kernel_handler`, `extern "sysv64"`, frame pointer in RDI),
+//! matching `InterruptFrame` in `main.rs`.
+//! Keep the stub list and `superos_stub_address` in sync when editing.
 
 use core::arch::global_asm;
 
@@ -247,6 +245,21 @@ global_asm!(
     "push 0", // dummy error code: keeps the frame layout uniform
     "push 47",
     "jmp superos_common_handler",
+    ".global superos_int_stub_64",
+    "superos_int_stub_64:",
+    "push 0", // dummy error code: keeps the frame layout uniform
+    "push 64",
+    "jmp superos_common_handler",
+    ".global superos_int_stub_65",
+    "superos_int_stub_65:",
+    "push 0", // dummy error code: keeps the frame layout uniform
+    "push 65",
+    "jmp superos_common_handler",
+    ".global superos_int_stub_255",
+    "superos_int_stub_255:",
+    "push 0", // dummy error code: keeps the frame layout uniform
+    "push 255",
+    "jmp superos_common_handler",
     ".global superos_common_handler",
     "superos_common_handler:",
     "push rax",
@@ -261,7 +274,7 @@ global_asm!(
     "push rbp",
     "mov rbp, rsp", // rbp = frame pointer (base of saved registers)
     "and rsp, -16", // SysV stack alignment for the call
-    "mov rdi, rbp",
+    "mov rdi, rbp", // handler is extern "sysv64": first arg in RDI
     "call superos_kernel_handler",
     "mov rsp, rbp",
     "pop rbp",
@@ -275,7 +288,7 @@ global_asm!(
     "pop rcx",
     "pop rax",
     "add rsp, 16", // pop vector + error code slots
-    "iretq",
+    "iretq"
 );
 
 extern "C" {
@@ -327,10 +340,13 @@ extern "C" {
     pub fn superos_int_stub_45();
     pub fn superos_int_stub_46();
     pub fn superos_int_stub_47();
+    pub fn superos_int_stub_64();
+    pub fn superos_int_stub_65();
+    pub fn superos_int_stub_255();
 }
 
-/// Address of the assembly stub for `vector` (0..=47).
-/// Falls back to stub 0 for out-of-range vectors (never installed).
+/// Address of the assembly stub for `vector`.
+/// Falls back to stub 0 for vectors that are never installed.
 pub fn superos_stub_address(vector: u8) -> u64 {
     match vector {
         0 => superos_int_stub_0 as *const () as u64,
@@ -381,6 +397,9 @@ pub fn superos_stub_address(vector: u8) -> u64 {
         45 => superos_int_stub_45 as *const () as u64,
         46 => superos_int_stub_46 as *const () as u64,
         47 => superos_int_stub_47 as *const () as u64,
+        64 => superos_int_stub_64 as *const () as u64,
+        65 => superos_int_stub_65 as *const () as u64,
+        255 => superos_int_stub_255 as *const () as u64,
         _ => superos_int_stub_0 as *const () as u64,
     }
 }

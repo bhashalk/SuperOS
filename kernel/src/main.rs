@@ -1,4 +1,4 @@
-//! SuperOS kernel binary — UEFI application entry point (M02).
+//! SuperOS kernel binary — UEFI application entry point (M03).
 //!
 //! Boot flow:
 //! 1. Bring up COM1 serial logging; print firmware info + hello line.
@@ -9,10 +9,13 @@
 //!    and program the PIT channel 0 at ~100 Hz.
 //! 5. Enable paging with our own page tables (identity map, 0-4 GiB
 //!    via 1 GiB pages) — addresses the firmware left us with stay valid.
-//! 6. `ExitBootServices`.
-//! 7. Self-tests: `int3` proves the IDT exception path (handler resumes);
+//! 6. M03: CPUID feature detection, LAPIC/IOAPIC initialisation,
+//!    LAPIC-timer arming (vector 64) and serial AP bring-up via
+//!    INIT/SIPI (trampoline at physical 0x8000).
+//! 7. `ExitBootServices`.
+//! 8. Self-tests: `int3` proves the IDT exception path (handler resumes);
 //!    unmasking IRQ0 + `sti` + `hlt` proves the timer interrupt path.
-//! 8. Emit the boot-success marker on serial and halt.
+//! 9. Emit the boot-success marker on serial and halt.
 
 #![no_std]
 #![no_main]
@@ -24,11 +27,13 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use superos_kernel::{
-    huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel, TablePointer, BOOT_OK_MARKER,
-    IDT_GATE_INTERRUPT, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, PAGE_PRESENT,
-    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
+    brand_string, huge_1gib_entry, make_idt_entry, memory_map_summary, pack_pixel,
+    parse_address_sizes, parse_extended_leaf, parse_leaf1, parse_logical_processors, TablePointer,
+    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER, IDT_GATE_INTERRUPT,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
 };
 
 mod stubs;
@@ -521,11 +526,28 @@ fn build_and_load_idt(serial: &mut SerialPort) {
             (*idt)[vector as usize] = entry;
         }
     }
+    // M03: LAPIC timer (64), IPI (65) and spurious (255) gates.
+    for vector in [64u8, 65, 255] {
+        let entry = make_idt_entry(
+            superos_stub_address(vector),
+            KERNEL_CODE_SELECTOR,
+            IDT_GATE_INTERRUPT,
+        );
+        // SAFETY: every listed vector is < 256, in bounds for the table.
+        unsafe {
+            (*idt)[vector as usize] = entry;
+        }
+    }
+    // Published so APs can lidt the same table (see ap_entry_inner).
+    IDT_BASE_ADDR.store(idt.addr() as u64, Ordering::Relaxed);
     let pointer = TablePointer::idt(idt.addr() as u64);
     // SAFETY: `pointer` describes the static IDT_ENTRIES table, which
     // outlives the call and is never moved afterwards.
     unsafe { lidt(&pointer) };
-    let _ = writeln!(serial, "M02: IDT loaded (vectors 0-47 installed)");
+    let _ = writeln!(
+        serial,
+        "M02: IDT loaded (vectors 0-47, 64, 65, 255 installed)"
+    );
 }
 
 /// Remap both 8259 PICs to vectors 32-47 and mask every IRQ line.
@@ -620,8 +642,10 @@ pub struct InterruptFrame {
 }
 
 /// Rust side of the interrupt common stub. Vector 32 (timer IRQ) ticks
-/// and EOIs; vector 3 (#BP) logs and returns so execution resumes;
-/// every other exception is fatal in M02 and halts the machine.
+/// and EOIs to the PIC; vector 64 (LAPIC timer) ticks and EOIs to the
+/// LAPIC; vectors 65/255 are accepted silently; vector 3 (#BP) logs
+/// and returns so execution resumes; every other exception is fatal
+/// and halts the machine.
 ///
 /// The `sysv64` ABI is deliberate: this target's default `extern "C"`
 /// is the Microsoft x64 convention (first argument in RCX), while the
@@ -650,6 +674,20 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
                 }
             }
         }
+        64 => {
+            // LAPIC timer (M03 self-test): count it and EOI the LAPIC.
+            LAPIC_TICKS.fetch_add(1, Ordering::Relaxed);
+            let base = LAPIC_BASE_ADDR.load(Ordering::Relaxed);
+            if base != 0 {
+                Apic::new(base).write(LAPIC_EOI, 0);
+            }
+        }
+        65 => {
+            // IPI vector: reserved, nothing to do in M03.
+        }
+        255 => {
+            // LAPIC spurious interrupt (enabled vector): no EOI per spec.
+        }
         3 => {
             let mut serial = SerialPort;
             let _ = writeln!(
@@ -674,6 +712,351 @@ pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFram
             }
             debug_exit(0xEE);
             hang_forever();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// CPU architecture, APIC and SMP (M03)
+// ---------------------------------------------------------------------
+
+/// AP startup trampoline binary, linked at physical 0x8000.
+/// Regenerate with `scripts/build-trampoline.sh` (see `boot/ap_trampoline.s`).
+static TRAMPOLINE_BIN: &[u8] = include_bytes!("../../boot/ap_trampoline.bin");
+
+#[derive(Debug, Clone, Copy)]
+struct CpuidRegs {
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+}
+
+fn cpuid_count(leaf: u32, subleaf: u32) -> CpuidRegs {
+    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+    unsafe {
+        // EBX is callee-saved and reserved by LLVM as an asm operand,
+        // so it is preserved around the instruction and copied out.
+        asm!(
+            "push rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "pop rbx",
+            in("eax") leaf,
+            in("ecx") subleaf,
+            lateout("eax") eax,
+            ebx_out = out(reg) ebx,
+            lateout("ecx") ecx,
+            out("edx") edx,
+            options(nomem, preserves_flags)
+        );
+    }
+    CpuidRegs { eax, ebx, ecx, edx }
+}
+
+fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+#[allow(dead_code)] // kept for later milestones (x2APIC enable, etc.)
+fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+fn read_cr3() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!(
+            "mov {dst}, cr3",
+            dst = out(reg) value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+/// Busy-wait for `cycles` TSC cycles (INIT/SIPI settling delays).
+fn wait_tsc_cycles(cycles: u64) {
+    if cycles == 0 {
+        return;
+    }
+    let start = rdtsc();
+    while rdtsc().wrapping_sub(start) < cycles {
+        core::hint::spin_loop();
+    }
+}
+
+// LAPIC register offsets (xAPIC MMIO window).
+const LAPIC_ID: u32 = 0x20;
+const LAPIC_VERSION: u32 = 0x30;
+const LAPIC_EOI: u32 = 0xB0;
+const LAPIC_SVR: u32 = 0xF0;
+const LAPIC_ESR: u32 = 0x280;
+const LAPIC_ICR0: u32 = 0x300;
+const LAPIC_ICR1: u32 = 0x310;
+const LAPIC_LVT_TIMER: u32 = 0x320;
+const LAPIC_LINT0: u32 = 0x350;
+const LAPIC_LINT1: u32 = 0x360;
+const LAPIC_LVT_ERROR: u32 = 0x370;
+const LAPIC_TIMER_INIT: u32 = 0x380;
+const LAPIC_TIMER_CURRENT: u32 = 0x390;
+const LAPIC_TIMER_DIVIDE: u32 = 0x3E0;
+
+/// Volatile MMIO access to a local APIC register file. The same type
+/// reads the IOAPIC register window at 0xFEC0_0000.
+struct Apic {
+    base: u64,
+}
+
+impl Apic {
+    fn new(base: u64) -> Self {
+        Self { base }
+    }
+
+    fn read(&self, offset: u32) -> u32 {
+        unsafe { core::ptr::read_volatile((self.base + u64::from(offset)) as *const u32) }
+    }
+
+    fn write(&self, offset: u32, value: u32) {
+        unsafe { core::ptr::write_volatile((self.base + u64::from(offset)) as *mut u32, value) }
+    }
+
+    fn id(&self) -> u32 {
+        self.read(LAPIC_ID) >> 24
+    }
+
+    fn version(&self) -> u32 {
+        self.read(LAPIC_VERSION)
+    }
+
+    /// Write an ICR (high word first), waiting a bounded time for the
+    /// previous command to finish. Returns false if the bus stayed busy.
+    fn icr_write(&self, dest_id: u32, low: u32) -> bool {
+        for _ in 0..1_000_000u32 {
+            if self.read(LAPIC_ICR1) & (1 << 12) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if self.read(LAPIC_ICR1) & (1 << 12) != 0 {
+            return false;
+        }
+        self.write(LAPIC_ICR1, (dest_id & 0xFF) << 24);
+        self.write(LAPIC_ICR0, low);
+        true
+    }
+
+    /// INIT IPI (delivery mode 5, level asserted): resets the target AP.
+    fn send_init(&self, dest_id: u32) -> bool {
+        self.icr_write(dest_id, 0x4500)
+    }
+
+    /// Startup IPI (delivery mode 6): the vector selects the trampoline page.
+    fn send_sipi(&self, dest_id: u32, vector: u32) -> bool {
+        self.icr_write(dest_id, 0x4600 | (vector & 0xFF))
+    }
+}
+
+/// BSP LAPIC base, published for the interrupt handler's EOI path.
+static LAPIC_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
+/// LAPIC timer ticks seen on vector 64 (M03 self-test evidence).
+static LAPIC_TICKS: AtomicU64 = AtomicU64::new(0);
+/// BSP IDT base, published so APs can lidt the same table.
+static IDT_BASE_ADDR: AtomicU64 = AtomicU64::new(0);
+/// Per-AP "reached long mode" handshake flags, indexed by LAPIC id.
+static AP_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Number of APs that reported in (diagnostics only).
+static AP_ONLINE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[repr(align(16))]
+struct ApStack([u8; 16 * 1024]);
+
+/// One 16 KiB stack per CPU; APs switch to theirs inside `ap_entry`.
+static AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0; 16 * 1024]) }; MAX_CPUS];
+
+fn ap_stack_top(index: usize) -> u64 {
+    let capped = index.min(MAX_CPUS - 1);
+    let base = core::ptr::addr_of!(AP_STACKS[capped].0) as u64;
+    (base + 16 * 1024) & !0xF
+}
+
+/// Measure the TSC frequency with PIT channel 2 (polled, no IRQ needed).
+/// Returns 0 when measurement fails; callers fall back gracefully.
+fn calibrate_tsc_hz() -> u64 {
+    const PIT_INPUT_HZ: u64 = 1_193_182;
+    const COUNT: u64 = 0xFFFF;
+    unsafe {
+        outb(0x43, 0xB0); // channel 2, lobyte/hibyte, mode 0
+        outb(0x42, 0xFF);
+        outb(0x42, 0xFF);
+        // Open the channel-2 gate, keep the speaker muted.
+        outb(0x61, (inb(0x61) & !0x02) | 0x01);
+        let start = rdtsc();
+        let mut fired = false;
+        // Counting takes ~55 ms; the bound only guards a dead PIT
+        // (2e10 cycles is seconds on any x86_64 TSC).
+        while rdtsc().wrapping_sub(start) < 20_000_000_000 {
+            if inb(0x61) & 0x20 != 0 {
+                fired = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !fired {
+            return 0;
+        }
+        let delta = rdtsc().wrapping_sub(start);
+        delta.saturating_mul(PIT_INPUT_HZ) / COUNT
+    }
+}
+
+/// Measure the LAPIC timer frequency over a short TSC window.
+/// Programs the timer masked with divide-by-1 and a maximal initial
+/// count; the window is far shorter than one 2^32-count wrap at any
+/// plausible timer frequency, so no wrap handling is needed.
+fn calibrate_lapic_hz(apic: &Apic, tsc_hz: u64) -> u64 {
+    apic.write(LAPIC_ESR, 0);
+    let _ = apic.read(LAPIC_ESR);
+    apic.write(LAPIC_LVT_TIMER, 0x1_0000); // masked, periodic
+    apic.write(LAPIC_TIMER_DIVIDE, 0xB); // divide by 1
+    apic.write(LAPIC_TIMER_INIT, 0xFFFF_FFFF);
+    let start = rdtsc();
+    while rdtsc().wrapping_sub(start) < 10_000_000 {
+        core::hint::spin_loop();
+    }
+    let elapsed = rdtsc().wrapping_sub(start);
+    let current = u64::from(apic.read(LAPIC_TIMER_CURRENT));
+    let ticks = 0xFFFF_FFFFu64 - current;
+    if tsc_hz == 0 || elapsed == 0 {
+        return 0;
+    }
+    ticks.saturating_mul(tsc_hz) / elapsed
+}
+
+/// Silent CS reload for APs (mirrors the M02 `retfq` pattern without
+/// the BSP-only serial diagnostics).
+///
+/// # Safety
+/// `selector` must exist in the just-loaded GDT.
+#[inline(never)] // single emission for the numeric label below
+unsafe fn reload_code_segment_ap(selector: u16) {
+    asm!(
+        "push {sel}",
+        "lea rax, [rip + 2f]",
+        "push rax",
+        "retfq",
+        "2:",
+        sel = in(reg) u64::from(selector),
+        lateout("rax") _,
+    );
+}
+
+/// Install the kernel GDT on an AP (no logging: serial is BSP-owned
+/// while an AP is still waking up).
+fn apply_kernel_gdt_ap() {
+    let base = core::ptr::addr_of!(KERNEL_GDT_TABLE).addr() as u64;
+    let pointer = TablePointer::gdt(base, KERNEL_GDT_TABLE.len());
+    // SAFETY: `pointer` describes the static KERNEL_GDT_TABLE, and the
+    // selectors reloaded below exist in it (same as the BSP path).
+    unsafe {
+        lgdt(&pointer);
+        reload_data_segments();
+        reload_code_segment_ap(KERNEL_CODE_SELECTOR);
+    }
+}
+
+/// 64-bit landing pad for APs, reached by far jump from the trampoline
+/// (which runs on its own GDT and a shared temporary stack).
+///
+/// The `sysv64` convention is nominal only: this entry takes no
+/// arguments — the AP identifies itself through its LAPIC instead.
+#[no_mangle]
+pub extern "sysv64" fn ap_entry() -> ! {
+    let lapic_base = rdmsr(0x1B) & 0xFFFF_F000;
+    let apic = Apic::new(lapic_base);
+    let id = apic.id();
+    // Enable this AP's LAPIC with every LVT masked (timer/error/lint).
+    apic.write(LAPIC_ESR, 0);
+    let _ = apic.read(LAPIC_ESR);
+    apic.write(LAPIC_SVR, 0x100 | 255);
+    apic.write(LAPIC_LVT_TIMER, 0x1_0000);
+    apic.write(LAPIC_LVT_ERROR, 0x1_0000);
+    apic.write(LAPIC_LINT0, 0x1_0000);
+    apic.write(LAPIC_LINT1, 0x1_0000);
+
+    let stack_top = ap_stack_top(id as usize);
+    // Switch to this CPU's own stack and hand over, SysV-aligned:
+    // rsp is 16-aligned before the call, so the callee observes
+    // rsp = 8 (mod 16) exactly as the ABI requires. The callee never
+    // returns, so there is no epilogue to worry about.
+    unsafe {
+        asm!(
+            "mov rsp, {sp}",
+            "and rsp, -16",
+            "call {inner}",
+            sp = in(reg) stack_top,
+            in("edi") id,
+            inner = sym ap_entry_inner,
+            options(noreturn),
+        );
+    }
+}
+
+/// AP continuation on its private stack: kernel GDT + shared IDT,
+/// handshake flag for the BSP, then idle forever (M04+ schedules APs).
+extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
+    apply_kernel_gdt_ap();
+    let idt_base = IDT_BASE_ADDR.load(Ordering::Relaxed);
+    if idt_base != 0 {
+        let pointer = TablePointer::idt(idt_base);
+        // SAFETY: the BSP built and published this IDT before SIPI.
+        unsafe { lidt(&pointer) };
+    }
+    let slot = (id as usize).min(MAX_CPUS - 1);
+    AP_ONLINE[slot].store(true, Ordering::Relaxed);
+    let _ = AP_ONLINE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut serial = SerialPort;
+    let _ = writeln!(
+        serial,
+        "M03: AP LAPIC id {} in long mode (kernel GDT loaded)",
+        id
+    );
+    loop {
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
         }
     }
 }
@@ -708,7 +1091,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.2.0 (M02 CPU Foundations) starting on x86_64"
+        "SuperOS 0.3.0 (M03 CPU Architecture & SMP) starting on x86_64"
     );
     if system_table.is_null() {
         let _ = writeln!(serial, "FATAL: null system table");
@@ -788,6 +1171,206 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         "M02: paging enabled (identity map 0..4 GiB, 1 GiB pages)"
     );
 
+    // ---- M03: CPUID + LAPIC/IOAPIC init + SMP bring-up ----
+    // Our identity paging is live, so APIC MMIO at its physical
+    // address is directly reachable. The firmware is still in charge
+    // until ExitBootServices below, but APs never call into it.
+    let leaf0 = cpuid_count(0, 0);
+    let max_leaf = leaf0.eax;
+    let features = if max_leaf >= 1 {
+        let regs = cpuid_count(1, 0);
+        parse_leaf1(regs.edx, regs.ecx, regs.ebx)
+    } else {
+        superos_kernel::CpuFeatures::default()
+    };
+    let ext_max = cpuid_count(0x8000_0000, 0).eax;
+    let ext_features = if ext_max >= 0x8000_0001 {
+        parse_extended_leaf(cpuid_count(0x8000_0001, 0).edx)
+    } else {
+        superos_kernel::ExtendedFeatures::default()
+    };
+    let (phys_bits, virt_bits) = if ext_max >= 0x8000_0008 {
+        parse_address_sizes(cpuid_count(0x8000_0008, 0).eax)
+    } else {
+        (0, 0)
+    };
+    let leaf_b_logical = if max_leaf >= 0xB {
+        parse_logical_processors(cpuid_count(0xB, 0).ebx)
+    } else {
+        0
+    };
+    let brand = if ext_max >= 0x8000_0004 {
+        let paint = |leaf: u32| {
+            let r = cpuid_count(leaf, 0);
+            [r.eax, r.ebx, r.ecx, r.edx]
+        };
+        brand_string([paint(0x8000_0002), paint(0x8000_0003), paint(0x8000_0004)])
+    } else {
+        [0u8; 48]
+    };
+    let brand_len = brand.iter().position(|&b| b == 0).unwrap_or(brand.len());
+    let brand_text = core::str::from_utf8(&brand[..brand_len])
+        .unwrap_or("")
+        .trim();
+    let _ = writeln!(serial, "M03: cpu0 '{}'", brand_text);
+    let _ = writeln!(
+        serial,
+        "M03: features apic={} x2apic={} tsc={} msr={} htt={} max_ids={} leafB_logical={} long_mode={} nx={} syscall={} phys_bits={} virt_bits={}",
+        features.has_apic,
+        features.has_x2apic,
+        features.has_tsc,
+        features.has_msr,
+        features.hyperthreading,
+        features.max_logical_apic_ids,
+        leaf_b_logical,
+        ext_features.has_long_mode,
+        ext_features.has_nx,
+        ext_features.has_syscall,
+        phys_bits,
+        virt_bits
+    );
+
+    let cpu_count = if leaf_b_logical > 1 {
+        leaf_b_logical
+    } else if u32::from(features.max_logical_apic_ids) > 1 {
+        u32::from(features.max_logical_apic_ids)
+    } else {
+        1
+    }
+    .min(MAX_CPUS as u32)
+    .max(1);
+
+    if features.has_apic && ext_features.has_long_mode {
+        // LAPIC base from IA32_APIC_BASE; we always drive the xAPIC
+        // MMIO window (x2APIC mode is reported, not enabled, in M03).
+        let apic_base_msr = rdmsr(0x1B);
+        let lapic_base = apic_base_msr & 0xFFFF_F000;
+        let x2apic_mode = apic_base_msr & (1 << 10) != 0;
+        LAPIC_BASE_ADDR.store(lapic_base, Ordering::Relaxed);
+        let apic = Apic::new(lapic_base);
+        // Enable the BSP LAPIC: spurious vector 255, LINT/error masked.
+        apic.write(LAPIC_ESR, 0);
+        let _ = apic.read(LAPIC_ESR);
+        apic.write(LAPIC_SVR, 0x100 | 255);
+        apic.write(LAPIC_LINT0, 0x1_0000);
+        apic.write(LAPIC_LINT1, 0x1_0000);
+        apic.write(LAPIC_LVT_ERROR, 0x1_0000);
+        let _ = writeln!(
+            serial,
+            "M03: LAPIC id={} version={:#x} base={:#x} x2apic_mode={} (xAPIC MMIO used)",
+            apic.id(),
+            apic.version(),
+            lapic_base,
+            x2apic_mode
+        );
+
+        // IOAPIC discovery (entries stay masked; routing lands in M07).
+        let ioapic = Apic::new(0xFEC0_0000);
+        let ioapic_id = ioapic.read(0x00);
+        let ioapic_ver = ioapic.read(0x10);
+        let _ = writeln!(
+            serial,
+            "M03: IOAPIC id={} version={} redirection_entries={}",
+            (ioapic_id >> 24) & 0xF,
+            ioapic_ver & 0xFF,
+            ((ioapic_ver >> 16) & 0xFF) + 1
+        );
+
+        // Frequency calibration (best effort; fallbacks keep boot alive).
+        let tsc_hz = calibrate_tsc_hz();
+        let lapic_hz = calibrate_lapic_hz(&apic, tsc_hz);
+        let _ = writeln!(
+            serial,
+            "M03: calibration tsc={} Hz lapic_timer={} Hz",
+            tsc_hz, lapic_hz
+        );
+        let lapic_init_10ms = if lapic_hz >= 100 {
+            (lapic_hz / 100) as u32
+        } else {
+            1_000_000
+        };
+        apic.write(LAPIC_TIMER_INIT, lapic_init_10ms);
+        apic.write(LAPIC_LVT_TIMER, 64 | (1 << 17)); // vector 64, periodic
+        let _ = writeln!(
+            serial,
+            "M03: LAPIC timer armed (vector 64, periodic, initial count {})",
+            lapic_init_10ms
+        );
+
+        // AP bring-up: one AP at a time through the shared trampoline.
+        // Patch offsets come from the trampoline build (see
+        // scripts/build-trampoline.sh): the imm32 of `movl $imm32, %eax`
+        // (cr3_slot) and of `ljmp $0x18, $imm32` (entry_slot).
+        const CR3_IMM_OFFSET: u64 = 0x5E;
+        const ENTRY_IMM_OFFSET: u64 = 0x7F;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                TRAMPOLINE_BIN.as_ptr(),
+                AP_TRAMPOLINE_ADDR as *mut u8,
+                TRAMPOLINE_BIN.len(),
+            );
+            let cr3 = read_cr3();
+            core::ptr::write_unaligned(
+                (AP_TRAMPOLINE_ADDR + CR3_IMM_OFFSET) as *mut u32,
+                cr3 as u32,
+            );
+            core::ptr::write_unaligned(
+                (AP_TRAMPOLINE_ADDR + ENTRY_IMM_OFFSET) as *mut u32,
+                ap_entry as *const () as usize as u32,
+            );
+        }
+        let _ = writeln!(
+            serial,
+            "M03: trampoline at {:#x} ({} bytes), cr3={:#x} entry={:#x}",
+            AP_TRAMPOLINE_ADDR,
+            TRAMPOLINE_BIN.len(),
+            read_cr3(),
+            ap_entry as *const () as usize
+        );
+        let ms_cycles = if tsc_hz > 0 { tsc_hz / 1000 } else { 1_000_000 };
+        let mut online: u32 = 1; // the BSP
+        for dest_id in 1..cpu_count {
+            if !apic.send_init(dest_id) {
+                let _ = writeln!(serial, "M03: AP {} INIT not delivered (ICR busy)", dest_id);
+                continue;
+            }
+            wait_tsc_cycles(10 * ms_cycles);
+            let _ = apic.send_sipi(dest_id, AP_TRAMPOLINE_VECTOR);
+            wait_tsc_cycles(ms_cycles);
+            let _ = apic.send_sipi(dest_id, AP_TRAMPOLINE_VECTOR);
+            // Poll for the AP long-mode handshake (bounded ~100 ms).
+            let start = rdtsc();
+            while rdtsc().wrapping_sub(start) < 100 * ms_cycles {
+                if AP_ONLINE[dest_id as usize].load(Ordering::Relaxed) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if AP_ONLINE[dest_id as usize].load(Ordering::Relaxed) {
+                online += 1;
+                let _ = writeln!(
+                    serial,
+                    "M03: AP {} online (LAPIC id {})",
+                    online - 1,
+                    dest_id
+                );
+            } else {
+                let _ = writeln!(serial, "M03: AP {} did not start (timeout)", dest_id);
+            }
+        }
+        let _ = writeln!(
+            serial,
+            "M03: CPUs online: {}/{} (BSP + APs)",
+            online, cpu_count
+        );
+    } else {
+        let _ = writeln!(
+            serial,
+            "M03: APIC/long-mode unavailable - single core only (apic={} long_mode={})",
+            features.has_apic, ext_features.has_long_mode
+        );
+    }
+
     // Hand the machine over: leave firmware boot services for good.
     // The map key can go stale if firmware allocates in between, so
     // re-fetch the map and retry a few times.
@@ -833,6 +1416,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/PIC verified",
         TICKS.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        serial,
+        "M03: LAPIC timer fired {} ticks on vector 64 during the IRQ0 window",
+        LAPIC_TICKS.load(Ordering::Relaxed)
     );
 
     let _ = writeln!(serial, "{}", BOOT_OK_MARKER);

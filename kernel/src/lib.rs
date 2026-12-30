@@ -216,6 +216,79 @@ pub fn huge_1gib_entry(phys_base: u64) -> u64 {
     phys_base | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE_1G
 }
 
+// ---------------------------------------------------------------------
+// CPU feature detection (M03) — pure decoders for CPUID results
+// ---------------------------------------------------------------------
+
+/// Maximum number of CPUs (BSP + APs) the kernel tracks.
+pub const MAX_CPUS: usize = 16;
+/// Physical address the AP startup trampoline is loaded at.
+pub const AP_TRAMPOLINE_ADDR: u64 = 0x8000;
+/// SIPI vector selecting the trampoline page (0x8000 >> 12).
+pub const AP_TRAMPOLINE_VECTOR: u32 = (AP_TRAMPOLINE_ADDR >> 12) as u32;
+
+/// Feature bits decoded from CPUID leaf 1 (EDX/ECX/EBX).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuFeatures {
+    pub has_apic: bool,
+    pub has_tsc: bool,
+    pub has_msr: bool,
+    pub has_x2apic: bool,
+    pub hyperthreading: bool,
+    /// EBX[23:16]: maximum number of logical processors (APIC IDs).
+    pub max_logical_apic_ids: u8,
+}
+
+pub fn parse_leaf1(edx: u32, ecx: u32, ebx: u32) -> CpuFeatures {
+    CpuFeatures {
+        has_tsc: edx & (1 << 4) != 0,
+        has_msr: edx & (1 << 5) != 0,
+        has_apic: edx & (1 << 9) != 0,
+        hyperthreading: edx & (1 << 28) != 0,
+        has_x2apic: ecx & (1 << 21) != 0,
+        max_logical_apic_ids: ((ebx >> 16) & 0xFF) as u8,
+    }
+}
+
+/// Feature bits from CPUID leaf 0x80000001 (EDX).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedFeatures {
+    pub has_long_mode: bool,
+    pub has_nx: bool,
+    pub has_syscall: bool,
+}
+
+pub fn parse_extended_leaf(edx: u32) -> ExtendedFeatures {
+    ExtendedFeatures {
+        has_long_mode: edx & (1 << 29) != 0,
+        has_nx: edx & (1 << 20) != 0,
+        has_syscall: edx & (1 << 11) != 0,
+    }
+}
+
+/// Physical/virtual address widths from CPUID leaf 0x80000008 EAX.
+pub fn parse_address_sizes(eax_8000_0008: u32) -> (u32, u32) {
+    (eax_8000_0008 & 0xFF, (eax_8000_0008 >> 8) & 0xFF)
+}
+
+/// Logical-processor count from leaf 0xB EBX[15:0] (0 = leaf absent).
+pub fn parse_logical_processors(ebx_leaf_b: u32) -> u32 {
+    ebx_leaf_b & 0xFFFF
+}
+
+/// Assemble the 48-byte processor brand string from leaves
+/// 0x80000002..=0x80000004 (EAX, EBX, ECX, EDX per leaf, little-endian).
+pub fn brand_string(leaves: [[u32; 4]; 3]) -> [u8; 48] {
+    let mut brand = [0u8; 48];
+    for (i, leaf) in leaves.iter().enumerate() {
+        for (j, reg) in leaf.iter().enumerate() {
+            let at = i * 16 + j * 4;
+            brand[at..at + 4].copy_from_slice(&reg.to_le_bytes());
+        }
+    }
+    brand
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,7 +399,7 @@ mod tests {
         assert_eq!(KERNEL_GDT[3], code_segment_descriptor(3));
         assert_eq!(KERNEL_GDT[4], data_segment_descriptor(3));
         // Index 1..4 with RPL applied for user selectors.
-        assert_eq!(KERNEL_CODE_SELECTOR, 1 * 8);
+        assert_eq!(KERNEL_CODE_SELECTOR, 8);
         assert_eq!(KERNEL_DATA_SELECTOR, 2 * 8);
         assert_eq!(USER_CODE_SELECTOR, 3 * 8 | 3);
         assert_eq!(USER_DATA_SELECTOR, 4 * 8 | 3);
@@ -368,5 +441,53 @@ mod tests {
         assert!(!is_1gib_aligned(0x4000_1000));
         assert_eq!(huge_1gib_entry(0), 0x83);
         assert_eq!(huge_1gib_entry(0x8000_0000), 0x8000_0083);
+    }
+    #[test]
+    fn leaf1_feature_bits_decode() {
+        // TSC + MSR + APIC + HTT in EDX; x2APIC in ECX; max IDs in EBX.
+        let edx = (1 << 4) | (1 << 5) | (1 << 9) | (1 << 28);
+        let f = parse_leaf1(edx, 1 << 21, 4 << 16);
+        assert!(f.has_tsc && f.has_msr && f.has_apic && f.hyperthreading);
+        assert!(f.has_x2apic);
+        assert_eq!(f.max_logical_apic_ids, 4);
+    }
+
+    #[test]
+    fn leaf1_zero_is_absent() {
+        assert_eq!(parse_leaf1(0, 0, 0), CpuFeatures::default());
+    }
+
+    #[test]
+    fn extended_leaf_long_mode_nx_syscall() {
+        let f = parse_extended_leaf((1 << 29) | (1 << 20) | (1 << 11));
+        assert!(f.has_long_mode && f.has_nx && f.has_syscall);
+        assert_eq!(parse_extended_leaf(0), ExtendedFeatures::default());
+    }
+
+    #[test]
+    fn address_sizes_decode() {
+        assert_eq!(parse_address_sizes((48 << 8) | 40), (40, 48));
+        assert_eq!(parse_address_sizes(0), (0, 0));
+    }
+
+    #[test]
+    fn logical_processors_mask_high_bits() {
+        assert_eq!(parse_logical_processors(0x0002_0004), 4);
+        assert_eq!(parse_logical_processors(0xFFFF_0000), 0);
+    }
+
+    #[test]
+    fn brand_string_assembles_registers_little_endian() {
+        let leaves = [[0x4443_4241, 0x4847_4645, 0, 0], [0; 4], [0; 4]];
+        let brand = brand_string(leaves);
+        assert_eq!(&brand[0..8], b"ABCDEFGH");
+        assert_eq!(brand[8], 0);
+    }
+
+    #[test]
+    fn smp_constants_are_consistent() {
+        assert_eq!(MAX_CPUS, 16);
+        assert_eq!(AP_TRAMPOLINE_ADDR, 0x8000);
+        assert_eq!(AP_TRAMPOLINE_VECTOR, 8);
     }
 }

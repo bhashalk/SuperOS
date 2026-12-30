@@ -58,6 +58,7 @@ timeout --signal=KILL 30 qemu-system-x86_64 \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -d int,cpu_reset -D "$QLOG" \
+  -smp 4 \
   -m 256M
 rc=$?
 echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
