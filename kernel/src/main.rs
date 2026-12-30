@@ -5814,6 +5814,18 @@ fn pc_speaker_jingle(serial: &mut SerialPort) -> bool {
 
 const AC97_PCM_SAMPLES: usize = 8000;
 const AC97_SAMPLE_RATE: u32 = 48_000;
+// PCM-out (PO) engine registers inside the NABM block. PI/PO/MC
+// engines are 16 bytes apart; PO is index 1. Status bits are
+// write-1-to-clear R/WC: BCIS(3) set on descriptor completion
+// when IOC is set; LVBCI(2)/CELV(1)/DCH(0) mark the empty state.
+const AC97_PO_BDBAR: u16 = 0x10;
+const AC97_PO_CIV: u16 = 0x14;
+const AC97_PO_LVI: u16 = 0x15;
+const AC97_PO_SR: u16 = 0x16;
+const AC97_PO_PICB: u16 = 0x18;
+const AC97_PO_CR: u16 = 0x1B;
+const AC97_SR_BCIS: u16 = 0x0008;
+const AC97_CR_RPBM: u8 = 0x02; // run/pause bus master
 
 static mut AC97_BUF_A: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
 static mut AC97_BUF_B: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
@@ -5927,45 +5939,58 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(AC97_BDL) as *mut u64, 2)
     };
     let descriptor = |addr: u64| -> u64 {
-        addr | ((AC97_PCM_SAMPLES as u64) << 32) | (1u64 << 47) // length + IOC
+        addr | ((AC97_PCM_SAMPLES as u64) << 32) | (1u64 << 63) // length + IOC (control-word bit 31)
     };
     bdl[0] = descriptor(addr_a);
     bdl[1] = descriptor(addr_b);
     let bdl_addr = core::ptr::addr_of!(AC97_BDL) as u64;
 
-    // Diagnostic start: single descriptor (LVI=0), status clear,
-    // RUN set last; immediate + periodic register snapshots so a
-    // non-starting engine is diagnosable from the serial log.
-    let bdl0 = bdl[0];
+    // Start the PO engine: clear status bits (write-1-to-clear),
+    // point BDBAR at the BDL, set LVI=1 (final descriptor), then
+    // set RPBM in CR — that bit fetches the first descriptor,
+    // clears DCH, and activates the voice. Completion surfaces
+    // as BCIS after each IOC descriptor and LVBCI+DCH at the end.
     unsafe {
-        outw(nabm + 0x06, 0x000F); // clear status bits, RUN=0
-        outl(nabm, bdl_addr as u32); // PCM out BDL base
-        outb(nabm + 0x05, 0); // LVI=0: single descriptor
-        outw(nabm + 0x06, 0x0010); // RUN=1
+        outw(nabm + AC97_PO_SR, (1 << 4) | (1 << 3) | (1 << 2)); // FIFOE/BCIS/LVBCI clear
+        outl(nabm + AC97_PO_BDBAR, bdl_addr as u32);
+        outb(nabm + AC97_PO_LVI, 1);
+        outb(nabm + AC97_PO_CR, AC97_CR_RPBM | 8); // RPBM + IOCE for BCIS
     }
-    let sr_imm = unsafe { inw(nabm + 0x06) };
-    let _ = writeln!(
-        serial,
-        "M15: ac97 start sr_imm={:#06x} bdl={:#x} bdl0={:#018x}",
-        sr_imm, bdl_addr, bdl0
-    );
+    let (sr0, civ0, picb0) = unsafe {
+        (
+            inw(nabm + AC97_PO_SR),
+            inb(nabm + AC97_PO_CIV),
+            inw(nabm + AC97_PO_PICB),
+        )
+    };
     let mut eof_ok = false;
-    for k in 0..10 {
-        if wait_poll(50, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0) {
+    for k in 0..8 {
+        if wait_poll(50, || unsafe { inw(nabm + AC97_PO_SR) } & AC97_SR_BCIS != 0) {
             eof_ok = true;
             break;
         }
-        let (srx, civx, picbx) = unsafe { (inw(nabm + 0x06), inb(nabm + 0x04), inw(nabm + 0x08)) };
+        let (srx, civx, picbx) = unsafe {
+            (
+                inw(nabm + AC97_PO_SR),
+                inb(nabm + AC97_PO_CIV),
+                inw(nabm + AC97_PO_PICB),
+            )
+        };
         let _ = writeln!(
             serial,
-            "M15: ac97 poll{} sr={:#06x} civ={} picb={}",
+            "M15: ac97 running poll={} sr={:#06x} civ={} picb={}",
             k, srx, civx, picbx
         );
     }
-    let sr_after = unsafe { inw(nabm + 0x06) };
+    let sr_after = unsafe { inw(nabm + AC97_PO_SR) };
     unsafe {
-        outw(nabm + 0x06, sr_after & !0x0010); // RUN=0: stop the engine
+        outb(nabm + AC97_PO_CR, 0); // RPBM=0: pause the engine
     }
+    let _ = writeln!(
+        serial,
+        "M15: ac97 start sr0={:#06x} civ0={} picb0={} eof={} sr_end={:#06x}",
+        sr0, civ0, picb0, eof_ok, sr_after
+    );
 
     let ok = buf_ok && eof_ok;
     let _ = writeln!(
