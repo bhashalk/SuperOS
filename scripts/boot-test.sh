@@ -127,6 +127,8 @@ if [ -n "$TARGET" ]; then
   truncate -s 64M "$TARGET"
   run_qemu "$IMG" "$LOG" -drive "file=$TARGET,format=raw,if=ide,index=1"
   gate_log "$LOG" "install" 1
+  echo "--- M17 serial lines (run A) ---"
+  grep "M17:" "$LOG" || true
   echo "=== M17 host-side verification of the installed image ==="
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   if ! python3 "$SCRIPT_DIR/../tools/verify_install.py" "$TARGET" "$IMG"; then

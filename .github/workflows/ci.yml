@@ -104,10 +104,12 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: super-os-uefi-img
           path: |
             artifacts/super-os-uefi.img
             artifacts/SHA256SUMS.txt
+            artifacts/m17-target.img
             boot.log
