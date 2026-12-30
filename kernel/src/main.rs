@@ -6089,6 +6089,10 @@ static ACPI_PM1B_CNT: AtomicU32 = AtomicU32::new(0);
 /// SLP_TYPa / SLP_TYPb from the DSDT `_S5` package.
 static ACPI_SLP_TYPA: AtomicU32 = AtomicU32::new(0);
 static ACPI_SLP_TYPB: AtomicU32 = AtomicU32::new(0);
+/// True once the DSDT `_S5` package was found and its types
+/// stored (types may legitimately be 0, e.g. QEMU declares
+/// _S5 = {0, 0} and treats SLP_TYP=0 as soft-off).
+static ACPI_S5_FOUND: AtomicBool = AtomicBool::new(false);
 
 /// M16: walk the UEFI configuration table (before
 /// ExitBootServices) and stash the RSDP physical address for
@@ -6223,38 +6227,6 @@ fn read_dsdt_s5(dsdt_addr: u32) -> (Option<(u8, u8)>, bool, bool) {
     )
 }
 
-/// Temporary M16 diagnostic: dump the first few "_S5" byte
-/// patterns in the DSDT with their following bytes.
-fn s5_candidate_dump(serial: &mut SerialPort, dsdt_addr: u32) {
-    let addr = u64::from(dsdt_addr);
-    let Some(header) = phys_slice(addr, 36) else {
-        return;
-    };
-    let Some(len) = table_length(header) else {
-        return;
-    };
-    if !(36..=1_048_576).contains(&len) {
-        return;
-    }
-    let Some(dsdt) = phys_slice(addr, len) else {
-        return;
-    };
-    let mut shown = 0usize;
-    for (i, w) in dsdt.windows(3).enumerate() {
-        if w == &b"_S5"[..] && shown < 6 {
-            let tail_end = (i + 16).min(dsdt.len());
-            let _ = writeln!(serial, "M16: s5 cand@{} {:02x?}", i, &dsdt[i..tail_end]);
-            shown += 1;
-        }
-    }
-    let _ = writeln!(
-        serial,
-        "M16: s5 candidates shown={} dsdt_len={}",
-        shown,
-        dsdt.len()
-    );
-}
-
 /// M16 power phase: ACPI discovery (RSDP -> root -> FADT ->
 /// DSDT _S5), HPET probe, PCI inventory. Verified when the
 /// RSDP checksum passes, the FADT parses with a PM1a_CNT port,
@@ -6327,7 +6299,6 @@ fn power_phase(serial: &mut SerialPort) -> bool {
                 fadt.reset_address,
                 fadt.reset_value
             );
-            s5_candidate_dump(serial, fadt.dsdt_address);
             let (types, bst, bif) = read_dsdt_s5(fadt.dsdt_address);
             s5_types = types;
             bst_present = bst;
@@ -6338,6 +6309,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
     }
     match s5_types {
         Some((typa, typb)) => {
+            ACPI_S5_FOUND.store(true, Ordering::Relaxed);
             ACPI_SLP_TYPA.store(u32::from(typa), Ordering::Relaxed);
             ACPI_SLP_TYPB.store(u32::from(typb), Ordering::Relaxed);
             let _ = writeln!(
@@ -6440,10 +6412,10 @@ fn acpi_power_off(serial: &mut SerialPort) {
     let pm1b = ACPI_PM1B_CNT.load(Ordering::Relaxed);
     let typa = ACPI_SLP_TYPA.load(Ordering::Relaxed);
     let typb = ACPI_SLP_TYPB.load(Ordering::Relaxed);
-    if pm1a == 0 || pm1a > 0xFFFF || typa == 0 {
+    if pm1a == 0 || pm1a > 0xFFFF || !ACPI_S5_FOUND.load(Ordering::Relaxed) {
         let _ = writeln!(
             serial,
-            "M16: acpi s5 skipped (no PM1a_CNT/SLP_TYPa from FADT/DSDT)"
+            "M16: acpi s5 skipped (no PM1a_CNT/_S5 types from FADT/DSDT)"
         );
         return;
     }

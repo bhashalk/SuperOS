@@ -4658,12 +4658,10 @@ fn try_parse_s5_package(dsdt: &[u8], name_pos: usize) -> Option<(u8, u8)> {
     if type_a > 7 || type_b > 7 {
         return None; // valid sleep types are 0..=7 (0 = unsupported)
     }
-    if type_a == 0 && type_b == 0 {
-        // A (0, 0) package means "S5 not supported" — treat it
-        // as no definition and keep scanning (a stray "_S5"
-        // byte pattern can otherwise shadow the real object).
-        return None;
-    }
+    // Note: (0, 0) is a legitimate declaration on some
+    // firmware (QEMU's generated DSDT declares _S5 types as 0
+    // and its PM1_CNT handler treats SLP_TYP=0 as soft-off),
+    // so zero types are returned like any other value.
     Some((type_a as u8, type_b as u8))
 }
 
@@ -8967,11 +8965,13 @@ mod tests {
         assert_eq!(find_s5_sleep_types(&long_pkg), Some((7, 7)));
         let bad_type = m16_s5_aml(&[0x12, 0x05, 0x02, 0x0A, 9, 0x0A, 7]);
         assert_eq!(find_s5_sleep_types(&bad_type), None);
+        // (0, 0) is a real declaration on QEMU firmware
+        // (SLP_TYP 0 = soft-off there) and wins as first match.
         let zero_zero = m16_s5_aml(&[0x12, 0x05, 0x02, 0x00, 0x00]);
-        assert_eq!(find_s5_sleep_types(&zero_zero), None);
+        assert_eq!(find_s5_sleep_types(&zero_zero), Some((0, 0)));
         let mut zz_then_valid = zero_zero.clone();
         zz_then_valid.extend_from_slice(&byte_pkg);
-        assert_eq!(find_s5_sleep_types(&zz_then_valid), Some((7, 7)));
+        assert_eq!(find_s5_sleep_types(&zz_then_valid), Some((0, 0)));
         // An invalid first definition is skipped for a later valid one.
         let mut both = bad_type.clone();
         both.extend_from_slice(&byte_pkg);
