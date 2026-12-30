@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Regenerate the ring-3 test programs (user/*.bin) from assembly.
 # m05_user.bin is the historical M05 handshake program; the two
-# m09 programs are the M09 isolation boot-test pair. All link at
+# m09 programs are the M09 isolation boot-test pair; m18_app is
+# the M18 ring-3 service application. All link at
 # 0x400000 (USER_CODE_VADDR).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,3 +21,4 @@ build_one() {
 build_one user/m05_user.s user/m05_user.bin
 build_one user/m09_generic.s user/m09_generic.bin
 build_one user/m09_attacker.s user/m09_attacker.bin
+build_one user/m18_app.s user/m18_app.bin

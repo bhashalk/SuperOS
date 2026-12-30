@@ -45,24 +45,26 @@ use superos_kernel::{
     encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_esp_partition,
     find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
     gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
-    ioapic_entry, make_idt_entry, memory_map_summary, pack_pixel, page_entry, page_fault_action,
-    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
-    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
-    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_udp,
-    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
-    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, user_pt_index,
-    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
-    BlockDevice, BlockDeviceWrite, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry,
-    DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena,
-    HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
-    PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient, TcpState,
-    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE,
-    BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
-    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
-    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
-    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR,
-    USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    ioapic_entry, m18_response_valid, make_idt_entry, memory_map_summary, pack_m18_request,
+    pack_pixel, page_entry, page_fault_action, page_table_pointer, parse_address_sizes, parse_arp,
+    parse_ata_identify, parse_dhcp, parse_ethernet, parse_extended_leaf, parse_fadt,
+    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
+    parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
+    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
+    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
+    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite, Crc32,
+    Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo,
+    Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr,
+    KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect,
+    StorageError, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
+    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
+    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -1861,6 +1863,86 @@ fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, At
 const M08_TXT_PHRASE: &[u8] = b"SuperOS M08 storage and VFS self-test file.\n";
 const M08_TXT_REPEATS: u64 = 32;
 
+/// M18 full-system integration phase: drive two
+/// request/response rounds with the ring-3 service app over
+/// the mailbox IPC (the app has been parked in ipc_recv since
+/// scheduler init; while this phase waits it yields, so the
+/// rounds genuinely interleave with the app task), then print
+/// the aggregated subsystem report and the final verdict. The
+/// live-session flag was earned earlier in the desktop phase.
+fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool {
+    let mut rounds_ok = 0u32;
+    let mut app_pid = 0u32;
+    for (op, arg) in [(M18_APP_OP_SUM, 1000u32), (M18_APP_OP_XOR, 0x1234_5678u32)] {
+        let req = pack_m18_request(op, arg);
+        if !mailbox_send(M18_APP_TASK_ID, req.as_ptr(), req.len() as u64) {
+            let _ = writeln!(serial, "M18: ring-3 app round send failed op={}", op);
+            break;
+        }
+        let mut resp = [0u8; M18_RESPONSE_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 300 {
+            got = mailbox_recv(0, resp.as_mut_ptr(), resp.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        if got != M18_RESPONSE_LEN as u64 {
+            let _ = writeln!(
+                serial,
+                "M18: ring-3 app round timeout op={} got={}",
+                op, got
+            );
+            break;
+        }
+        match unpack_m18_response(&resp) {
+            Some(r) if m18_response_valid(&r, op, arg) => {
+                app_pid = r.pid;
+                rounds_ok += 1;
+            }
+            _ => {
+                let _ = writeln!(serial, "M18: ring-3 app round invalid op={}", op);
+                break;
+            }
+        }
+    }
+    report.user_app = rounds_ok == 2;
+    let _ = writeln!(
+        serial,
+        "M18: ring-3 app pid={} rounds={}/2 ok={}",
+        app_pid, rounds_ok, report.user_app
+    );
+    let _ = writeln!(
+        serial,
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} session={} user_app={}",
+        report.ok_count(),
+        report.total(),
+        report.storage,
+        report.isolation,
+        report.networking,
+        report.graphics,
+        report.windows,
+        report.desktop,
+        report.applications,
+        report.audio,
+        report.power,
+        report.installer,
+        report.recovery,
+        report.live_session,
+        report.user_app
+    );
+    let all_ok = report.all_ok();
+    let _ = writeln!(
+        serial,
+        "M18: integration verified ok={} (first_failed={})",
+        all_ok,
+        report.first_failed().unwrap_or("none")
+    );
+    all_ok
+}
+
 /// M17 installer + recovery phase. When a target disk is
 /// present on the primary slave channel this phase either
 /// repairs its primary GPT from the backup GPT (primary
@@ -1874,14 +1956,17 @@ const M08_TXT_REPEATS: u64 = 32;
 /// mounts again -- the disk is left valid. With no slave
 /// attached (normal boot) the phase is a no-op. The
 /// `M17: ... ok=true` serial lines are the CI gate.
-fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBlockDevice>>) {
+fn installer_phase(
+    serial: &mut SerialPort,
+    source: Option<&mut VfsMount<AtaBlockDevice>>,
+) -> (bool, bool) {
     let Some(source) = source else {
         let _ = writeln!(serial, "M17: installer skipped (no source ESP mount)");
-        return;
+        return (false, false);
     };
     let Some((mut target, _identify)) = ata_probe(serial, true) else {
         let _ = writeln!(serial, "M17: installer skipped (no target disk)");
-        return;
+        return (true, true);
     };
     let total_sectors = target.sector_count();
     let _ = writeln!(serial, "M17: target disk present sectors={}", total_sectors);
@@ -1907,7 +1992,7 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
             Ok(()) => installed = true,
             Err(err) => {
                 let _ = writeln!(serial, "M17: installer ok=false error={}", err.as_str());
-                return;
+                return (false, recovered);
             }
         }
     } else {
@@ -1931,7 +2016,7 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
                 "M17: installer ok=false verify error={}",
                 err.as_str()
             );
-            return;
+            return (false, recovered);
         }
     }
     // Recovery proof on the real ATA path: destroy the
@@ -1940,11 +2025,12 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
     let zero = [0u8; SECTOR_SIZE];
     if let Err(err) = target.write_sectors(1, &zero) {
         let _ = writeln!(serial, "M17: recovery ok=false wipe error={}", err.as_str());
-        return;
+        return (true, recovered);
     }
     match repair_primary_gpt(&mut target) {
         Ok(_) => {
             let _ = target.flush();
+            recovered = true;
             match find_esp_partition(&target) {
                 Ok(part) => {
                     let _ = writeln!(
@@ -1966,6 +2052,7 @@ fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBloc
             );
         }
     }
+    (true, recovered)
 }
 
 /// Fresh-install SuperOS onto a blank target disk: GPT
@@ -2882,10 +2969,10 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 8;
+const MAX_TASKS: usize = 9;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
 /// and the three M09 ring-3 tasks (5 alpha, 6 beta, 7 attacker).
-const BSP_TASK_COUNT: usize = 8;
+const BSP_TASK_COUNT: usize = 9;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3202,8 +3289,10 @@ const USER_FIRST_TASK_ID: usize = 5;
 const ALPHA_TASK_ID: usize = USER_FIRST_TASK_ID;
 const BETA_TASK_ID: usize = USER_FIRST_TASK_ID + 1;
 const ATTACKER_TASK_ID: usize = USER_FIRST_TASK_ID + 2;
+const M18_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 3;
+const M18_APP_SLOT: usize = 3;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 3;
+const USER_TASK_COUNT: usize = 4;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3211,6 +3300,10 @@ const BETA_MAGIC: u32 = 0xC0FF_EE02;
 /// Isolation-checker program (`user/m09_generic.s`, linked at
 /// USER_CODE_VADDR) run by both alpha and beta.
 static GENERIC_PROGRAM: &[u8] = include_bytes!("../../user/m09_generic.bin");
+/// M18 ring-3 service application (`user/m18_app.s`): parks in
+/// ipc_recv from scheduler init, answers two kernel rounds over
+/// the mailbox, then exits.
+static M18_APP_PROGRAM: &[u8] = include_bytes!("../../user/m18_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -3613,7 +3706,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.17.0 (M17 Installer and Recovery) starting on x86_64"
+        "SuperOS 0.18.0 (M18 Full System Integration) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3989,7 +4082,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // expose it to tasks once locking/syscalls catch up.
     let mut storage_vfs = storage_init(&mut serial);
     // M17: install/recover onto a second disk when present.
-    installer_phase(&mut serial, storage_vfs.as_mut());
+    let (installer_ok, recovery_ok) = installer_phase(&mut serial, storage_vfs.as_mut());
     let storage_ready = storage_vfs.is_some();
 
     // ---- M07: PS/2 keyboard init + device registry (before first sti,
@@ -4143,6 +4236,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     );
     create_user_task(BETA_TASK_ID, 1, GENERIC_PROGRAM, &BETA_MAGIC.to_le_bytes());
     create_user_task(ATTACKER_TASK_ID, 2, ATTACKER_PROGRAM, b"");
+    create_user_task(M18_APP_TASK_ID, M18_APP_SLOT, M18_APP_PROGRAM, b"");
+    let _ = writeln!(
+        serial,
+        "M18: ring-3 service app task {} created (slot {}, awaiting IPC)",
+        M18_APP_TASK_ID, M18_APP_SLOT
+    );
     let _ = writeln!(
         serial,
         "M04: scheduler starting (preemptive round-robin, quantum {} LAPIC ticks, {} BSP tasks)",
@@ -4253,12 +4352,33 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let windows_ok = window_phase(&mut serial, gop_info);
 
-    let (desktop_ok, applications_ok) =
+    let (desktop_ok, applications_ok, session_ok) =
         desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
 
     let power_ok = power_phase(&mut serial);
+
+    // M18: full-system integration -- aggregated report plus a
+    // live IPC round-trip with the ring-3 service application.
+    let integration_ok = integration_phase(
+        &mut serial,
+        SystemReport {
+            storage: storage_ready,
+            isolation: isolation_ok,
+            networking: networking_ok,
+            graphics: graphics_ok,
+            windows: windows_ok,
+            desktop: desktop_ok,
+            applications: applications_ok,
+            audio: audio_ok,
+            power: power_ok,
+            installer: installer_ok,
+            recovery: recovery_ok,
+            live_session: session_ok,
+            user_app: false,
+        },
+    );
 
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
@@ -4331,6 +4451,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M16: power ready={} (ACPI power management + hardware inventory)",
         power_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M18: integration ready={} (full-system session + ring-3 service app)",
+        integration_ok
     );
 
     let _ = writeln!(
@@ -6959,16 +7085,16 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return (false, false);
+        return (false, false, false);
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return (false, false);
+        return (false, false, false);
     };
     let sw = rw as i32;
     let sh = rh as i32;
@@ -7011,7 +7137,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.17.0 kernel",
+        "SuperOS 0.18.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7053,7 +7179,7 @@ fn desktop_phase(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return (false, false);
+            return (false, false, false);
         }
     };
 
@@ -7143,7 +7269,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.17.0 (M17 Installer and Recovery)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.18.0 (M18 Full System Integration)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7316,6 +7442,104 @@ fn desktop_phase(
         irq12_ok, keys_live, mouse_live
     );
 
+    // -- M18 live session: drive the shell through the very
+    //    rings IRQ1/IRQ12 fill. Click the Terminal window
+    //    (focus), clear any leftover input, type `ver` +
+    //    Enter, and confirm execution. Headless CI delivers
+    //    no physical packets, so events are injected here,
+    //    kernel-side, into the rings; delivery still travels
+    //    the key_event / pointer paths exactly like hardware.
+    let session_ok = {
+        let trect0 = desk
+            .wm()
+            .get(term_id)
+            .map(|w| w.rect)
+            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+        let tx = trect0.x + 40;
+        let ty = trect0.y + TITLE_BAR_H + 20;
+        mouse_ring_push(MousePacket {
+            dx: tx - mouse.x,
+            dy: -(ty - mouse.y),
+            left: false,
+            right: false,
+            middle: false,
+        });
+        mouse_ring_push(MousePacket {
+            dx: 0,
+            dy: 0,
+            left: true,
+            right: false,
+            middle: false,
+        });
+        mouse_ring_push(MousePacket {
+            dx: 0,
+            dy: 0,
+            left: false,
+            right: false,
+            middle: false,
+        });
+        for _ in 0..24 {
+            key_ring_push(KeyEvent {
+                ascii: 8,
+                pressed: true,
+            });
+        }
+        for ch in [b'v', b'e', b'r'] {
+            key_ring_push(KeyEvent {
+                ascii: ch,
+                pressed: true,
+            });
+        }
+        key_ring_push(KeyEvent {
+            ascii: b'\n',
+            pressed: true,
+        });
+        // Mouse first so the click focuses the Terminal before
+        // the keystrokes are delivered to it.
+        let mut skeys = 0usize;
+        let mut smouse = 0usize;
+        loop {
+            let mut any = false;
+            while let Some(pkt) = mouse_ring_pop() {
+                smouse += 1;
+                mouse.update(&pkt, sw, sh);
+                if pkt.left && !prev_left {
+                    desk.pointer_down(mouse.x, mouse.y);
+                } else if !pkt.left && prev_left {
+                    desk.pointer_up(mouse.x, mouse.y, sw, sh);
+                } else if desk.dragging().is_some() {
+                    let _ = desk.pointer_move(mouse.x, mouse.y);
+                }
+                prev_left = pkt.left;
+                any = true;
+            }
+            while let Some(ev) = key_ring_pop() {
+                skeys += 1;
+                desk.key_event(ev);
+                any = true;
+            }
+            if !any {
+                break;
+            }
+        }
+        let focused_term = desk.wm().focused() == Some(term_id);
+        let mut saw_version = false;
+        for i in 0..desk.terminal_history_count() {
+            if let Some(line) = desk.terminal_line(i) {
+                if line.contains("0.18.0") {
+                    saw_version = true;
+                }
+            }
+        }
+        let ok = focused_term && saw_version && skeys >= 28 && smouse >= 3;
+        let _ = writeln!(
+            serial,
+            "M18: live session keys={} mouse={} focused_term={} ver_executed={} mouse_pos={}x{}",
+            skeys, smouse, focused_term, saw_version, mouse.x, mouse.y
+        );
+        ok
+    };
+
     // -- Render and probe (rectangles derived from live state).
     desk.render(&mut fb, &DEFAULT_THEME);
 
@@ -7463,7 +7687,7 @@ fn desktop_phase(
         "M14: applications verified ok={} (terminal commands, files navigation, pointer drag, live input, flush readback)",
         verified
     );
-    (verified13, verified)
+    (verified13, verified, session_ok)
 }
 
 // ---------------------------------------------------------------------

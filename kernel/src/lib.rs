@@ -2843,6 +2843,211 @@ impl<'a, D: BlockDevice + BlockDeviceWrite> Fat32Writer<'a, D> {
 }
 
 // ---------------------------------------------------------------------
+// Full-system integration primitives (M18): the aggregated
+// subsystem report the boot tail prints, and the request /
+// response protocol spoken with the ring-3 service application
+// over the kernel mailbox IPC.
+// ---------------------------------------------------------------------
+
+/// Aggregated boot-subsystem status for the M18 integration
+/// report. Every flag is set from the corresponding phase's own
+/// verification result; `all_ok` is the release gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemReport {
+    /// ESP mounted and self-tested (M08 storage/VFS).
+    pub storage: bool,
+    /// Per-process isolation proven (M09).
+    pub isolation: bool,
+    /// Networking stack verified (M10).
+    pub networking: bool,
+    /// GOP graphics engine verified (M11).
+    pub graphics: bool,
+    /// Window manager/compositor verified (M12).
+    pub windows: bool,
+    /// Desktop shell verified (M13).
+    pub desktop: bool,
+    /// System applications verified (M14).
+    pub applications: bool,
+    /// Audio subsystem verified (M15).
+    pub audio: bool,
+    /// ACPI power management verified (M16).
+    pub power: bool,
+    /// Installer phase verified its target ESP (M17; also true
+    /// when no target disk is attached and the phase skipped).
+    pub installer: bool,
+    /// Backup-GPT recovery proven this boot, or not applicable
+    /// (no target disk attached) (M17).
+    pub recovery: bool,
+    /// Live-session input round-trip through the real rings and
+    /// shell event paths (M18, desktop tail).
+    pub live_session: bool,
+    /// Ring-3 service application answered both IPC rounds
+    /// with valid checksums (M18).
+    pub user_app: bool,
+}
+
+impl SystemReport {
+    /// Number of reporting subsystems.
+    pub const fn total(&self) -> u32 {
+        13
+    }
+
+    /// Number of subsystems currently reporting OK.
+    pub fn ok_count(&self) -> u32 {
+        [
+            self.storage,
+            self.isolation,
+            self.networking,
+            self.graphics,
+            self.windows,
+            self.desktop,
+            self.applications,
+            self.audio,
+            self.power,
+            self.installer,
+            self.recovery,
+            self.live_session,
+            self.user_app,
+        ]
+        .iter()
+        .filter(|&&ok| ok)
+        .count() as u32
+    }
+
+    /// True when every subsystem reports OK.
+    pub fn all_ok(&self) -> bool {
+        self.ok_count() == self.total()
+    }
+
+    /// Name of the first failing subsystem (report order), for
+    /// actionable boot-log diagnostics.
+    pub fn first_failed(&self) -> Option<&'static str> {
+        const NAMES: [&str; 13] = [
+            "storage",
+            "isolation",
+            "networking",
+            "graphics",
+            "windows",
+            "desktop",
+            "applications",
+            "audio",
+            "power",
+            "installer",
+            "recovery",
+            "live_session",
+            "user_app",
+        ];
+        let flags = [
+            self.storage,
+            self.isolation,
+            self.networking,
+            self.graphics,
+            self.windows,
+            self.desktop,
+            self.applications,
+            self.audio,
+            self.power,
+            self.installer,
+            self.recovery,
+            self.live_session,
+            self.user_app,
+        ];
+        NAMES
+            .iter()
+            .zip(flags.iter())
+            .find(|(_, ok)| !**ok)
+            .map(|(name, _)| *name)
+    }
+}
+
+/// Magic marking M18 service-app IPC frames ("M18P").
+pub const M18_APP_MAGIC: u32 = 0x4D31_3850;
+/// Request op 1: value = arg*33 + pid.
+pub const M18_APP_OP_SUM: u32 = 1;
+/// Request op 2: value = arg ^ (arg<<7) ^ pid.
+pub const M18_APP_OP_XOR: u32 = 2;
+/// Request frame size in bytes (magic, op, arg, reserved).
+pub const M18_REQUEST_LEN: usize = 16;
+/// Response frame size in bytes (magic, op, pid, arg, value,
+/// checksum).
+pub const M18_RESPONSE_LEN: usize = 24;
+
+/// Deterministic response value for an op (the ring-3 app
+/// implements the identical transform in assembly).
+pub fn m18_app_value(op: u32, arg: u32, pid: u32) -> Option<u32> {
+    match op {
+        M18_APP_OP_SUM => Some(arg.wrapping_mul(33).wrapping_add(pid)),
+        M18_APP_OP_XOR => Some(arg ^ arg.wrapping_shl(7) ^ pid),
+        _ => None,
+    }
+}
+
+/// Frame checksum: rotate-xor fold over (magic, op, pid, arg,
+/// value). The app's assembly implements the same fold.
+pub fn m18_app_checksum(op: u32, pid: u32, arg: u32, value: u32) -> u32 {
+    let mut c = M18_APP_MAGIC;
+    c = c.rotate_left(5) ^ op;
+    c = c.rotate_left(5) ^ pid;
+    c = c.rotate_left(5) ^ arg;
+    c = c.rotate_left(5) ^ value;
+    c
+}
+
+/// Build a 16-byte request frame (little-endian dwords:
+/// magic, op, arg, reserved=0).
+pub fn pack_m18_request(op: u32, arg: u32) -> [u8; M18_REQUEST_LEN] {
+    let mut out = [0u8; M18_REQUEST_LEN];
+    out[0..4].copy_from_slice(&M18_APP_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&op.to_le_bytes());
+    out[8..12].copy_from_slice(&arg.to_le_bytes());
+    out
+}
+
+/// Decoded M18 service-app response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M18AppResponse {
+    pub op: u32,
+    pub pid: u32,
+    pub arg: u32,
+    pub value: u32,
+    pub checksum: u32,
+}
+
+/// Parse a response frame; `None` on short input or bad magic.
+pub fn unpack_m18_response(bytes: &[u8]) -> Option<M18AppResponse> {
+    if bytes.len() < M18_RESPONSE_LEN {
+        return None;
+    }
+    let word = |off: usize| -> u32 { u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
+    if word(0) != M18_APP_MAGIC {
+        return None;
+    }
+    Some(M18AppResponse {
+        op: word(4),
+        pid: word(8),
+        arg: word(12),
+        value: word(16),
+        checksum: word(20),
+    })
+}
+
+/// Full response validation for one round: op/arg must echo the
+/// request, the value must match the op transform for the
+/// reporting pid, and the checksum must fold correctly.
+pub fn m18_response_valid(resp: &M18AppResponse, want_op: u32, want_arg: u32) -> bool {
+    if resp.op != want_op || resp.arg != want_arg {
+        return false;
+    }
+    match m18_app_value(resp.op, resp.arg, resp.pid) {
+        Some(want_value) => {
+            want_value == resp.value
+                && m18_app_checksum(resp.op, resp.pid, resp.arg, resp.value) == resp.checksum
+        }
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------
 // Process isolation primitives (M09) — per-task page-table entry
 // encoders, the ring-3 address window, syscall user-range
 // validation, and page-fault classification. The kernel builds
@@ -6053,7 +6258,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.17.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.18.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -6283,7 +6488,7 @@ impl Desktop {
                 }
             }
         } else if cmd == b"ver" {
-            self.term_push_line("SuperOS 0.17.0 (M17 Installer and Recovery)");
+            self.term_push_line("SuperOS 0.18.0 (M18 Full System Integration)");
         } else if cmd == b"uptime" {
             let mut hm = [0u8; 8];
             format_hms(self.clock_secs, &mut hm);
@@ -9373,7 +9578,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.17.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.18.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -9392,7 +9597,7 @@ mod tests {
         type_into(&mut desk, "ver");
         assert!(term_has(
             &desk,
-            "SuperOS 0.17.0 (M17 Installer and Recovery)"
+            "SuperOS 0.18.0 (M18 Full System Integration)"
         ));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
@@ -9419,7 +9624,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.17.0"));
+        assert!(term_has(&desk, "SuperOS 0.18.0"));
     }
 
     #[test]
@@ -9436,7 +9641,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.17.0"));
+        assert!(term_has(&desk, "SuperOS 0.18.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -9465,7 +9670,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.17.0"));
+        assert!(term_has(&desk, "SuperOS 0.18.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -9541,7 +9746,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.17.0");
+        assert_eq!(about_line(0), "SuperOS 0.18.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -10088,5 +10293,98 @@ mod tests {
         assert_eq!(part2.first_lba, layout.first_usable_lba);
         let mut vfs2 = VfsMount::mount(&ram).unwrap();
         assert_eq!(vfs2.lookup("/EFI/BOOT/BOOTX64.EFI").unwrap().size, 70_000);
+    }
+
+    fn full_report() -> SystemReport {
+        SystemReport {
+            storage: true,
+            isolation: true,
+            networking: true,
+            graphics: true,
+            windows: true,
+            desktop: true,
+            applications: true,
+            audio: true,
+            power: true,
+            installer: true,
+            recovery: true,
+            live_session: true,
+            user_app: true,
+        }
+    }
+
+    #[test]
+    fn system_report_aggregation() {
+        let report = full_report();
+        assert_eq!(report.total(), 13);
+        assert_eq!(report.ok_count(), 13);
+        assert!(report.all_ok());
+        assert_eq!(report.first_failed(), None);
+
+        let mut broken = full_report();
+        broken.audio = false;
+        broken.storage = false;
+        assert_eq!(broken.ok_count(), 11);
+        assert!(!broken.all_ok());
+        assert_eq!(broken.first_failed(), Some("storage"));
+
+        let mut last = full_report();
+        last.user_app = false;
+        assert_eq!(last.first_failed(), Some("user_app"));
+    }
+
+    #[test]
+    fn m18_app_protocol_vectors() {
+        // Request frame layout: magic, op, arg, reserved (LE).
+        let req = pack_m18_request(M18_APP_OP_SUM, 1000);
+        assert_eq!(req.len(), M18_REQUEST_LEN);
+        assert_eq!(&req[0..4], &M18_APP_MAGIC.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(req[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(req[8..12].try_into().unwrap()), 1000);
+        assert_eq!(&req[12..16], &[0, 0, 0, 0]);
+
+        // Known-answer values (identical transform in the app asm).
+        assert_eq!(m18_app_value(M18_APP_OP_SUM, 1000, 8), Some(33_008));
+        assert_eq!(
+            m18_app_value(M18_APP_OP_XOR, 0x1234_5678, 8),
+            Some(0x081f_6a70)
+        );
+        assert_eq!(m18_app_value(99, 1, 1), None);
+        assert_eq!(
+            m18_app_checksum(M18_APP_OP_SUM, 8, 1000, 33_008),
+            0x8504_8ee3
+        );
+        assert_eq!(
+            m18_app_checksum(M18_APP_OP_XOR, 8, 0x1234_5678, 0x081f_6a70),
+            0xcb90_5661
+        );
+
+        // Round-trip a well-formed response through pack/unpack.
+        let mut frame = [0u8; M18_RESPONSE_LEN];
+        frame[0..4].copy_from_slice(&M18_APP_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&M18_APP_OP_XOR.to_le_bytes());
+        frame[8..12].copy_from_slice(&8u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        frame[16..20].copy_from_slice(&0x081f_6a70u32.to_le_bytes());
+        frame[20..24].copy_from_slice(&0xcb90_5661u32.to_le_bytes());
+        let resp = unpack_m18_response(&frame).expect("response");
+        assert_eq!(resp.pid, 8);
+        assert!(m18_response_valid(&resp, M18_APP_OP_XOR, 0x1234_5678));
+        assert!(!m18_response_valid(&resp, M18_APP_OP_SUM, 0x1234_5678));
+        assert!(!m18_response_valid(&resp, M18_APP_OP_XOR, 1000));
+
+        // Tampering anywhere (value or checksum) invalidates.
+        let mut tampered = resp;
+        tampered.value ^= 1;
+        assert!(!m18_response_valid(&tampered, M18_APP_OP_XOR, 0x1234_5678));
+        let mut tampered = resp;
+        tampered.checksum ^= 1;
+        assert!(!m18_response_valid(&tampered, M18_APP_OP_XOR, 0x1234_5678));
+
+        // Short input and bad magic are rejected at parse time.
+        assert!(unpack_m18_response(&frame[..23]).is_none());
+        let mut bad_magic = frame;
+        bad_magic[0] ^= 0xFF;
+        assert!(unpack_m18_response(&bad_magic).is_none());
     }
 }
