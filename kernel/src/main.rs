@@ -2050,9 +2050,11 @@ fn copy_esp_file(
 }
 
 /// Verify the installed target: its ESP must mount through
-/// the same VFS the boot path uses, and the bootloader must
-/// be present with the source's exact size. Returns the
-/// bootloader size in bytes.
+/// the same VFS the boot path uses, every payload file must
+/// be present with the source's exact size, and the full
+/// contents must match byte for byte (streamed compare with
+/// CRC32s and the first differing offset logged). Returns
+/// the bootloader size in bytes.
 fn verify_installed(
     serial: &mut SerialPort,
     target: &AtaBlockDevice,
@@ -2060,17 +2062,80 @@ fn verify_installed(
 ) -> Result<u64, StorageError> {
     let part = find_esp_partition(target)?;
     let mut check = VfsMount::mount(*target)?;
-    let want = u64::from(source.lookup("/EFI/BOOT/BOOTX64.EFI")?.size);
-    let got = u64::from(check.lookup("/EFI/BOOT/BOOTX64.EFI")?.size);
-    if want != got {
-        return Err(StorageError::Io);
+    let mut efi_bytes = 0u64;
+    let mut all_ok = true;
+    for path in ["/EFI/BOOT/BOOTX64.EFI", "/SUPEROS.TXT", "/FONT.PSF"] {
+        let want = source.lookup(path)?;
+        let got = check.lookup(path)?;
+        if want.size != got.size {
+            let _ = writeln!(
+                serial,
+                "M17: verify {} size mismatch src={} tgt={}",
+                path, want.size, got.size
+            );
+            all_ok = false;
+            continue;
+        }
+        if path == "/EFI/BOOT/BOOTX64.EFI" {
+            efi_bytes = u64::from(got.size);
+        }
+        let mut src_file = source.open(path)?;
+        let mut tgt_file = check.open(path)?;
+        let mut buf_a = [0u8; SECTOR_SIZE];
+        let mut buf_b = [0u8; SECTOR_SIZE];
+        let mut crc_a = Crc32::new();
+        let mut crc_b = Crc32::new();
+        let mut off = 0u64;
+        let mut first_diff: Option<u64> = None;
+        let mut diff_pair = (0u8, 0u8);
+        loop {
+            let na = source.read(&mut src_file, &mut buf_a)?;
+            let nb = check.read(&mut tgt_file, &mut buf_b)?;
+            if na != nb {
+                all_ok = false;
+                break;
+            }
+            if na == 0 {
+                break;
+            }
+            crc_a.update(&buf_a[..na]);
+            crc_b.update(&buf_b[..na]);
+            if first_diff.is_none() {
+                for i in 0..na {
+                    if buf_a[i] != buf_b[i] {
+                        first_diff = Some(off + i as u64);
+                        diff_pair = (buf_a[i], buf_b[i]);
+                        break;
+                    }
+                }
+            }
+            off += na as u64;
+        }
+        let fa = crc_a.finish();
+        let fb = crc_b.finish();
+        let fd = match first_diff {
+            Some(d) => d as i64,
+            None => -1,
+        };
+        let _ = writeln!(
+            serial,
+            "M17: verify {} bytes={} crc_src=0x{:08x} crc_tgt=0x{:08x} first_diff={} diff_bytes=0x{:02x}/0x{:02x}",
+            path, off, fa, fb, fd, diff_pair.0, diff_pair.1
+        );
+        if fa != fb {
+            all_ok = false;
+        }
     }
     let _ = writeln!(
         serial,
         "M17: verify target ESP LBA {}..{} efi_bytes={}",
-        part.first_lba, part.last_lba, got
+        part.first_lba, part.last_lba, efi_bytes
     );
-    Ok(got)
+    if all_ok {
+        Ok(efi_bytes)
+    } else {
+        Err(StorageError::Io)
+    }
 }
 
 /// Boot storage bring-up: probe ATA, mount the GPT ESP's
