@@ -693,17 +693,29 @@ unsafe fn enable_identity_paging() {
 
         let mut cr4: u64;
         asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= 1 << 5; // PAE
-        cr4 |= 1 << 20; // SMEP: ring 0 must never execute user pages.
-                        // (SMAP stays off for now: syscall user buffers
-                        // are range-validated instead; stac/clac wrappers
-                        // arrive when the syscall surface grows.)
+        cr4 |= 1 << 5; // PAE (must be set while paging is still off)
         asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
 
         let mut cr0: u64;
         asm!("mov {dst}, cr0", dst = out(reg) cr0, options(nomem, nostack, preserves_flags));
         cr0 |= (1 << 31) | (1 << 16); // PG | WP (PE stays set)
         asm!("mov cr0, {src}", src = in(reg) cr0, options(nomem, nostack, preserves_flags));
+    }
+    // Paging is live. SMEP goes on only now: setting CR4.SMEP
+    // with CR0.PG clear raises #GP (CI run 52712831231 triple-
+    // faulted here, right after the PIC-remap line). SMAP stays
+    // off for now: syscall user buffers are range-validated
+    // instead; stac/clac wrappers arrive with the syscall surface.
+    let mut serial = SerialPort;
+    let _ = writeln!(
+        serial,
+        "M02: paging on (supervisor identity active); enabling SMEP"
+    );
+    unsafe {
+        let mut cr4: u64;
+        asm!("mov {dst}, cr4", dst = out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= 1 << 20; // SMEP: ring 0 must never execute user pages
+        asm!("mov cr4, {src}", src = in(reg) cr4, options(nomem, nostack, preserves_flags));
     }
 }
 
