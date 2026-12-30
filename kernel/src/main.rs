@@ -3068,6 +3068,15 @@ static CURRENT_TASK: AtomicU32 = AtomicU32::new(0);
 /// Scheduler critical-section lock (try-lock from the tick handler).
 static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
 
+/// TEMP-DIAG: who holds SCHED_LOCK (task id; u32::MAX = free),
+/// and a bounded-spin dump in scheduler_yield's acquire loop.
+static SCHED_HOLDER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn sched_unlock() {
+    SCHED_HOLDER.store(u32::MAX, Ordering::Relaxed);
+    SCHED_LOCK.store(false, Ordering::Release);
+}
+
 fn task_stack_top(id: usize) -> u64 {
     let capped = id.min(MAX_TASKS - 1);
     let base = core::ptr::addr_of!(TASK_STACKS[capped].0) as u64;
@@ -3266,10 +3275,11 @@ fn scheduler_on_tick() {
         return;
     }
     let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    SCHED_HOLDER.store(cur as u32, Ordering::Relaxed);
     TASKS[cur].ticks.fetch_add(1, Ordering::Relaxed);
     let slice = TASKS[cur].slice.fetch_add(1, Ordering::Relaxed) + 1;
     if slice < QUANTUM_TICKS {
-        SCHED_LOCK.store(false, Ordering::Release);
+        sched_unlock();
         return;
     }
     TASKS[cur].slice.store(0, Ordering::Relaxed);
@@ -3281,7 +3291,7 @@ fn scheduler_on_tick() {
             TASKS[nxt].slice.store(0, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             activate_task(nxt as u32);
-            SCHED_LOCK.store(false, Ordering::Release);
+            sched_unlock();
             switch_context(cur, nxt);
             // Resumed in this task's context after being switched back.
         }
@@ -3294,16 +3304,33 @@ fn scheduler_on_tick() {
 /// returns to ordinary code.
 fn scheduler_yield() {
     disable_interrupts();
-    while SCHED_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
     {
-        core::hint::spin_loop();
+        // TEMP-DIAG: report a stuck scheduler lock instead of
+        // spinning silently with interrupts off.
+        static LOCK_DUMPED: AtomicBool = AtomicBool::new(false);
+        let mut spins: u64 = 0;
+        while SCHED_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins == 20_000_000 && !LOCK_DUMPED.swap(true, Ordering::Relaxed) {
+                let holder = SCHED_HOLDER.load(Ordering::Relaxed);
+                let mut serial = SerialPort;
+                let _ = writeln!(
+                    serial,
+                    "LOCKSPIN holder={} cur={}",
+                    holder,
+                    CURRENT_TASK.load(Ordering::Relaxed)
+                );
+            }
+        }
     }
     let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
     match pick_next(cur) {
         None => {
-            SCHED_LOCK.store(false, Ordering::Release);
+            sched_unlock();
             enable_interrupts();
         }
         Some(nxt) => {
@@ -3313,7 +3340,7 @@ fn scheduler_yield() {
             TASKS[nxt].state.store(TASK_RUNNING, Ordering::Relaxed);
             TASKS[nxt].switches_in.fetch_add(1, Ordering::Relaxed);
             activate_task(nxt as u32);
-            SCHED_LOCK.store(false, Ordering::Release);
+            sched_unlock();
             switch_context(cur, nxt);
             enable_interrupts();
         }
