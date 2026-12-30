@@ -30,6 +30,11 @@ recorded in `docs/milestones/`).
 | M20       | Beta Release                        | ✅ Complete (CI run 52778691372) |
 | M21       | Release Candidate                   | ✅ Complete (CI run 52780651203) |
 | M22       | SuperOS 1.0 Stable                  | ✅ Complete (CI run 52781544160) — **1.0.0 released** |
+| M23       | VFS Completeness (mkdir/mv/rmdir)   | ✅ Complete (CI run 52784739977) |
+| M24       | Settings App + Config Persistence   | 🚧 Planned |
+| M25       | User Profiles                       | 🚧 Planned |
+| M26       | Ring-3 File Syscall                 | 🚧 Planned |
+| M27       | SuperOS 1.1.0 Release               | 🚧 Planned |
 
 ## Notes
 

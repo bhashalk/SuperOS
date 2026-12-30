@@ -1,3 +1,15 @@
+# SuperOS 1.1.0 — Development (M23)
+
+Post-1.0 development. **M23** completes the writable ESP
+filesystem: the Terminal gains `mkdir`, `mv`, and `rmdir`
+backed by real FAT32 directory creation, rename (including
+cross-directory moves and file replacement), and empty-only
+directory removal — verified end-to-end at boot on the real
+ESP (net-zero lifecycle) and by two new host tests. The
+system report grows to 18 verified subsystems. Planned next:
+M24 Settings app with config persistence, M25 user profiles,
+M26 ring-3 file syscall, then the 1.1.0 release (M27).
+
 # SuperOS 1.0.0 — Release Notes
 
 **M22 — SuperOS 1.0 Stable.** The first stable release,
