@@ -6934,8 +6934,15 @@ fn power_phase(serial: &mut SerialPort) -> bool {
 
     // PCI hardware inventory.
     let _ = writeln!(serial, "M16: pci scan start");
-    let _ = count_pci_functions::<PciCf8>; // TEMP-DIAG keep import
-    let pci_functions = 0usize; // TEMP-DIAG: scan stubbed to bisect hang
+    // The full-bus scan issues tens of thousands of CF8/CFC
+    // port pairs from a bare-metal loop; run it with
+    // interrupts off so a timer preemption cannot land
+    // between a CF8 write and its CFC read (or strand the
+    // scan loop inside a context switch).
+    let cfg = PciCf8;
+    disable_interrupts();
+    let pci_functions = count_pci_functions(&cfg);
+    enable_interrupts();
 
     let verified =
         rsdp_ok && facp_ok && s5_types.is_some() && ACPI_PM1A_CNT.load(Ordering::Relaxed) != 0;
