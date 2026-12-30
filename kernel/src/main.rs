@@ -1108,10 +1108,13 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         sgdt(&mut fw_gdt);
         sidt(&mut fw_idt);
     }
+    // TablePointer is packed: copy fields out before formatting.
+    let (fw_gdt_base, fw_gdt_limit, fw_idt_base, fw_idt_limit) =
+        (fw_gdt.base, fw_gdt.limit, fw_idt.base, fw_idt.limit);
     let _ = writeln!(
         serial,
         "M03DBG: fw gdt base={:#x} limit={} idt base={:#x} limit={}",
-        fw_gdt.base, fw_gdt.limit, fw_idt.base, fw_idt.limit
+        fw_gdt_base, fw_gdt_limit, fw_idt_base, fw_idt_limit
     );
     if system_table.is_null() {
         let _ = writeln!(serial, "FATAL: null system table");
