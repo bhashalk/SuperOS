@@ -1,15 +1,15 @@
-# SuperOS 0.21.0-rc1 — Release Notes
+# SuperOS 1.0.0 — Release Notes
 
-**M21 Release Candidate.** Feature freeze after the M20
-beta: error paths hardened (a boot with no DHCP server
-falls back to a static address and still completes; the
-installer skips cleanly with no target disk), the ring-3
-IPC service app now soaks through 8 rounds including edge
-arguments, and a user guide ships with the release.
-Builds on the beta's writable system: the VFS creates and
-deletes real files on the ESP, `/SUPEROS.CFG` provisioning
-configures the shell user, and a GUI Install app drives
-the system installer. Version
+**M22 — SuperOS 1.0 Stable.** The first stable release,
+cut from the M21 release-candidate tree with no functional
+changes beyond the version identity (1.0.0, codename
+Stable) and the final `M22: stable verified` gate line.
+Everything is proven end-to-end in CI on every push:
+boot, storage/VFS with writes, installer + recovery
+host-verified byte-for-byte, ring-3 isolation and IPC
+soak, networking (DHCP plus a degraded-no-DHCP boot),
+graphics/windowing/desktop, audio, ACPI power-off, and
+the versioned, checksummed release artifact. Version
 identity lives in lib constants (`SUPEROS_VERSION_*` in
 `kernel/src/lib.rs`, mirrored by `kernel/Cargo.toml`) and
 is shown by the boot banner, the terminal `ver` command,
@@ -20,7 +20,7 @@ window titles, and the About window.
 ```bash
 scripts/build-release.sh        # or use the CI artifact
 qemu-system-x86_64 \
-  -drive file=artifacts/super-os-0.21.0-rc1.img,format=raw,if=ide,index=0 \
+  -drive file=artifacts/super-os-1.0.0-stable.img,format=raw,if=ide,index=0 \
   -bios /usr/share/OVMF/OVMF_CODE_4M.fd \
   -m 256M -smp 4 -display default
 ```
@@ -29,13 +29,13 @@ CI proves the image twice per run: it boots the source image
 and installs onto a blank disk (M17), byte-verifies the
 installed copy host-side, then boots the installed disk —
 every run ending in a real ACPI S5 power-off. The boot-test
-gate requires the full M08–M21 verification chain
-(`M21: release-candidate verified ok=true`, subsystems
-17/17), and an extra CI boot with an unanswered DHCP
-server proves the degraded-network path
+gate requires the full M08–M22 verification chain
+(`M22: stable verified ok=true`, subsystems 17/17), and
+an extra CI boot with an unanswered DHCP server proves
+the degraded-network path
 (`scripts/degraded-network-test.sh`).
 
-## What's in the release candidate
+## What's in 1.0.0
 
 - **Boot & kernel core (M01–M06):** UEFI-first Rust `no_std`
   kernel; GDT/IDT, identity paging, PIC/PIT + LAPIC
@@ -56,6 +56,10 @@ server proves the degraded-network path
   a GUI Install app (start menu + desktop icon) whose
   button runs the same M17 installer phase and reports
   status on the window.
+- **1.0.0 Stable (M22):** version identity 1.0.0 Stable;
+  final release gate line; tagged `v1.0.0`. No functional
+  delta from RC1 (0.21.0) — the candidate tree is the
+  stable tree.
 - **Release-candidate hardening (M21):** feature freeze;
   DHCP/ARP timeouts are tick-bounded with a static-address
   fallback and a `M21: degraded networking` boot marker;
@@ -77,7 +81,7 @@ server proves the degraded-network path
 - **Integration (M18):** aggregated subsystem report,
   live input-ring session, ring-3 service app IPC rounds.
 
-## Known limitations (RC)
+## Known limitations (1.0.0)
 
 - The desktop is exercised by scripted CI sessions plus the
   live ring path; there is no persistent user session model,

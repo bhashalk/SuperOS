@@ -1981,6 +1981,14 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         rounds_ok,
         LAPIC_TICKS.load(Ordering::Relaxed)
     );
+    let _ = writeln!(
+        serial,
+        "M22: stable verified ok={} (version {}, subsystems {}/{})",
+        all_ok && rounds_ok == 8,
+        SUPEROS_VERSION_STR,
+        report.ok_count(),
+        report.total()
+    );
     all_ok
 }
 
@@ -7230,7 +7238,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.21.0 kernel",
+        "SuperOS 1.0.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7362,7 +7370,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.21.0 (M21 Release Candidate)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.0.0 (M22 Stable Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7619,7 +7627,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("0.21.0") {
+                if line.contains("1.0.0") {
                     saw_version = true;
                 }
             }
