@@ -3134,6 +3134,10 @@ struct Task {
     /// CR3 of the task's address space; 0 = shared kernel tables.
     /// Nonzero only for ring-3 tasks (M09 per-process tables).
     cr3: AtomicU64,
+    /// User RSP captured at syscall entry (M26): the stub's
+    /// SYSCALL_USER_RSP global is shared, so a preempted
+    /// handler must restore its own task's value on sysret.
+    user_rsp: AtomicU64,
     /// Recorded page fault (M09): CR2, error code, faulting RIP.
     fault_va: AtomicU64,
     fault_err: AtomicU64,
@@ -3151,6 +3155,7 @@ static TASKS: [Task; MAX_TASKS] = [const {
         kstack_top: AtomicU64::new(0),
         entry_addr: AtomicU64::new(0),
         cr3: AtomicU64::new(0),
+        user_rsp: AtomicU64::new(0),
         fault_va: AtomicU64::new(0),
         fault_err: AtomicU64::new(0),
         fault_rip: AtomicU64::new(0),
@@ -3234,6 +3239,14 @@ fn scheduler_init() {
 /// exception/interrupt delivery.
 fn activate_task(id: u32) {
     CURRENT_TASK.store(id, Ordering::Relaxed);
+    // Restore this task's syscall user RSP (snapshotted at
+    // dispatch entry) so a handler preempted mid-syscall
+    // returns through the stub with its own stack pointer
+    // even if other tasks syscalled in between (M26).
+    SYSCALL_USER_RSP.store(
+        TASKS[id as usize].user_rsp.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     let ksp = TASKS[id as usize].kstack_top.load(Ordering::Relaxed);
     SYSCALL_KERNEL_RSP.store(ksp, Ordering::Relaxed);
     // SAFETY: PERCPU_TSS is a static mut array; the BSP is the only
@@ -3709,6 +3722,11 @@ fn mailbox_recv(task: usize, dst: *mut u8, cap: u64) -> u64 {
 #[no_mangle]
 pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let cur = CURRENT_TASK.load(Ordering::Relaxed) as usize;
+    // Snapshot this task's user RSP before any yield can
+    // interleave another task's syscall entry (M26).
+    TASKS[cur]
+        .user_rsp
+        .store(SYSCALL_USER_RSP.load(Ordering::Relaxed), Ordering::Relaxed);
     match nr {
         SYS_EXIT => {
             TASKS[cur].state.store(TASK_FINISHED, Ordering::Relaxed);
