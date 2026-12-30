@@ -5,11 +5,11 @@ from scratch: `no_std` Rust kernel, UEFI-first boot, and an original desktop
 environment developed milestone by milestone (M01 → M22). SuperOS does not
 use the Linux kernel.
 
-> **Status: M01 (Kernel Foundation) — implemented and locally verified.**
+> **Status: M01 (Kernel Foundation) — complete.**
 > The kernel boots as a UEFI application, logs over serial, parses the
 > firmware memory map, draws to the GOP framebuffer, exits boot services,
-> and reports success. QEMU/OVMF boot validation runs in GitHub Actions CI
-> on every push. See [`docs/milestones/M01.md`](docs/milestones/M01.md).
+> and reports success. QEMU/OVMF boot validation in GitHub Actions CI passed on the first
+> run (serial marker `SUPEROS_BOOT_OK`, emulator exit code 33). See [`docs/milestones/M01.md`](docs/milestones/M01.md).
 
 ## Architecture (current and planned)
 
