@@ -87,7 +87,7 @@ jobs:
 
       - name: Boot test (QEMU/OVMF, serial log)
         run: |
-          ./scripts/boot-test.sh artifacts/super-os-uefi.img boot.log
+          ./scripts/boot-test.sh artifacts/super-os-uefi.img boot.log artifacts/m17-target.img
           echo "--- serial log ---"
           cat boot.log
 

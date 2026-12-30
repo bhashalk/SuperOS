@@ -2031,6 +2031,811 @@ impl<D: BlockDevice> VfsMount<D> {
 }
 
 // ---------------------------------------------------------------------
+// M17 installer/recovery primitives: writable block trait, GPT
+// writing + primary-header repair, and a FAT32 formatter/file
+// writer. Geometry mirrors tools/build_image.py (512-byte
+// sectors, 1-sector clusters, 32 reserved sectors, two FATs,
+// GPT entries at LBA 2, ESP from LBA 2048) so images written
+// here mount with the M08 reader and boot under OVMF.
+// ---------------------------------------------------------------------
+
+/// Writable companion to [`BlockDevice`] (the M08 trait is
+/// read-only). The installer and GPT repair write through
+/// this trait; the kernel implements it for ATA PIO.
+pub trait BlockDeviceWrite {
+    /// Write `src.len() / 512` sectors starting at `lba`.
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> Result<(), StorageError>;
+    /// Flush any volatile device write cache (default no-op).
+    fn flush(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+fn wr_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn wr_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn wr_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// GPT partition-entry count written by the installer.
+pub const GPT_ENTRY_COUNT: u32 = 128;
+/// GPT partition-entry size in bytes.
+pub const GPT_ENTRY_SIZE: u32 = 128;
+/// Sectors occupied by the entry array (128 x 128 bytes).
+pub const GPT_ENTRY_SECTORS: u64 = 32;
+/// First usable LBA (1 MiB alignment, as the builder uses).
+pub const GPT_FIRST_USABLE_LBA: u64 = 2048;
+
+/// Sector layout of a GPT disk the installer will write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptLayout {
+    /// Total addressable sectors on the disk.
+    pub total_sectors: u64,
+    /// LBA of the backup GPT header (last sector).
+    pub backup_header_lba: u64,
+    /// LBA where the backup entry array starts.
+    pub backup_entries_lba: u64,
+    /// First LBA usable by partitions.
+    pub first_usable_lba: u64,
+    /// Last LBA usable by partitions.
+    pub last_usable_lba: u64,
+}
+
+/// Compute the GPT layout for a disk, or None when the disk
+/// is too small to hold header + entries + alignment gap.
+pub fn gpt_layout(total_sectors: u64) -> Option<GptLayout> {
+    if total_sectors < GPT_FIRST_USABLE_LBA + GPT_ENTRY_SECTORS + 2 {
+        return None;
+    }
+    let backup_header_lba = total_sectors - 1;
+    let backup_entries_lba = backup_header_lba - GPT_ENTRY_SECTORS;
+    Some(GptLayout {
+        total_sectors,
+        backup_header_lba,
+        backup_entries_lba,
+        first_usable_lba: GPT_FIRST_USABLE_LBA,
+        last_usable_lba: backup_entries_lba - 1,
+    })
+}
+
+/// Protective MBR: one type-0xEE partition covering the disk.
+pub fn build_protective_mbr(total_sectors: u64) -> [u8; SECTOR_SIZE] {
+    let mut mbr = [0u8; SECTOR_SIZE];
+    mbr[447] = 0x00;
+    mbr[448] = 0x02;
+    mbr[449] = 0x00;
+    mbr[450] = 0xEE;
+    mbr[451] = 0xFF;
+    mbr[452] = 0xFF;
+    mbr[453] = 0xFF;
+    wr_u64(&mut mbr, 454, 1);
+    wr_u32(
+        &mut mbr,
+        458,
+        total_sectors.saturating_sub(1).min(0xFFFF_FFFF) as u32,
+    );
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr
+}
+
+/// One GPT partition entry for the ESP (attributes 0, UTF-16LE
+/// name); unused entries are all-zero by construction.
+pub fn build_gpt_entry(
+    first_lba: u64,
+    last_lba: u64,
+    unique_guid: [u8; 16],
+    name: &str,
+) -> [u8; GPT_ENTRY_SIZE as usize] {
+    let mut e = [0u8; GPT_ENTRY_SIZE as usize];
+    e[0..16].copy_from_slice(&ESP_TYPE_GUID);
+    e[16..32].copy_from_slice(&unique_guid);
+    wr_u64(&mut e, 32, first_lba);
+    wr_u64(&mut e, 40, last_lba);
+    let mut off = 56usize;
+    for u in name.encode_utf16().take(36) {
+        wr_u16(&mut e, off, u);
+        off += 2;
+    }
+    e
+}
+
+/// Build a GPT header (92 bytes used) for `current_lba`
+/// (1 = primary, `layout.backup_header_lba` = backup) with
+/// the CRC computed over the header with the CRC field zero.
+pub fn build_gpt_header(
+    layout: &GptLayout,
+    current_lba: u64,
+    backup_lba: u64,
+    entries_crc: u32,
+    disk_guid: [u8; 16],
+) -> [u8; SECTOR_SIZE] {
+    let mut h = [0u8; SECTOR_SIZE];
+    h[0..8].copy_from_slice(b"EFI PART");
+    wr_u32(&mut h, 8, 0x0001_0000);
+    wr_u32(&mut h, 12, 92);
+    wr_u64(&mut h, 24, current_lba);
+    wr_u64(&mut h, 32, backup_lba);
+    wr_u64(&mut h, 40, layout.first_usable_lba);
+    wr_u64(&mut h, 48, layout.last_usable_lba);
+    h[56..72].copy_from_slice(&disk_guid);
+    wr_u64(
+        &mut h,
+        72,
+        if current_lba == 1 {
+            2
+        } else {
+            layout.backup_entries_lba
+        },
+    );
+    wr_u32(&mut h, 80, GPT_ENTRY_COUNT);
+    wr_u32(&mut h, 84, GPT_ENTRY_SIZE);
+    wr_u32(&mut h, 88, entries_crc);
+    let crc = crc32(&h[..92]);
+    wr_u32(&mut h, 16, crc);
+    h
+}
+
+/// Parsed GPT header fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptHeaderInfo {
+    pub current_lba: u64,
+    pub backup_lba: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub entries_lba: u64,
+    pub entry_count: u32,
+    pub entry_size: u32,
+    pub entries_crc: u32,
+}
+
+/// Parse a GPT header sector (signature + field bounds).
+pub fn parse_gpt_header(header: &[u8]) -> Option<GptHeaderInfo> {
+    if !header.starts_with(b"EFI PART") || header.len() < 92 {
+        return None;
+    }
+    let rd32 = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(header.get(o..o + 4)?.try_into().ok()?))
+    };
+    let rd64 = |o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(header.get(o..o + 8)?.try_into().ok()?))
+    };
+    let header_size = rd32(12)? as usize;
+    if !(92..=header.len()).contains(&header_size) {
+        return None;
+    }
+    Some(GptHeaderInfo {
+        current_lba: rd64(24)?,
+        backup_lba: rd64(32)?,
+        first_usable_lba: rd64(40)?,
+        last_usable_lba: rd64(48)?,
+        entries_lba: rd64(72)?,
+        entry_count: rd32(80)?,
+        entry_size: rd32(84)?,
+        entries_crc: rd32(88)?,
+    })
+}
+
+/// True when the stored header CRC matches the header bytes
+/// (CRC field zeroed, over `header_size` bytes).
+pub fn gpt_header_crc_ok(header: &[u8]) -> bool {
+    let Some(hs_bytes) = header.get(12..16) else {
+        return false;
+    };
+    let Ok(hs_arr) = <[u8; 4]>::try_from(hs_bytes) else {
+        return false;
+    };
+    let hs = u32::from_le_bytes(hs_arr) as usize;
+    if !(92..=SECTOR_SIZE).contains(&hs) || header.len() < hs {
+        return false;
+    }
+    let Some(stored_bytes) = header.get(16..20) else {
+        return false;
+    };
+    let Ok(stored_arr) = <[u8; 4]>::try_from(stored_bytes) else {
+        return false;
+    };
+    let stored = u32::from_le_bytes(stored_arr);
+    let mut tmp = [0u8; SECTOR_SIZE];
+    tmp[..hs].copy_from_slice(&header[..hs]);
+    tmp[16..20].fill(0);
+    crc32(&tmp[..hs]) == stored
+}
+
+/// Write a complete single-partition GPT (protective MBR,
+/// primary header+entries, backup entries+header) with one
+/// ESP entry spanning `esp_first_lba..=esp_last_lba`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_protective_gpt<D: BlockDevice + BlockDeviceWrite>(
+    dev: &mut D,
+    layout: &GptLayout,
+    disk_guid: [u8; 16],
+    esp_first_lba: u64,
+    esp_last_lba: u64,
+    esp_unique_guid: [u8; 16],
+    esp_name: &str,
+) -> Result<(), StorageError> {
+    let entry = build_gpt_entry(esp_first_lba, esp_last_lba, esp_unique_guid, esp_name);
+    dev.write_sectors(0, &build_protective_mbr(layout.total_sectors))?;
+    // Entry array: entry 0 in the first sector, zeros after;
+    // the entries CRC is accumulated streaming (no big buffer).
+    let mut crc = Crc32::new();
+    let zero = [0u8; SECTOR_SIZE];
+    let mut sec = [0u8; SECTOR_SIZE];
+    sec[..GPT_ENTRY_SIZE as usize].copy_from_slice(&entry);
+    crc.update(&sec);
+    dev.write_sectors(2, &sec)?;
+    for lba in 3..2 + GPT_ENTRY_SECTORS {
+        crc.update(&zero);
+        dev.write_sectors(lba, &zero)?;
+    }
+    let entries_crc = crc.finish();
+    let primary = build_gpt_header(layout, 1, layout.backup_header_lba, entries_crc, disk_guid);
+    dev.write_sectors(1, &primary)?;
+    // Backup entries + header.
+    dev.write_sectors(layout.backup_entries_lba, &sec)?;
+    for i in 1..GPT_ENTRY_SECTORS {
+        dev.write_sectors(layout.backup_entries_lba + i, &zero)?;
+    }
+    let backup = build_gpt_header(layout, layout.backup_header_lba, 1, entries_crc, disk_guid);
+    dev.write_sectors(layout.backup_header_lba, &backup)?;
+    dev.flush()
+}
+
+/// Recovery: rebuild the primary GPT header (and entry array)
+/// from the validated backup. Fails when the backup header
+/// CRC or the copied entries CRC does not check out.
+pub fn repair_primary_gpt<D: BlockDevice + BlockDeviceWrite>(
+    dev: &mut D,
+) -> Result<GptLayout, StorageError> {
+    let layout = gpt_layout(dev.sector_count()).ok_or(StorageError::BadGptHeader)?;
+    let mut bh = [0u8; SECTOR_SIZE];
+    dev.read_sector(layout.backup_header_lba, &mut bh)?;
+    if !gpt_header_crc_ok(&bh) {
+        return Err(StorageError::BadGptCrc);
+    }
+    let info = parse_gpt_header(&bh).ok_or(StorageError::BadGptHeader)?;
+    let mut crc = Crc32::new();
+    let mut sec = [0u8; SECTOR_SIZE];
+    for i in 0..GPT_ENTRY_SECTORS {
+        dev.read_sector(layout.backup_entries_lba + i, &mut sec)?;
+        crc.update(&sec);
+        dev.write_sectors(2 + i, &sec)?;
+    }
+    if crc.finish() != info.entries_crc {
+        return Err(StorageError::BadGptCrc);
+    }
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&bh[56..72]);
+    let primary = build_gpt_header(
+        &layout,
+        1,
+        layout.backup_header_lba,
+        info.entries_crc,
+        disk_guid,
+    );
+    dev.write_sectors(1, &primary)?;
+    dev.flush()?;
+    Ok(layout)
+}
+
+/// FAT32 geometry computed by [`fat32_layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fat32Layout {
+    pub total_sectors: u32,
+    pub sectors_per_cluster: u16,
+    pub reserved_sectors: u16,
+    pub num_fats: u8,
+    pub fat_size_sectors: u32,
+    pub root_cluster: u32,
+    pub fsinfo_sector: u16,
+    pub backup_boot_sector: u16,
+    pub cluster_count: u32,
+}
+
+/// Minimum data clusters for an unambiguous FAT32 volume.
+pub const FAT32_MIN_CLUSTERS: u32 = 65_525;
+
+/// FAT32 layout for a partition (1-sector clusters, 32
+/// reserved sectors, 2 FATs — builder geometry). None when
+/// the resulting cluster count is below the FAT32 minimum.
+pub fn fat32_layout(total_sectors: u32) -> Option<Fat32Layout> {
+    let reserved = 32u32;
+    let nfats = 2u32;
+    let mut fat_size = 1u32;
+    loop {
+        let data_sectors = total_sectors.checked_sub(reserved + nfats * fat_size)?;
+        let needed = (((u64::from(data_sectors) + 2) * 4 + 511) / 512) as u32;
+        // "<=" not "==": the iteration can oscillate by one
+        // sector (992 <-> 993 for a 128991-sector partition);
+        // accepting the first overshoot keeps the FAT valid.
+        if needed <= fat_size {
+            break;
+        }
+        fat_size = needed;
+    }
+    let data_sectors = total_sectors.checked_sub(reserved + nfats * fat_size)?;
+    if data_sectors < FAT32_MIN_CLUSTERS {
+        return None;
+    }
+    Some(Fat32Layout {
+        total_sectors,
+        sectors_per_cluster: 1,
+        reserved_sectors: 32,
+        num_fats: 2,
+        fat_size_sectors: fat_size,
+        root_cluster: 2,
+        fsinfo_sector: 1,
+        backup_boot_sector: 6,
+        cluster_count: data_sectors,
+    })
+}
+
+/// FAT32 boot sector (BPB) mirroring the image builder's
+/// field-for-field layout.
+pub fn build_fat_boot_sector(
+    layout: &Fat32Layout,
+    hidden_sectors: u32,
+    volume_id: u32,
+    volume_label: &str,
+) -> [u8; SECTOR_SIZE] {
+    let mut bs = [0u8; SECTOR_SIZE];
+    bs[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    bs[3..11].copy_from_slice(b"SUPEROS ");
+    wr_u16(&mut bs, 11, SECTOR_SIZE as u16);
+    bs[13] = layout.sectors_per_cluster as u8;
+    wr_u16(&mut bs, 14, layout.reserved_sectors);
+    bs[16] = layout.num_fats;
+    bs[21] = 0xF8; // media descriptor
+    wr_u16(&mut bs, 24, 63);
+    wr_u16(&mut bs, 26, 255);
+    wr_u32(&mut bs, 28, hidden_sectors);
+    wr_u32(&mut bs, 32, layout.total_sectors);
+    wr_u32(&mut bs, 36, layout.fat_size_sectors);
+    wr_u32(&mut bs, 44, layout.root_cluster);
+    wr_u16(&mut bs, 48, layout.fsinfo_sector);
+    wr_u16(&mut bs, 50, layout.backup_boot_sector);
+    bs[64] = 0x80;
+    bs[66] = 0x29;
+    wr_u32(&mut bs, 67, volume_id);
+    let label = volume_label.as_bytes();
+    let n = label.len().min(11);
+    bs[71..71 + n].copy_from_slice(&label[..n]);
+    for b in &mut bs[71 + n..82] {
+        *b = b' ';
+    }
+    bs[82..90].copy_from_slice(b"FAT32   ");
+    bs[510] = 0x55;
+    bs[511] = 0xAA;
+    bs
+}
+
+/// FSInfo sector with the given free-cluster bookkeeping.
+pub fn build_fsinfo_sector(free_clusters: u32, next_free: u32) -> [u8; SECTOR_SIZE] {
+    let mut s = [0u8; SECTOR_SIZE];
+    wr_u32(&mut s, 0, 0x4161_5252);
+    wr_u32(&mut s, 484, 0x6141_7272);
+    wr_u32(&mut s, 488, free_clusters);
+    wr_u32(&mut s, 492, next_free);
+    wr_u32(&mut s, 508, 0xAA55_0000);
+    s
+}
+
+const FAT_EOC: u32 = 0x0FFF_FFFF;
+const FAT_MEDIA_MARKER: u32 = 0x0FFF_FFF8;
+
+/// Convert one 8.3 path component to its 11-byte on-disk name
+/// (space padded, uppercased). "." and ".." are accepted.
+fn fat_name11(comp: &str) -> Result<[u8; 11], StorageError> {
+    let mut out = [b' '; 11];
+    if comp == "." {
+        out[0] = b'.';
+        return Ok(out);
+    }
+    if comp == ".." {
+        out[0] = b'.';
+        out[1] = b'.';
+        return Ok(out);
+    }
+    let (name, ext) = match comp.split_once('.') {
+        Some((n, e)) => (n, e),
+        None => (comp, ""),
+    };
+    if name.is_empty() || name.len() > 8 || ext.len() > 3 {
+        return Err(StorageError::InvalidArgument);
+    }
+    for (i, &ch) in name.as_bytes().iter().enumerate() {
+        out[i] = fat_char(ch)?;
+    }
+    for (i, &ch) in ext.as_bytes().iter().enumerate() {
+        out[8 + i] = fat_char(ch)?;
+    }
+    Ok(out)
+}
+
+fn fat_char(b: u8) -> Result<u8, StorageError> {
+    match b {
+        b'A'..=b'Z' | b'0'..=b'9' => Ok(b),
+        b'a'..=b'z' => Ok(b - 32),
+        b'_' | b'-' | b'$' | b'~' | b'!' | b'@' | b'#' | b'%' => Ok(b),
+        _ => Err(StorageError::InvalidArgument),
+    }
+}
+
+/// Location + identity of one directory entry slot.
+#[allow(dead_code)] // slot fields kept for future dir-entry patching
+struct DirEntryPos {
+    first_cluster: u32,
+    attr: u8,
+    slot_lba: u64,
+    slot_off: usize,
+}
+
+/// FAT32 formatter + file/directory writer over a writable
+/// block device. [`Fat32Writer::format`] writes a fresh
+/// volume; `mkdir`/`write_file` then build its contents and
+/// `finalize` records the true free-cluster count.
+pub struct Fat32Writer<'a, D: BlockDevice + BlockDeviceWrite> {
+    dev: &'a mut D,
+    part_start: u64,
+    layout: Fat32Layout,
+    free_clusters: u32,
+    next_free: u32,
+}
+
+impl<'a, D: BlockDevice + BlockDeviceWrite> Fat32Writer<'a, D> {
+    /// Format the partition at `part_start` as FAT32 and
+    /// return the writer ready to populate it.
+    pub fn format(
+        dev: &'a mut D,
+        part_start: u64,
+        part_sectors: u32,
+        volume_id: u32,
+        volume_label: &str,
+    ) -> Result<Self, StorageError> {
+        let layout = fat32_layout(part_sectors).ok_or(StorageError::InvalidArgument)?;
+        let hidden = u32::try_from(part_start).map_err(|_| StorageError::OutOfRange)?;
+        let bs = build_fat_boot_sector(&layout, hidden, volume_id, volume_label);
+        dev.write_sectors(part_start, &bs)?;
+        dev.write_sectors(part_start + u64::from(layout.backup_boot_sector), &bs)?;
+        let mut w = Self {
+            dev,
+            part_start,
+            layout,
+            free_clusters: layout.cluster_count - 1,
+            next_free: 3,
+        };
+        w.write_fsinfo()?;
+        w.init_fats()?;
+        w.zero_cluster(layout.root_cluster)?;
+        // Volume-label entry in the root directory (as the
+        // image builder writes), so label-aware readers agree.
+        let root_lba = w.data_lba(layout.root_cluster);
+        w.write_dir_entry_at(root_lba, 0, &fat_name11(volume_label)?, 0x08, 0, 0)?;
+        Ok(w)
+    }
+
+    /// Record free-space bookkeeping (primary + backup FSInfo).
+    pub fn finalize(&mut self) -> Result<(), StorageError> {
+        self.write_fsinfo()?;
+        self.dev.flush()
+    }
+
+    /// Create a directory path (8.3 components), descending
+    /// into existing directories and creating missing ones.
+    pub fn mkdir(&mut self, path: &str) -> Result<(), StorageError> {
+        let mut current = self.layout.root_cluster;
+        let mut any = false;
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            any = true;
+            let name = fat_name11(comp)?;
+            match self.find_entry(current, &name)? {
+                Some(e) => {
+                    if e.attr & 0x10 == 0 {
+                        return Err(StorageError::InvalidArgument);
+                    }
+                    current = e.first_cluster;
+                }
+                None => {
+                    let parent = current;
+                    let cl = self.alloc_cluster()?;
+                    self.zero_cluster(cl)?;
+                    let (lba, off) = self.alloc_dir_slot(parent)?;
+                    self.write_dir_entry_at(lba, off, &name, 0x10, cl, 0)?;
+                    // "." (self) and ".." (parent; 0 over root).
+                    let dot_lba = self.data_lba(cl);
+                    self.write_dir_entry_at(dot_lba, 0, &fat_name11(".")?, 0x10, cl, 0)?;
+                    let up = if parent == self.layout.root_cluster {
+                        0
+                    } else {
+                        parent
+                    };
+                    self.write_dir_entry_at(dot_lba, 32, &fat_name11("..")?, 0x10, up, 0)?;
+                    current = cl;
+                }
+            }
+        }
+        if any {
+            Ok(())
+        } else {
+            Err(StorageError::InvalidArgument)
+        }
+    }
+
+    /// Create `path` as a new file in an existing directory,
+    /// streaming exactly `size` bytes from `reader` (each call
+    /// fills as much of the buffer as it can; a short read
+    /// before `size` bytes is an I/O error).
+    pub fn write_file<R: FnMut(&mut [u8]) -> Result<usize, StorageError>>(
+        &mut self,
+        path: &str,
+        size: u64,
+        reader: &mut R,
+    ) -> Result<(), StorageError> {
+        let mut it = path.split('/').filter(|c| !c.is_empty()).peekable();
+        let mut dir_cluster = self.layout.root_cluster;
+        while let Some(comp) = it.next() {
+            if it.peek().is_some() {
+                let name = fat_name11(comp)?;
+                match self.find_entry(dir_cluster, &name)? {
+                    Some(e) if e.attr & 0x10 != 0 => dir_cluster = e.first_cluster,
+                    _ => return Err(StorageError::InvalidArgument),
+                }
+            } else {
+                return self.write_file_into(dir_cluster, comp, size, reader);
+            }
+        }
+        Err(StorageError::InvalidArgument)
+    }
+
+    fn write_file_into<R: FnMut(&mut [u8]) -> Result<usize, StorageError>>(
+        &mut self,
+        dir_cluster: u32,
+        comp: &str,
+        size: u64,
+        reader: &mut R,
+    ) -> Result<(), StorageError> {
+        let name = fat_name11(comp)?;
+        if self.find_entry(dir_cluster, &name)?.is_some() {
+            return Err(StorageError::InvalidArgument);
+        }
+        let size32 = u32::try_from(size).map_err(|_| StorageError::OutOfRange)?;
+        let (slot_lba, slot_off) = self.alloc_dir_slot(dir_cluster)?;
+        self.write_dir_entry_at(slot_lba, slot_off, &name, 0x20, 0, 0)?;
+        let mut first = 0u32;
+        let mut prev = 0u32;
+        let mut remaining = size;
+        while remaining > 0 {
+            let cl = self.alloc_cluster()?;
+            if first == 0 {
+                first = cl;
+            }
+            if prev != 0 {
+                self.set_fat(prev, cl)?;
+            }
+            prev = cl;
+            let mut s = 0u16;
+            while s < self.layout.sectors_per_cluster && remaining > 0 {
+                let mut buf = [0u8; SECTOR_SIZE];
+                let want = core::cmp::min(remaining, SECTOR_SIZE as u64) as usize;
+                let n = reader(&mut buf[..want])?;
+                if n == 0 || n > want {
+                    return Err(StorageError::Io);
+                }
+                remaining -= n as u64;
+                self.dev
+                    .write_sectors(self.data_lba(cl) + u64::from(s), &buf)?;
+                s += 1;
+            }
+        }
+        self.write_dir_entry_at(slot_lba, slot_off, &name, 0x20, first, size32)
+    }
+
+    fn write_fsinfo(&mut self) -> Result<(), StorageError> {
+        let sec = build_fsinfo_sector(self.free_clusters, self.next_free);
+        self.dev
+            .write_sectors(self.part_start + u64::from(self.layout.fsinfo_sector), &sec)?;
+        self.dev.write_sectors(self.part_start + 7, &sec)?;
+        Ok(())
+    }
+
+    fn init_fats(&mut self) -> Result<(), StorageError> {
+        let zero = [0u8; SECTOR_SIZE];
+        for f in 0..u32::from(self.layout.num_fats) {
+            for s in 0..self.layout.fat_size_sectors {
+                self.dev.write_sectors(self.fat_lba(f, s), &zero)?;
+            }
+            self.set_fat_in(f, 0, FAT_MEDIA_MARKER)?;
+            self.set_fat_in(f, 1, FAT_EOC)?;
+            self.set_fat_in(f, 2, FAT_EOC)?; // root directory
+        }
+        Ok(())
+    }
+
+    fn fat_lba(&self, fat_index: u32, sector_in_fat: u32) -> u64 {
+        self.part_start
+            + u64::from(self.layout.reserved_sectors)
+            + u64::from(fat_index) * u64::from(self.layout.fat_size_sectors)
+            + u64::from(sector_in_fat)
+    }
+
+    fn data_lba(&self, cluster: u32) -> u64 {
+        self.part_start
+            + u64::from(self.layout.reserved_sectors)
+            + u64::from(self.layout.num_fats) * u64::from(self.layout.fat_size_sectors)
+            + u64::from(cluster - 2) * u64::from(self.layout.sectors_per_cluster)
+    }
+
+    fn fat_entry(&mut self, cluster: u32) -> Result<u32, StorageError> {
+        let off = (cluster * 4) as usize;
+        let mut sec = [0u8; SECTOR_SIZE];
+        self.dev
+            .read_sector(self.fat_lba(0, (off / SECTOR_SIZE) as u32), &mut sec)?;
+        let within = off % SECTOR_SIZE;
+        Ok(u32::from_le_bytes(
+            sec[within..within + 4]
+                .try_into()
+                .map_err(|_| StorageError::Io)?,
+        ))
+    }
+
+    fn set_fat_in(&mut self, fat: u32, cluster: u32, value: u32) -> Result<(), StorageError> {
+        let off = (cluster * 4) as usize;
+        let lba = self.fat_lba(fat, (off / SECTOR_SIZE) as u32);
+        let within = off % SECTOR_SIZE;
+        let mut sec = [0u8; SECTOR_SIZE];
+        self.dev.read_sector(lba, &mut sec)?;
+        sec[within..within + 4].copy_from_slice(&value.to_le_bytes());
+        self.dev.write_sectors(lba, &sec)
+    }
+
+    fn set_fat(&mut self, cluster: u32, value: u32) -> Result<(), StorageError> {
+        for f in 0..u32::from(self.layout.num_fats) {
+            self.set_fat_in(f, cluster, value)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_cluster(&mut self) -> Result<u32, StorageError> {
+        if self.free_clusters == 0 {
+            return Err(StorageError::OutOfRange);
+        }
+        let max_cluster = self.layout.cluster_count + 1;
+        let mut cluster = self.next_free.max(2);
+        loop {
+            if cluster > max_cluster {
+                return Err(StorageError::OutOfRange);
+            }
+            if self.fat_entry(cluster)? == 0 {
+                self.set_fat(cluster, FAT_EOC)?;
+                self.free_clusters -= 1;
+                self.next_free = cluster + 1;
+                return Ok(cluster);
+            }
+            cluster += 1;
+        }
+    }
+
+    fn zero_cluster(&mut self, cluster: u32) -> Result<(), StorageError> {
+        let zero = [0u8; SECTOR_SIZE];
+        for s in 0..u32::from(self.layout.sectors_per_cluster) {
+            self.dev
+                .write_sectors(self.data_lba(cluster) + u64::from(s), &zero)?;
+        }
+        Ok(())
+    }
+
+    fn find_entry(
+        &mut self,
+        dir_cluster: u32,
+        name11: &[u8; 11],
+    ) -> Result<Option<DirEntryPos>, StorageError> {
+        let mut cluster = dir_cluster;
+        let mut guard = 0u32;
+        loop {
+            if !(2..FAT_MEDIA_MARKER).contains(&cluster) || guard > self.layout.cluster_count {
+                return Ok(None);
+            }
+            guard += 1;
+            for s in 0..self.layout.sectors_per_cluster {
+                let lba = self.data_lba(cluster) + u64::from(s);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lba, &mut sec)?;
+                for off in (0..SECTOR_SIZE).step_by(32) {
+                    if sec[off] == 0x00 {
+                        return Ok(None);
+                    }
+                    if sec[off] == 0xE5 {
+                        continue;
+                    }
+                    if &sec[off..off + 11] == name11 {
+                        let hi = u16::from_le_bytes(
+                            sec[off + 20..off + 22]
+                                .try_into()
+                                .map_err(|_| StorageError::Io)?,
+                        );
+                        let lo = u16::from_le_bytes(
+                            sec[off + 26..off + 28]
+                                .try_into()
+                                .map_err(|_| StorageError::Io)?,
+                        );
+                        return Ok(Some(DirEntryPos {
+                            first_cluster: (u32::from(hi) << 16) | u32::from(lo),
+                            attr: sec[off + 11],
+                            slot_lba: lba,
+                            slot_off: off,
+                        }));
+                    }
+                }
+            }
+            let next = self.fat_entry(cluster)?;
+            if next >= FAT_MEDIA_MARKER {
+                return Ok(None);
+            }
+            cluster = next;
+        }
+    }
+
+    /// First free slot (0x00 end-marker or 0xE5 deleted) in a
+    /// directory chain, extending the chain when full.
+    fn alloc_dir_slot(&mut self, dir_cluster: u32) -> Result<(u64, usize), StorageError> {
+        let mut cluster = dir_cluster;
+        let mut guard = 0u32;
+        loop {
+            if !(2..FAT_MEDIA_MARKER).contains(&cluster) || guard > self.layout.cluster_count {
+                return Err(StorageError::Io);
+            }
+            guard += 1;
+            for s in 0..self.layout.sectors_per_cluster {
+                let lba = self.data_lba(cluster) + u64::from(s);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lba, &mut sec)?;
+                for off in (0..SECTOR_SIZE).step_by(32) {
+                    if sec[off] == 0x00 || sec[off] == 0xE5 {
+                        return Ok((lba, off));
+                    }
+                }
+            }
+            let next = self.fat_entry(cluster)?;
+            if next >= FAT_MEDIA_MARKER {
+                let new_cluster = self.alloc_cluster()?;
+                self.set_fat(cluster, new_cluster)?;
+                self.zero_cluster(new_cluster)?;
+                return Ok((self.data_lba(new_cluster), 0));
+            }
+            cluster = next;
+        }
+    }
+
+    fn write_dir_entry_at(
+        &mut self,
+        lba: u64,
+        off: usize,
+        name11: &[u8; 11],
+        attr: u8,
+        cluster: u32,
+        size: u32,
+    ) -> Result<(), StorageError> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        self.dev.read_sector(lba, &mut sec)?;
+        let e = &mut sec[off..off + 32];
+        e.fill(0);
+        e[0..11].copy_from_slice(name11);
+        e[11] = attr;
+        e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+        self.dev.write_sectors(lba, &sec)
+    }
+}
+
+// ---------------------------------------------------------------------
 // Process isolation primitives (M09) — per-task page-table entry
 // encoders, the ring-3 address window, syscall user-range
 // validation, and page-fault classification. The kernel builds
@@ -5241,7 +6046,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.16.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.17.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -5471,7 +6276,7 @@ impl Desktop {
                 }
             }
         } else if cmd == b"ver" {
-            self.term_push_line("SuperOS 0.16.0 (M16 Power Management)");
+            self.term_push_line("SuperOS 0.17.0 (M17 Installer and Recovery)");
         } else if cmd == b"uptime" {
             let mut hm = [0u8; 8];
             format_hms(self.clock_secs, &mut hm);
@@ -8561,7 +9366,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.16.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.17.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -8578,7 +9383,10 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.16.0 (M16 Power Management)"));
+        assert!(term_has(
+            &desk,
+            "SuperOS 0.17.0 (M17 Installer and Recovery)"
+        ));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -8604,7 +9412,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.16.0"));
+        assert!(term_has(&desk, "SuperOS 0.17.0"));
     }
 
     #[test]
@@ -8621,7 +9429,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.16.0"));
+        assert!(term_has(&desk, "SuperOS 0.17.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -8650,7 +9458,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.16.0"));
+        assert!(term_has(&desk, "SuperOS 0.17.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -8726,7 +9534,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.16.0");
+        assert_eq!(about_line(0), "SuperOS 0.17.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -9023,5 +9831,234 @@ mod tests {
         pci.device(0, 3, 1, 0x8086, 0x2415, 0);
         pci.device(0, 5, 0, 0x1234, 0x1111, 0);
         assert_eq!(count_pci_functions(&pci), 3);
+    }
+
+    /// Mutable RAM disk for installer/recovery round-trip tests.
+    struct RamDisk {
+        data: Vec<u8>,
+    }
+
+    impl RamDisk {
+        fn new(sectors: usize) -> Self {
+            Self {
+                data: vec![0u8; sectors * SECTOR_SIZE],
+            }
+        }
+    }
+
+    impl BlockDevice for RamDisk {
+        fn sector_count(&self) -> u64 {
+            (self.data.len() / SECTOR_SIZE) as u64
+        }
+        fn read_sectors(&self, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+            if dest.is_empty() || dest.len() % SECTOR_SIZE != 0 {
+                return Err(StorageError::InvalidArgument);
+            }
+            let start = (lba as usize)
+                .checked_mul(SECTOR_SIZE)
+                .ok_or(StorageError::OutOfRange)?;
+            let end = start
+                .checked_add(dest.len())
+                .ok_or(StorageError::OutOfRange)?;
+            if end > self.data.len() {
+                return Err(StorageError::OutOfRange);
+            }
+            dest.copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+    }
+
+    impl BlockDeviceWrite for RamDisk {
+        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
+            if src.is_empty() || src.len() % SECTOR_SIZE != 0 {
+                return Err(StorageError::InvalidArgument);
+            }
+            let start = (lba as usize)
+                .checked_mul(SECTOR_SIZE)
+                .ok_or(StorageError::OutOfRange)?;
+            let end = start
+                .checked_add(src.len())
+                .ok_or(StorageError::OutOfRange)?;
+            if end > self.data.len() {
+                return Err(StorageError::OutOfRange);
+            }
+            self.data[start..end].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    impl BlockDevice for &RamDisk {
+        fn sector_count(&self) -> u64 {
+            (**self).sector_count()
+        }
+        fn read_sectors(&self, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+            (**self).read_sectors(lba, dest)
+        }
+    }
+
+    #[test]
+    fn gpt_layout_and_builders() {
+        let layout = gpt_layout(131_072).expect("64MiB layout");
+        assert_eq!(layout.backup_header_lba, 131_071);
+        assert_eq!(layout.backup_entries_lba, 131_039);
+        assert_eq!(layout.last_usable_lba, 131_038);
+        assert!(gpt_layout(100).is_none());
+        let mbr = build_protective_mbr(131_072);
+        assert_eq!(mbr[450], 0xEE);
+        assert_eq!(mbr[510], 0x55);
+        assert_eq!(mbr[511], 0xAA);
+        let entry = build_gpt_entry(2048, 131_038, [0x5A; 16], "SuperOS ESP");
+        assert_eq!(&entry[0..16], &ESP_TYPE_GUID);
+        assert_eq!(entry[56], b'S');
+        assert_eq!(entry[57], 0);
+        assert_eq!(entry[64], b'r'); // "Super"[4]
+        assert_eq!(entry[70], b' '); // "SuperOS ESP"[7]
+        let hdr = build_gpt_header(
+            &layout,
+            1,
+            layout.backup_header_lba,
+            0x1234_5678,
+            [0xA5; 16],
+        );
+        assert!(gpt_header_crc_ok(&hdr));
+        let info = parse_gpt_header(&hdr).expect("header");
+        assert_eq!(info.current_lba, 1);
+        assert_eq!(info.backup_lba, 131_071);
+        assert_eq!(info.entries_lba, 2);
+        assert_eq!(info.entries_crc, 0x1234_5678);
+        let mut bad = hdr;
+        bad[40] ^= 0xFF;
+        assert!(!gpt_header_crc_ok(&bad));
+        let bhdr = build_gpt_header(
+            &layout,
+            layout.backup_header_lba,
+            1,
+            0x1234_5678,
+            [0xA5; 16],
+        );
+        assert!(gpt_header_crc_ok(&bhdr));
+        assert_eq!(
+            parse_gpt_header(&bhdr).unwrap().entries_lba,
+            layout.backup_entries_lba
+        );
+    }
+
+    #[test]
+    fn fat32_layout_and_sectors() {
+        let l = fat32_layout(128_991).expect("layout");
+        assert!(l.cluster_count >= FAT32_MIN_CLUSTERS);
+        assert_eq!(l.root_cluster, 2);
+        assert!(fat32_layout(4096).is_none());
+        let bs = build_fat_boot_sector(&l, 2048, 0x5355_5053, "SUPEROS");
+        assert_eq!(u16::from_le_bytes(bs[11..13].try_into().unwrap()), 512);
+        assert_eq!(bs[13], 1);
+        assert_eq!(u16::from_le_bytes(bs[14..16].try_into().unwrap()), 32);
+        assert_eq!(bs[16], 2);
+        assert_eq!(bs[21], 0xF8);
+        assert_eq!(
+            u32::from_le_bytes(bs[36..40].try_into().unwrap()),
+            l.fat_size_sectors
+        );
+        assert_eq!(u32::from_le_bytes(bs[44..48].try_into().unwrap()), 2);
+        assert_eq!(&bs[82..90], b"FAT32   ");
+        assert_eq!(bs[510], 0x55);
+        assert_eq!(bs[511], 0xAA);
+        let fs = build_fsinfo_sector(123, 45);
+        assert_eq!(
+            u32::from_le_bytes(fs[0..4].try_into().unwrap()),
+            0x4161_5252
+        );
+        assert_eq!(u32::from_le_bytes(fs[488..492].try_into().unwrap()), 123);
+        assert_eq!(u32::from_le_bytes(fs[492..496].try_into().unwrap()), 45);
+    }
+
+    #[test]
+    fn installer_roundtrip_and_recovery() {
+        let mut ram = RamDisk::new(131_072);
+        let layout = gpt_layout(ram.sector_count()).unwrap();
+        write_protective_gpt(
+            &mut ram,
+            &layout,
+            [0xA5; 16],
+            layout.first_usable_lba,
+            layout.last_usable_lba,
+            [0x5A; 16],
+            "SuperOS ESP",
+        )
+        .unwrap();
+        let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        {
+            let mut w = Fat32Writer::format(
+                &mut ram,
+                layout.first_usable_lba,
+                esp_sectors,
+                0x5355_5053,
+                "SUPEROS",
+            )
+            .unwrap();
+            w.mkdir("EFI").unwrap();
+            w.mkdir("EFI/BOOT").unwrap();
+            let mut src: &[u8] = &payload;
+            w.write_file(
+                "EFI/BOOT/BOOTX64.EFI",
+                payload.len() as u64,
+                &mut |buf: &mut [u8]| -> Result<usize, StorageError> {
+                    let n = core::cmp::min(buf.len(), src.len());
+                    buf[..n].copy_from_slice(&src[..n]);
+                    src = &src[n..];
+                    Ok(n)
+                },
+            )
+            .unwrap();
+            let mut txt: &[u8] = b"hello installer";
+            w.write_file(
+                "SUPEROS.TXT",
+                txt.len() as u64,
+                &mut |buf: &mut [u8]| -> Result<usize, StorageError> {
+                    let n = core::cmp::min(buf.len(), txt.len());
+                    buf[..n].copy_from_slice(&txt[..n]);
+                    txt = &txt[n..];
+                    Ok(n)
+                },
+            )
+            .unwrap();
+            w.finalize().unwrap();
+        }
+        // The M08 reader must find and mount what the writer made.
+        let part = find_esp_partition(&ram).unwrap();
+        assert_eq!(part.first_lba, layout.first_usable_lba);
+        let mut vfs = VfsMount::mount(&ram).unwrap();
+        let info = vfs.lookup("/EFI/BOOT/BOOTX64.EFI").unwrap();
+        assert_eq!(info.size, 70_000);
+        let mut got = vec![0u8; 70_000];
+        let mut off = 0u64;
+        while (off as usize) < got.len() {
+            let n = vfs
+                .read_at_path("/EFI/BOOT/BOOTX64.EFI", off, &mut got[off as usize..])
+                .unwrap();
+            assert!(n > 0);
+            off += n as u64;
+        }
+        assert_eq!(got, payload);
+        let txt_info = vfs.lookup("/SUPEROS.TXT").unwrap();
+        assert_eq!(txt_info.size, 15);
+        let mut root_count = 0usize;
+        vfs.list_path("/", &mut |_| {
+            root_count += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(root_count, 2); // EFI dir + SUPEROS.TXT (label skipped)
+
+        // Simulate primary-header loss, then repair from backup.
+        ram.write_sectors(1, &[0u8; SECTOR_SIZE]).unwrap();
+        assert!(find_esp_partition(&ram).is_err());
+        let layout2 = repair_primary_gpt(&mut ram).expect("repair");
+        assert_eq!(layout2.last_usable_lba, layout.last_usable_lba);
+        let part2 = find_esp_partition(&ram).expect("esp after repair");
+        assert_eq!(part2.first_lba, layout.first_usable_lba);
+        let mut vfs2 = VfsMount::mount(&ram).unwrap();
+        assert_eq!(vfs2.lookup("/EFI/BOOT/BOOTX64.EFI").unwrap().size, 70_000);
     }
 }

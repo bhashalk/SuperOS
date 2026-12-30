@@ -42,21 +42,22 @@ use superos_kernel::{
     acpi_checksum_ok, acpi_root_entry_address, acpi_root_entry_count, aml_name_present,
     brand_string, builtin_font, composite, count_pci_functions, decode_mouse_packet, draw_cursor,
     encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo,
-    encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_pci_device,
-    find_s5_sleep_types, find_usable_region, format_hms, gradient_channel, hpet_base_address,
-    hpet_num_timers, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
-    memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
-    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
-    parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
-    parse_logical_processors, parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base,
-    pci_enable_mmio_busmaster, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor,
-    syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, window_close_rect,
-    AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo,
-    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, FaultAction, FilesEntry, Framebuffer,
-    HeapArena, HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState,
-    PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient,
-    TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE,
-    BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ETHERTYPE_ARP,
+    encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_esp_partition,
+    find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
+    gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
+    ioapic_entry, make_idt_entry, memory_map_summary, pack_pixel, page_entry, page_fault_action,
+    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
+    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
+    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_udp,
+    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
+    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, user_pt_index,
+    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
+    BlockDevice, BlockDeviceWrite, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry,
+    DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena,
+    HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
+    PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient, TcpState,
+    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE,
+    BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP,
     ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
     IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
     KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
@@ -1545,6 +1546,8 @@ const ATA_REG_COMMAND: u16 = 7;
 const ATA_REG_CONTROL: u16 = 6; // offset from base: alternate status
 
 const ATA_CMD_READ_SECTORS: u8 = 0x20;
+const ATA_CMD_WRITE_SECTORS: u8 = 0x30;
+const ATA_CMD_FLUSH_CACHE: u8 = 0xE7;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 
 const ATA_SR_BSY: u8 = 0x80;
@@ -1613,8 +1616,14 @@ fn ata_read_sector_words(base: u16, dest: &mut [u8]) {
     }
 }
 
-/// Sector-at-a-time LBA28 PIO reads of the primary master.
-fn ata_read_sectors_pio(base: u16, lba: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+/// Sector-at-a-time LBA28 PIO reads of one drive on the
+/// primary bus (`slave` selects device 1).
+fn ata_read_sectors_pio(
+    base: u16,
+    slave: bool,
+    lba: u64,
+    dest: &mut [u8],
+) -> Result<(), StorageError> {
     if dest.is_empty() || dest.len() % SECTOR_SIZE != 0 {
         return Err(StorageError::InvalidArgument);
     }
@@ -1622,10 +1631,10 @@ fn ata_read_sectors_pio(base: u16, lba: u64, dest: &mut [u8]) -> Result<(), Stor
         let sector = lba + index as u64;
         ata_wait_not_busy(base)?;
         unsafe {
-            // LBA mode (bit 6), master (bit 4 = 0), top LBA bits.
+            // LBA mode (bit 6), device select (bit 4), top LBA bits.
             outb(
                 base + ATA_REG_DRIVE_HEAD,
-                0xE0 | ((sector >> 24) as u8 & 0x0F),
+                0xE0 | ((slave as u8) << 4) | ((sector >> 24) as u8 & 0x0F),
             );
             ata_delay_400ns(base);
             outb(base + ATA_REG_FEATURES, 0);
@@ -1641,12 +1650,69 @@ fn ata_read_sectors_pio(base: u16, lba: u64, dest: &mut [u8]) -> Result<(), Stor
     Ok(())
 }
 
-/// Polled ATA PIO block device for the primary master.
-/// `sectors` is the LBA28-addressable capacity.
+/// Write one 512-byte sector (256 words) to the data port.
+fn ata_write_sector_words(base: u16, src: &[u8]) {
+    debug_assert_eq!(src.len(), SECTOR_SIZE);
+    for i in 0..SECTOR_SIZE / 2 {
+        let word = u16::from(src[2 * i]) | (u16::from(src[2 * i + 1]) << 8);
+        unsafe { outw(base + ATA_REG_DATA, word) };
+    }
+}
+
+/// Sector-at-a-time LBA28 PIO writes of one drive on the
+/// primary bus. Each sector is its own WRITE SECTORS
+/// command, mirroring the read path exactly (same waits,
+/// same register order).
+fn ata_write_sectors_pio(base: u16, slave: bool, lba: u64, src: &[u8]) -> Result<(), StorageError> {
+    if src.is_empty() || src.len() % SECTOR_SIZE != 0 {
+        return Err(StorageError::InvalidArgument);
+    }
+    for (index, chunk) in src.chunks(SECTOR_SIZE).enumerate() {
+        let sector = lba + index as u64;
+        ata_wait_not_busy(base)?;
+        unsafe {
+            outb(
+                base + ATA_REG_DRIVE_HEAD,
+                0xE0 | ((slave as u8) << 4) | ((sector >> 24) as u8 & 0x0F),
+            );
+            ata_delay_400ns(base);
+            outb(base + ATA_REG_FEATURES, 0);
+            outb(base + ATA_REG_SECTOR_COUNT, 1);
+            outb(base + ATA_REG_LBA_LO, sector as u8);
+            outb(base + ATA_REG_LBA_MID, (sector >> 8) as u8);
+            outb(base + ATA_REG_LBA_HI, (sector >> 16) as u8);
+            outb(base + ATA_REG_COMMAND, ATA_CMD_WRITE_SECTORS);
+        }
+        ata_wait_drq(base)?;
+        ata_write_sector_words(base, chunk);
+        // Reading status clears the drive's interrupt
+        // request even though we poll; harmless either way.
+        let _ = unsafe { inb(base + ATA_REG_STATUS) };
+    }
+    ata_wait_not_busy(base)?;
+    Ok(())
+}
+
+/// FLUSH CACHE for one drive: push its write cache to the
+/// platter so a just-installed GPT/FAT survives power-off.
+fn ata_flush_cache(base: u16, slave: bool) -> Result<(), StorageError> {
+    ata_wait_not_busy(base)?;
+    unsafe {
+        outb(base + ATA_REG_DRIVE_HEAD, 0xE0 | ((slave as u8) << 4));
+        ata_delay_400ns(base);
+        outb(base + ATA_REG_COMMAND, ATA_CMD_FLUSH_CACHE);
+    }
+    ata_wait_not_busy(base)
+}
+
+/// Polled ATA PIO block device for one drive on the
+/// primary bus. `sectors` is the LBA28-addressable
+/// capacity; `slave` selects device 1 (false = master).
 #[derive(Debug, Clone, Copy)]
 struct AtaBlockDevice {
     base: u16,
     sectors: u64,
+    slave: bool,
 }
 
 impl BlockDevice for AtaBlockDevice {
@@ -1665,26 +1731,72 @@ impl BlockDevice for AtaBlockDevice {
         if end > self.sectors || lba > 0x0FFF_FFFF {
             return Err(StorageError::OutOfRange);
         }
-        ata_read_sectors_pio(self.base, lba, dest)
+        ata_read_sectors_pio(self.base, self.slave, lba, dest)
     }
 }
 
-/// Probe the primary master with IDENTIFY DRIVE. Returns the
-/// device (bounded to its LBA28 capacity) plus the decoded
-/// identify block. Every failure path logs and returns None —
-/// storage is probed before the scheduler starts, and an
-/// absent disk degrades boot instead of hanging it.
-fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
+impl BlockDeviceWrite for AtaBlockDevice {
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
+        if src.is_empty() || src.len() % SECTOR_SIZE != 0 {
+            return Err(StorageError::InvalidArgument);
+        }
+        let count = (src.len() / SECTOR_SIZE) as u64;
+        let end = lba
+            .checked_add(count)
+            .ok_or(StorageError::InvalidArgument)?;
+        if end > self.sectors || lba > 0x0FFF_FFFF {
+            return Err(StorageError::OutOfRange);
+        }
+        ata_write_sectors_pio(self.base, self.slave, lba, src)
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        ata_flush_cache(self.base, self.slave)
+    }
+}
+
+/// Probe one drive on the primary bus with IDENTIFY DRIVE
+/// (`slave` selects device 1, otherwise device 0). Returns
+/// the device (bounded to its LBA28 capacity) plus the
+/// decoded identify block. Every failure path logs and
+/// returns None -- storage is probed before the scheduler
+/// starts, and an absent disk degrades boot instead of
+/// hanging it.
+fn ata_probe(serial: &mut SerialPort, slave: bool) -> Option<(AtaBlockDevice, AtaIdentify)> {
     let base = ATA_BASE_PRIMARY;
-    unsafe { outb(base + ATA_REG_DRIVE_HEAD, 0xA0) }; // master, CHS bits don't care
+    let dev_name = if slave {
+        "primary slave"
+    } else {
+        "primary master"
+    };
+    unsafe { outb(base + ATA_REG_DRIVE_HEAD, 0xA0 | ((slave as u8) << 4)) };
     ata_delay_400ns(base);
     let status = unsafe { inb(base + ATA_REG_STATUS) };
     if status == 0xFF {
-        let _ = writeln!(serial, "M08: ATA primary master absent (floating bus)");
+        let _ = writeln!(serial, "M08: ATA {} absent (floating bus)", dev_name);
         return None;
     }
     if ata_wait_not_busy(base).is_err() {
-        let _ = writeln!(serial, "M08: ATA primary master not ready (busy/error)");
+        let _ = writeln!(serial, "M08: ATA {} not ready (busy/error)", dev_name);
+        return None;
+    }
+    // A present drive asserts DRDY once BSY clears; an
+    // absent one leaves status at 0x00. Polling DRDY here
+    // keeps the absent-slave probe fast instead of spinning
+    // the full DRQ-wait budget below.
+    let mut ready = false;
+    for _ in 0..100_000 {
+        let s = unsafe { inb(base + ATA_REG_STATUS) };
+        if s & ATA_SR_ERR != 0 {
+            break;
+        }
+        if s & ATA_SR_BSY == 0 && s & ATA_SR_DRDY != 0 {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        let _ = writeln!(serial, "M08: ATA {} absent (no DRDY)", dev_name);
         return None;
     }
     unsafe {
@@ -1695,7 +1807,11 @@ fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
         outb(base + ATA_REG_COMMAND, ATA_CMD_IDENTIFY);
     }
     if ata_wait_not_busy(base).is_err() || ata_wait_drq(base).is_err() {
-        let _ = writeln!(serial, "M08: ATA IDENTIFY failed (not an ATA disk?)");
+        let _ = writeln!(
+            serial,
+            "M08: ATA IDENTIFY on {} failed (not an ATA disk?)",
+            dev_name
+        );
         return None;
     }
     let mut words = [0u16; 256];
@@ -1705,7 +1821,11 @@ fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
     let identify = parse_ata_identify(&words);
     let total = identify.total_sectors();
     if total == 0 {
-        let _ = writeln!(serial, "M08: ATA IDENTIFY reports zero capacity");
+        let _ = writeln!(
+            serial,
+            "M08: ATA IDENTIFY on {} reports zero capacity",
+            dev_name
+        );
         return None;
     }
     // Transport is LBA28 PIO in M08; clamp the advertised
@@ -1723,7 +1843,14 @@ fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
         identify.sectors_48,
         identify.lba48_supported
     );
-    Some((AtaBlockDevice { base, sectors }, identify))
+    Some((
+        AtaBlockDevice {
+            base,
+            sectors,
+            slave,
+        },
+        identify,
+    ))
 }
 
 /// Expected content of the ESP's /SUPEROS.TXT test file. The
@@ -1733,6 +1860,213 @@ fn ata_probe(serial: &mut SerialPort) -> Option<(AtaBlockDevice, AtaIdentify)> {
 /// bytes it reads back without trusting the writer.
 const M08_TXT_PHRASE: &[u8] = b"SuperOS M08 storage and VFS self-test file.\n";
 const M08_TXT_REPEATS: u64 = 32;
+
+/// M17 installer + recovery phase. When a target disk is
+/// present on the primary slave channel this phase either
+/// repairs its primary GPT from the backup GPT (primary
+/// header lost) or freshly installs SuperOS onto it: a
+/// protective GPT with one ESP, a FAT32 volume formatted
+/// exactly like the image builder's, and the running
+/// system's ESP files streamed across (the UEFI bootloader,
+/// SUPEROS.TXT, FONT.PSF). A recovery proof then runs on
+/// the real hardware path: wipe the primary header,
+/// rebuild it from the backup GPT, and confirm the ESP
+/// mounts again -- the disk is left valid. With no slave
+/// attached (normal boot) the phase is a no-op. The
+/// `M17: ... ok=true` serial lines are the CI gate.
+fn installer_phase(serial: &mut SerialPort, source: Option<&mut VfsMount<AtaBlockDevice>>) {
+    let Some(source) = source else {
+        let _ = writeln!(serial, "M17: installer skipped (no source ESP mount)");
+        return;
+    };
+    let Some((mut target, _identify)) = ata_probe(serial, true) else {
+        let _ = writeln!(serial, "M17: installer skipped (no target disk)");
+        return;
+    };
+    let total_sectors = target.sector_count();
+    let mut recovered = false;
+    let mut installed = false;
+    // Decide the target's fate: valid ESP (leave it), lost
+    // primary header with a good backup (repair), or a
+    // blank/foreign disk (fresh install).
+    let needs_install = match find_esp_partition(&target) {
+        Ok(_) => false,
+        Err(_) => match repair_primary_gpt(&mut target) {
+            Ok(_) => {
+                recovered = true;
+                let _ = target.flush();
+                false
+            }
+            Err(_) => true,
+        },
+    };
+    if needs_install {
+        match install_to_target(serial, source, &mut target) {
+            Ok(()) => installed = true,
+            Err(err) => {
+                let _ = writeln!(serial, "M17: installer ok=false error={}", err.as_str());
+                return;
+            }
+        }
+    } else {
+        let _ = writeln!(
+            serial,
+            "M17: target disk already has a valid ESP (sectors={})",
+            total_sectors
+        );
+    }
+    match verify_installed(serial, &target, source) {
+        Ok(efi_bytes) => {
+            let _ = writeln!(
+                serial,
+                "M17: installer ok=true target_sectors={} efi_bytes={} installed={} recovered={}",
+                total_sectors, efi_bytes, installed, recovered
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(
+                serial,
+                "M17: installer ok=false verify error={}",
+                err.as_str()
+            );
+            return;
+        }
+    }
+    // Recovery proof on the real ATA path: destroy the
+    // primary header, rebuild it from the backup GPT, and
+    // confirm the ESP is findable again.
+    let zero = [0u8; SECTOR_SIZE];
+    if let Err(err) = target.write_sectors(1, &zero) {
+        let _ = writeln!(serial, "M17: recovery ok=false wipe error={}", err.as_str());
+        return;
+    }
+    match repair_primary_gpt(&mut target) {
+        Ok(_) => {
+            let _ = target.flush();
+            match find_esp_partition(&target) {
+                Ok(part) => {
+                    let _ = writeln!(
+                        serial,
+                        "M17: recovery ok=true primary GPT restored from backup esp_lba={}",
+                        part.first_lba
+                    );
+                }
+                Err(err) => {
+                    let _ = writeln!(serial, "M17: recovery ok=false esp error={}", err.as_str());
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(
+                serial,
+                "M17: recovery ok=false repair error={}",
+                err.as_str()
+            );
+        }
+    }
+}
+
+/// Fresh-install SuperOS onto a blank target disk: GPT
+/// (protective MBR + primary/backup headers and entries,
+/// one ESP spanning the usable range), FAT32 format, then
+/// the ESP payload streamed from the source mount.
+fn install_to_target(
+    serial: &mut SerialPort,
+    source: &mut VfsMount<AtaBlockDevice>,
+    target: &mut AtaBlockDevice,
+) -> Result<(), StorageError> {
+    let layout = gpt_layout(target.sector_count()).ok_or(StorageError::OutOfRange)?;
+    // Fixed disk GUID (ASCII "SuperOSM17Disk01"): install
+    // targets are test disks; a shipped installer would
+    // randomize this per disk.
+    let disk_guid: [u8; 16] = *b"SuperOSM17Disk01";
+    write_protective_gpt(
+        target,
+        &layout,
+        disk_guid,
+        layout.first_usable_lba,
+        layout.last_usable_lba,
+        ESP_TYPE_GUID,
+        "SuperOS ESP",
+    )?;
+    let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
+    let mut writer = Fat32Writer::format(
+        target,
+        layout.first_usable_lba,
+        esp_sectors,
+        0x5355_5053,
+        "SUPEROS",
+    )?;
+    writer.mkdir("EFI")?;
+    writer.mkdir("EFI/BOOT")?;
+    copy_esp_file(
+        source,
+        &mut writer,
+        "/EFI/BOOT/BOOTX64.EFI",
+        "EFI/BOOT/BOOTX64.EFI",
+    )?;
+    copy_esp_file(source, &mut writer, "/SUPEROS.TXT", "SUPEROS.TXT")?;
+    copy_esp_file(source, &mut writer, "/FONT.PSF", "FONT.PSF")?;
+    writer.finalize()?;
+    let _ = writeln!(
+        serial,
+        "M17: target install written esp_lba={} esp_sectors={}",
+        layout.first_usable_lba, esp_sectors
+    );
+    Ok(())
+}
+
+/// Stream one file from the source ESP mount into the
+/// target FAT32 volume in sector-buffer-sized chunks, so
+/// arbitrarily large files never need a whole-file RAM
+/// buffer.
+fn copy_esp_file(
+    source: &mut VfsMount<AtaBlockDevice>,
+    writer: &mut Fat32Writer<AtaBlockDevice>,
+    src_path: &str,
+    dst_path: &str,
+) -> Result<(), StorageError> {
+    let total = u64::from(source.lookup(src_path)?.size);
+    let mut offset = 0u64;
+    writer.write_file(
+        dst_path,
+        total,
+        &mut |buf: &mut [u8]| -> Result<usize, StorageError> {
+            if offset >= total {
+                return Ok(0);
+            }
+            let want = core::cmp::min(buf.len() as u64, total - offset) as usize;
+            let n = source.read_at_path(src_path, offset, &mut buf[..want])?;
+            offset += n as u64;
+            Ok(n)
+        },
+    )?;
+    Ok(())
+}
+
+/// Verify the installed target: its ESP must mount through
+/// the same VFS the boot path uses, and the bootloader must
+/// be present with the source's exact size. Returns the
+/// bootloader size in bytes.
+fn verify_installed(
+    serial: &mut SerialPort,
+    target: &AtaBlockDevice,
+    source: &mut VfsMount<AtaBlockDevice>,
+) -> Result<u64, StorageError> {
+    let part = find_esp_partition(target)?;
+    let mut check = VfsMount::mount(*target)?;
+    let want = u64::from(source.lookup("/EFI/BOOT/BOOTX64.EFI")?.size);
+    let got = u64::from(check.lookup("/EFI/BOOT/BOOTX64.EFI")?.size);
+    if want != got {
+        return Err(StorageError::Io);
+    }
+    let _ = writeln!(
+        serial,
+        "M17: verify target ESP LBA {}..{} efi_bytes={}",
+        part.first_lba, part.last_lba, got
+    );
+    Ok(got)
+}
 
 /// Boot storage bring-up: probe ATA, mount the GPT ESP's
 /// FAT32 volume through the VFS, then prove the whole stack
@@ -1745,7 +2079,7 @@ const M08_TXT_REPEATS: u64 = 32;
 /// `ok=true` line).
 fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
     let _ = writeln!(serial, "M08: probing ATA primary master (PIO)...");
-    let (dev, _identify) = ata_probe(serial)?;
+    let (dev, _identify) = ata_probe(serial, false)?;
     let mut vfs = match VfsMount::mount(dev) {
         Ok(vfs) => vfs,
         Err(err) => {
@@ -3209,7 +3543,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.16.0 (M16 Power Management) starting on x86_64"
+        "SuperOS 0.17.0 (M17 Installer and Recovery) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3584,6 +3918,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // `_storage_vfs` for the rest of boot; later milestones will
     // expose it to tasks once locking/syscalls catch up.
     let mut storage_vfs = storage_init(&mut serial);
+    // M17: install/recover onto a second disk when present.
+    installer_phase(&mut serial, storage_vfs.as_mut());
     let storage_ready = storage_vfs.is_some();
 
     // ---- M07: PS/2 keyboard init + device registry (before first sti,
@@ -6605,7 +6941,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.16.0 kernel",
+        "SuperOS 0.17.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -6737,7 +7073,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.16.0 (M16 Power Management)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.17.0 (M17 Installer and Recovery)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
