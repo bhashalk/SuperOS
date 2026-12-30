@@ -623,10 +623,15 @@ pub struct InterruptFrame {
 /// and EOIs; vector 3 (#BP) logs and returns so execution resumes;
 /// every other exception is fatal in M02 and halts the machine.
 ///
+/// The `sysv64` ABI is deliberate: this target's default `extern "C"`
+/// is the Microsoft x64 convention (first argument in RCX), while the
+/// assembly stub passes the frame pointer in RDI (System V). CI run
+/// 52699088754 caught the mismatch (handler read a stale RCX).
+///
 /// # Safety
 /// `frame` must point to a valid `InterruptFrame` built by the stub.
 #[no_mangle]
-pub unsafe extern "C" fn superos_kernel_handler(frame: *const InterruptFrame) {
+pub unsafe extern "sysv64" fn superos_kernel_handler(frame: *const InterruptFrame) {
     let frame = unsafe { &*frame };
     match frame.vector {
         32 => {
