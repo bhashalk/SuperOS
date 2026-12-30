@@ -1178,7 +1178,7 @@ impl GptPartition {
 /// `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` in on-disk
 /// (little-endian field) byte order.
 pub const ESP_TYPE_GUID: [u8; 16] = [
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBC, 0xEB, 0x00, 0xA0, 0xC9, 0x3E, 0xC6, 0x3B,
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
 const GPT_HEADER_LBA: u64 = 1;
@@ -2828,7 +2828,10 @@ mod tests {
         img[511] = 0xAA;
         let entries_base = 2 * SECTOR_SIZE;
         if with_esp {
-            img[entries_base..entries_base + 16].copy_from_slice(&ESP_TYPE_GUID);
+            img[entries_base..entries_base + 16].copy_from_slice(&[
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+                0xC9, 0x3B,
+            ]);
         }
         img[entries_base + 16..entries_base + 32].copy_from_slice(b"SuperOS-ESP-GUID");
         t_put_u64(&mut img, entries_base + 32, T_PART_FIRST);
@@ -3008,6 +3011,17 @@ mod tests {
 
     #[test]
     fn gpt_finds_esp_and_rejects_corruption() {
+        // Anchor the constant to the spec byte string
+        // C12A7328-F81F-11D2-BA4B-00A0C93EC93B (little-endian
+        // fields). A transposition here previously made the
+        // kernel reject every real ESP (CI run 52711277611).
+        assert_eq!(
+            ESP_TYPE_GUID,
+            [
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+                0xC9, 0x3B,
+            ]
+        );
         let dev = SliceBlockDevice::new(test_image());
         let part = find_esp_partition(&dev).expect("ESP present");
         assert_eq!(part.first_lba, T_PART_FIRST);
