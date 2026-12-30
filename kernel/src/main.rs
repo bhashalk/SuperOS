@@ -7680,13 +7680,24 @@ fn desktop_phase(
     };
     let vfs_write_ok = {
         // Refocus the Terminal (the Install app took focus).
+        // Try title-bar/body points that fall outside the
+        // Install window until the Terminal holds focus.
         let trect = desk
             .wm()
             .get(term_id)
             .map(|w| w.rect)
             .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
-        desk.pointer_down(trect.x + 30, trect.y + 40);
-        desk.pointer_up(trect.x + 30, trect.y + 40, sw, sh);
+        for (fx, fy) in [
+            (trect.x + trect.w - 40, trect.y + 14),
+            (trect.x + 10, trect.y + 40),
+            (trect.x + trect.w - 40, trect.y + trect.h - 30),
+        ] {
+            if desk.wm().focused() == Some(term_id) {
+                break;
+            }
+            desk.pointer_down(fx, fy);
+            desk.pointer_up(fx, fy, sw, sh);
+        }
         let type_line = |desk: &mut Desktop, text: &[u8]| {
             for &ch in text {
                 desk.key_event(KeyEvent {
@@ -7736,7 +7747,12 @@ fn desktop_phase(
                 ok = deleted;
             }
         }
-        let _ = writeln!(serial, "M20: vfs write verified ok={}", ok);
+        let _ = writeln!(
+            serial,
+            "M20: vfs write verified ok={} term_focused={}",
+            ok,
+            desk.wm().focused() == Some(term_id)
+        );
         ok
     };
 
