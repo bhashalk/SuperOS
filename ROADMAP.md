@@ -19,7 +19,7 @@ recorded in `docs/milestones/`).
 | M09       | Process Isolation and Security      | ✅ Complete (CI run 52713970369) |
 | M10       | Networking Stack                    | ✅ Complete (CI run 52716527539) |
 | M11       | Graphics and Display Engine         | ✅ Complete (CI run 52740745055) |
-| M12       | Window Manager and Compositor       | ⬜ Planned |
+| M12       | Window Manager and Compositor       | ✅ Complete (CI run 52741861536) |
 | M13       | Original SuperOS Desktop            | ⬜ Planned |
 | M14       | System Applications                 | ⬜ Planned |
 | M15       | Audio and Multimedia                | ⬜ Planned |
