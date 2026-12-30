@@ -47,6 +47,7 @@ Apps (double-click an icon, or use the Start menu):
   Click a folder to enter it, `..` to go up, a file to view
   its contents.
 - **About SuperOS** — version, configured user, network
+- **Settings** — accent color picker; writes the choice back to `/SUPEROS.CFG`
   address, CPU, attached devices, and task counts.
 - **SuperOS Installer** — runs the system installer (below).
 
@@ -94,6 +95,11 @@ accent=0
 `user=` sets the user name shown in About. Unknown keys are
 ignored; missing keys fall back to defaults (`user`).
 
+`accent=` (0-5) selects the focused title-bar color. Change it
+live from the Settings app (desktop icon or Start menu): the
+choice is applied immediately and written back to
+`/SUPEROS.CFG`, so it survives reboots.
+
 ## Networking
 
 The kernel brings up the Intel e1000 NIC, runs DHCP, and
@@ -117,10 +123,8 @@ the Terminal `ip` command shows which source was used.
 
 ## Known limitations
 
-- Single ESP on the primary IDE channel (LBA28 PIO);
-  file creation/deletion but no rename or new directories
-  from the shell yet.
-- No user accounts, package system, or settings GUI;
-  `/SUPEROS.CFG` is read-only provisioning.
+- Single ESP on the primary IDE channel (LBA28 PIO).
+- No user accounts or package system yet; Settings covers
+  the accent color only for now.
 - Audio is PC speaker + AC'97 only; networking is
   kernel-side (no user socket API).

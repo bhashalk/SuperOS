@@ -2910,6 +2910,8 @@ pub struct SystemReport {
     pub config: bool,
     /// VFS directory lifecycle proven (mkdir/mv/rmdir) (M23).
     pub vfs_dirs: bool,
+    /// Settings accent applied + /SUPEROS.CFG written back (M24).
+    pub settings: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2921,7 +2923,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        18
+        19
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2943,6 +2945,7 @@ impl SystemReport {
             self.vfs_write,
             self.config,
             self.vfs_dirs,
+            self.settings,
             self.live_session,
             self.user_app,
         ]
@@ -2959,7 +2962,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 18] = [
+        const NAMES: [&str; 19] = [
             "storage",
             "isolation",
             "networking",
@@ -2976,6 +2979,7 @@ impl SystemReport {
             "vfs_write",
             "config",
             "vfs_dirs",
+            "settings",
             "live_session",
             "user_app",
         ];
@@ -2996,6 +3000,7 @@ impl SystemReport {
             self.vfs_write,
             self.config,
             self.vfs_dirs,
+            self.settings,
             self.live_session,
             self.user_app,
         ];
@@ -3154,6 +3159,43 @@ impl SuperOsConfig {
         let end = self.user_len.min(self.user.len());
         core::str::from_utf8(&self.user[..end]).unwrap_or("")
     }
+
+    /// Serialize to the on-disk provisioning form
+    /// (`user=<name>\naccent=<n>\n`, M24 write-back).
+    /// Returns the number of bytes written (truncated to
+    /// the buffer length when too small).
+    pub fn write_to(&self, buf: &mut [u8]) -> usize {
+        let mut tmp = [0u8; 40];
+        let mut n = 0usize;
+        tmp[n..n + 5].copy_from_slice(b"user=");
+        n += 5;
+        let ulen = self.user_len.min(self.user.len());
+        tmp[n..n + ulen].copy_from_slice(&self.user[..ulen]);
+        n += ulen;
+        tmp[n..n + 8].copy_from_slice(b"\naccent=");
+        n += 8;
+        let mut digits = [0u8; 10];
+        let mut dlen = 0usize;
+        let mut acc = self.accent;
+        if acc == 0 {
+            digits[dlen] = b'0';
+            dlen += 1;
+        }
+        while acc > 0 {
+            digits[dlen] = b'0' + (acc % 10) as u8;
+            dlen += 1;
+            acc /= 10;
+        }
+        for i in (0..dlen).rev() {
+            tmp[n] = digits[i];
+            n += 1;
+        }
+        tmp[n] = b'\n';
+        n += 1;
+        let take = core::cmp::min(n, buf.len());
+        buf[..take].copy_from_slice(&tmp[..take]);
+        take
+    }
 }
 
 /// Outcome of the most recent installer run launched from the
@@ -3162,6 +3204,15 @@ impl SuperOsConfig {
 pub enum InstallStatus {
     NotRun,
     Done,
+    Failed,
+}
+
+/// Outcome of the most recent Settings `/SUPEROS.CFG`
+/// write-back (M24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSaveStatus {
+    Idle,
+    Saved,
     Failed,
 }
 
@@ -3541,6 +3592,17 @@ impl Desktop {
         Rect::new(win.x + 20, win.y + TITLE_BAR_H + 64, 220, 36)
     }
 
+    /// Swatch rectangle for accent `index` in a Settings
+    /// window (single source for rendering and hit-testing).
+    pub fn settings_swatch_rect(win: &Rect, index: usize) -> Rect {
+        Rect::new(
+            win.x + 20 + index as i32 * 40,
+            win.y + TITLE_BAR_H + 56,
+            32,
+            32,
+        )
+    }
+
     /// Record the outcome of an installer run launched from
     /// the Install app.
     pub fn set_install_status(&mut self, ok: bool) {
@@ -3575,6 +3637,47 @@ impl Desktop {
     /// Set the configured user name shown by About (M20).
     pub fn set_user_name(&mut self, user: &[u8]) {
         self.sys.set_user(user);
+    }
+
+    /// Accent palette index currently applied by the shell (M24).
+    pub fn accent(&self) -> u32 {
+        self.accent
+    }
+
+    /// Set the accent palette index (boot config / Settings).
+    pub fn set_accent(&mut self, accent: u32) {
+        self.accent = accent;
+        self.config_save = ConfigSaveStatus::Idle;
+    }
+
+    /// Effective shell theme (M24): the boot theme with the
+    /// focused title bar tinted by the current accent.
+    pub fn theme(&self) -> Theme {
+        DEFAULT_THEME.with_accent(self.accent)
+    }
+
+    /// Config snapshot (user + accent) for /SUPEROS.CFG
+    /// write-back (M24).
+    pub fn superos_config(&self) -> SuperOsConfig {
+        SuperOsConfig {
+            user: self.sys.user,
+            user_len: self.sys.user_len as usize,
+            accent: self.accent,
+        }
+    }
+
+    /// Record the outcome of a /SUPEROS.CFG write-back (M24).
+    pub fn set_config_save_status(&mut self, ok: bool) {
+        self.config_save = if ok {
+            ConfigSaveStatus::Saved
+        } else {
+            ConfigSaveStatus::Failed
+        };
+    }
+
+    /// Outcome of the most recent /SUPEROS.CFG write-back.
+    pub fn config_save_status(&self) -> ConfigSaveStatus {
+        self.config_save
     }
 
     fn draw_install(&self, fb: &mut Framebuffer, win: &Window, font: &BitmapFont, clip: Rect) {
@@ -3615,6 +3718,44 @@ impl Desktop {
             InstallStatus::Failed => "Install failed (see serial log).",
         };
         fb.draw_text_clipped(text_x, btn.y + btn.h + 14, status, font, body, clip);
+    }
+
+    fn draw_settings(&self, fb: &mut Framebuffer, win: &Window, font: &BitmapFont, clip: Rect) {
+        let body = AppKind::Settings.body_color();
+        let text_x = win.rect.x + 10;
+        let y0 = win.rect.y + TITLE_BAR_H + 10;
+        fb.draw_text_clipped(text_x, y0, "User:", font, body, clip);
+        fb.draw_text_clipped(
+            text_x + 6 * font.width as i32,
+            y0,
+            self.sys.user_str(),
+            font,
+            body,
+            clip,
+        );
+        fb.draw_text_clipped(
+            text_x,
+            y0 + CONTENT_PITCH,
+            "Accent color:",
+            font,
+            body,
+            clip,
+        );
+        for (i, &color) in ACCENT_COLORS.iter().enumerate() {
+            let r = Self::settings_swatch_rect(&win.rect, i);
+            if self.accent as usize == i {
+                fb.fill_rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, rgb(240, 244, 248));
+            }
+            fb.fill_rect(r.x, r.y, r.w, r.h, color);
+            fb.draw_rect(r.x, r.y, r.w, r.h, rgb(15, 23, 42));
+        }
+        let status = match self.config_save {
+            ConfigSaveStatus::Idle => "Pick a color to save /SUPEROS.CFG.",
+            ConfigSaveStatus::Saved => "Saved to /SUPEROS.CFG.",
+            ConfigSaveStatus::Failed => "Save failed (see serial log).",
+        };
+        let sy = Self::settings_swatch_rect(&win.rect, 0).y + 32 + 12;
+        fb.draw_text_clipped(text_x, sy, status, font, body, clip);
     }
 }
 
@@ -5866,6 +6007,37 @@ pub const DEFAULT_THEME: Theme = Theme {
     title_text: rgb(240, 244, 248),
 };
 
+/// Accent palette selectable in Settings (M24); index 0 is
+/// the boot default cyan, matching `DEFAULT_THEME`.
+pub const ACCENT_COLORS: [GfxColor; 6] = [
+    rgb(14, 116, 144),
+    rgb(22, 163, 74),
+    rgb(217, 119, 6),
+    rgb(219, 39, 119),
+    rgb(124, 58, 237),
+    rgb(220, 38, 38),
+];
+
+/// Accent color for a config/settings index; out-of-range
+/// indices fall back to the boot default (index 0).
+pub fn accent_color(accent: u32) -> GfxColor {
+    ACCENT_COLORS
+        .get(accent as usize)
+        .copied()
+        .unwrap_or(ACCENT_COLORS[0])
+}
+
+impl Theme {
+    /// Theme variant with the focused title bar tinted by
+    /// the accent palette index (M24).
+    pub fn with_accent(self, accent: u32) -> Theme {
+        Theme {
+            title_focused: accent_color(accent),
+            ..self
+        }
+    }
+}
+
 /// Paint only the desktop background gradient.
 pub fn paint_background(fb: &mut Framebuffer, theme: &Theme) {
     let w = fb.width() as i32;
@@ -6036,6 +6208,7 @@ pub enum AppKind {
     Files,
     About,
     Install,
+    Settings,
 }
 
 impl AppKind {
@@ -6046,6 +6219,7 @@ impl AppKind {
             AppKind::Files => "Files",
             AppKind::About => "About SuperOS",
             AppKind::Install => "SuperOS Installer",
+            AppKind::Settings => "Settings",
         }
     }
 
@@ -6056,6 +6230,7 @@ impl AppKind {
             AppKind::Files => rgb(30, 41, 59),
             AppKind::About => rgb(59, 40, 78),
             AppKind::Install => rgb(20, 184, 166),
+            AppKind::Settings => rgb(76, 29, 149),
         }
     }
 }
@@ -6116,6 +6291,10 @@ pub enum DesktopAction {
     /// host shell should remove the pending empty directory
     /// (M23).
     RmdirRequest,
+    /// A Settings accent swatch was clicked; the host shell
+    /// should write the new accent back to /SUPEROS.CFG and
+    /// report the outcome (M24).
+    AccentRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -6149,11 +6328,12 @@ pub enum MenuEntry {
     Shutdown,
 }
 
-/// The four start-menu entries, top to bottom.
-pub const START_MENU: [MenuEntry; 4] = [
+/// The five start-menu entries, top to bottom.
+pub const START_MENU: [MenuEntry; 5] = [
     MenuEntry::App(AppKind::Terminal),
     MenuEntry::App(AppKind::Files),
     MenuEntry::App(AppKind::About),
+    MenuEntry::App(AppKind::Settings),
     MenuEntry::Shutdown,
 ];
 
@@ -6780,6 +6960,8 @@ pub struct Desktop {
     mkdir_requested: bool,
     rename_requested: bool,
     rmdir_requested: bool,
+    accent: u32,
+    config_save: ConfigSaveStatus,
 }
 
 impl Default for Desktop {
@@ -6833,6 +7015,8 @@ impl Desktop {
             mkdir_requested: false,
             rename_requested: false,
             rmdir_requested: false,
+            accent: 0,
+            config_save: ConfigSaveStatus::Idle,
         }
     }
 
@@ -7044,6 +7228,15 @@ impl Desktop {
                         && Self::install_button_rect(&w.rect).contains(x, y)
                     {
                         return DesktopAction::InstallRequest;
+                    }
+                    if self.app_of_window(id) == Some(AppKind::Settings) {
+                        for i in 0..ACCENT_COLORS.len() {
+                            if Self::settings_swatch_rect(&w.rect, i).contains(x, y) {
+                                self.accent = i as u32;
+                                self.config_save = ConfigSaveStatus::Idle;
+                                return DesktopAction::AccentRequest;
+                            }
+                        }
                     }
                     return DesktopAction::FocusWindow(id);
                 }
@@ -7664,6 +7857,7 @@ impl Desktop {
             AppKind::Files => (&self.view_lines[..0], 0, rgb(226, 232, 240)),
             AppKind::About => (&self.about_lines, self.about_count, rgb(252, 211, 77)),
             AppKind::Install => (&self.about_lines[..0], 0, rgb(45, 212, 191)),
+            AppKind::Settings => (&self.about_lines[..0], 0, rgb(196, 181, 253)),
         }
     }
 
@@ -7696,6 +7890,7 @@ impl Desktop {
                     self.draw_terminal_prompt(fb, &win, &font, color, clip);
                 }
                 AppKind::Install => self.draw_install(fb, &win, &font, clip),
+                AppKind::Settings => self.draw_settings(fb, &win, &font, clip),
                 AppKind::About => {
                     let (lines, count, color) = self.lines_for(app);
                     for (i, line) in lines.iter().enumerate().take(count) {
@@ -7743,6 +7938,7 @@ impl Desktop {
                     AppKind::Files => "F",
                     AppKind::About => "A",
                     AppKind::Install => "I",
+                    AppKind::Settings => "S",
                 };
                 fb.draw_text(x + 16, y + 14, letter, &builtin_font(), rgb(240, 244, 248));
             }
@@ -10181,13 +10377,13 @@ mod tests {
             DesktopAction::OpenApp(AppKind::Terminal)
         );
         assert!(!desk.start_open());
-        // Reopen, choose Shutdown (item 3).
+        // Reopen, choose Shutdown (item 4).
         assert_eq!(
             desk.click(sb.x + 10, sb.y + 10, sw, sh),
             DesktopAction::ToggleStart
         );
         assert_eq!(
-            desk.click(menu.x + 20, menu.y + 3 * MENU_ITEM_H + 20, sw, sh),
+            desk.click(menu.x + 20, menu.y + 4 * MENU_ITEM_H + 20, sw, sh),
             DesktopAction::Shutdown
         );
         // Click with menu open on empty desktop closes it.
@@ -11227,6 +11423,7 @@ mod tests {
             vfs_write: true,
             config: true,
             vfs_dirs: true,
+            settings: true,
             live_session: true,
             user_app: true,
         }
@@ -11235,15 +11432,15 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 18);
-        assert_eq!(report.ok_count(), 18);
+        assert_eq!(report.total(), 19);
+        assert_eq!(report.ok_count(), 19);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 16);
+        assert_eq!(broken.ok_count(), 17);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -11681,5 +11878,50 @@ mod tests {
         }
         assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::None);
         assert!(term_has(&desk, "mv: usage"));
+    }
+
+    #[test]
+    fn accent_palette_and_theme() {
+        assert_eq!(accent_color(0), DEFAULT_THEME.title_focused);
+        assert_eq!(accent_color(ACCENT_COLORS.len() as u32), ACCENT_COLORS[0]);
+        assert_eq!(accent_color(u32::MAX), ACCENT_COLORS[0]);
+        let t = DEFAULT_THEME.with_accent(2);
+        assert_eq!(t.title_focused, ACCENT_COLORS[2]);
+        assert_eq!(t.title_unfocused, DEFAULT_THEME.title_unfocused);
+        assert_eq!(t.bg_top, DEFAULT_THEME.bg_top);
+    }
+
+    #[test]
+    fn settings_swatch_click_applies_and_saves_config() {
+        let mut desk = Desktop::new();
+        desk.set_user_name(b"builder");
+        assert_eq!(desk.accent(), 0);
+        let rect = Rect::new(120, 110, 360, 220);
+        assert!(desk.open_app(AppKind::Settings, rect).is_some());
+        // Clicking swatch 3 applies it and requests a save.
+        let r = Desktop::settings_swatch_rect(&rect, 3);
+        let act = desk.click(r.x + r.w / 2, r.y + r.h / 2, 1024, 768);
+        assert_eq!(act, DesktopAction::AccentRequest);
+        assert_eq!(desk.accent(), 3);
+        assert_eq!(desk.theme().title_focused, ACCENT_COLORS[3]);
+        assert_eq!(desk.config_save_status(), ConfigSaveStatus::Idle);
+        // The config snapshot round-trips through write_to/parse.
+        let cfg = desk.superos_config();
+        let mut buf = [0u8; 64];
+        let n = cfg.write_to(&mut buf);
+        assert_eq!(&buf[..n], b"user=builder\naccent=3\n");
+        let parsed = SuperOsConfig::parse(&buf[..n]);
+        assert_eq!(parsed, cfg);
+        // Save status transitions.
+        desk.set_config_save_status(true);
+        assert_eq!(desk.config_save_status(), ConfigSaveStatus::Saved);
+        desk.set_config_save_status(false);
+        assert_eq!(desk.config_save_status(), ConfigSaveStatus::Failed);
+        // A click away from the swatches only focuses; the
+        // accent and status are untouched.
+        let act = desk.click(rect.x + 30, rect.y + TITLE_BAR_H + 130, 1024, 768);
+        assert_ne!(act, DesktopAction::AccentRequest);
+        assert_eq!(desk.accent(), 3);
+        assert_eq!(desk.config_save_status(), ConfigSaveStatus::Failed);
     }
 }

@@ -52,11 +52,11 @@ use superos_kernel::{
     parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
     repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
     tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
-    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite, Crc32,
-    Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo,
-    Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind,
-    InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc,
-    Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
+    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
+    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
+    DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
+    IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
+    PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
     TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
     BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
@@ -1930,7 +1930,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     );
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1949,6 +1949,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.vfs_write,
         report.config,
         report.vfs_dirs,
+        report.settings,
         report.live_session,
         report.user_app
     );
@@ -1994,6 +1995,11 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         serial,
         "M23: vfs dirs verified ok={} (mkdir/mv/rmdir lifecycle)",
         report.vfs_dirs
+    );
+    let _ = writeln!(
+        serial,
+        "M24: settings verified ok={} (accent theme + config write-back)",
+        report.settings
     );
     all_ok
 }
@@ -4428,6 +4434,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         vfs_write_ok,
         config_ok,
         vfs_dirs_ok,
+        settings_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
@@ -4455,6 +4462,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             vfs_write: vfs_write_ok,
             config: config_ok,
             vfs_dirs: vfs_dirs_ok,
+            settings: settings_ok,
             live_session: session_ok,
             user_app: false,
         },
@@ -7088,6 +7096,7 @@ fn app_default_rect(app: AppKind) -> Rect {
         AppKind::Files => Rect::new(430, 170, 420, 260),
         AppKind::About => Rect::new(150, 330, 380, 210),
         AppKind::Install => Rect::new(120, 110, 360, 220),
+        AppKind::Settings => Rect::new(170, 150, 360, 220),
     }
 }
 
@@ -7104,6 +7113,26 @@ fn terminal_has(desk: &Desktop, needle: &str) -> bool {
 fn pointer_click(desk: &mut Desktop, x: i32, y: i32, sw: i32, sh: i32) -> DesktopAction {
     desk.pointer_down(x, y);
     desk.pointer_up(x, y, sw, sh)
+}
+
+/// Write `/SUPEROS.CFG` back to the ESP and read it back to
+/// confirm it parses to the same config (M24 Settings
+/// write-back). Returns false without storage.
+fn write_superos_config(
+    storage: &mut Option<&mut VfsMount<AtaBlockDevice>>,
+    cfg: &SuperOsConfig,
+) -> bool {
+    let mut buf = [0u8; 64];
+    let n = cfg.write_to(&mut buf);
+    match storage.as_mut() {
+        Some(m) => {
+            m.write_file_create("/SUPEROS.CFG", &buf[..n]).is_ok()
+                && esp_read_all(m, "/SUPEROS.CFG")
+                    .map(|b| SuperOsConfig::parse(&b) == *cfg)
+                    .unwrap_or(false)
+        }
+        None => false,
+    }
 }
 
 /// List a directory on the ESP via the VFS (prepends the ".."
@@ -7183,16 +7212,20 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return (false, false, false, false, false, false, false, false);
+        return (
+            false, false, false, false, false, false, false, false, false,
+        );
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return (false, false, false, false, false, false, false, false);
+        return (
+            false, false, false, false, false, false, false, false, false,
+        );
     };
     let sw = rw as i32;
     let sh = rh as i32;
@@ -7267,11 +7300,12 @@ fn desktop_phase(
     let folder = desk.add_icon(IconKind::Folder, "ESP Drive", 24, 140);
     let text_file = desk.add_icon(IconKind::File, "SUPEROS.TXT", 24, 256);
     let term_icon = desk.add_icon(IconKind::App(AppKind::Terminal), "Terminal", 24, 372);
-    let icon_count = [computer, folder, text_file, term_icon]
+    let settings_icon = desk.add_icon(IconKind::App(AppKind::Settings), "Settings", 24, 488);
+    let icon_count = [computer, folder, text_file, term_icon, settings_icon]
         .iter()
         .filter(|o| o.is_some())
         .count();
-    let icons_ok = icon_count == 4;
+    let icons_ok = icon_count == 5;
 
     let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32; // PIT ~100 Hz
     desk.set_clock_secs(secs);
@@ -7288,7 +7322,9 @@ fn desktop_phase(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return (false, false, false, false, false, false, false, false);
+            return (
+                false, false, false, false, false, false, false, false, false,
+            );
         }
     };
 
@@ -7696,6 +7732,7 @@ fn desktop_phase(
     //    `note`/`del` terminal commands run the VFS write
     //    lifecycle on the ESP (create + read-back + delete).
     desk.set_user_name(&config.user[..config.user_len]);
+    desk.set_accent(config.accent);
     let _ = writeln!(
         serial,
         "M20: config loaded ok={} user={}",
@@ -7917,8 +7954,48 @@ fn desktop_phase(
         ok
     };
 
+    // -- M24 settings: accent swatch click applies the theme
+    //    and writes /SUPEROS.CFG back (net-zero: the boot
+    //    provisioning accent=0 is restored before the block
+    //    ends).
+    let settings_ok = {
+        let rect = app_default_rect(AppKind::Settings);
+        let opened = desk.open_app(AppKind::Settings, rect).is_some();
+        let click_swatch = |desk: &mut Desktop, index: usize| {
+            let r = Desktop::settings_swatch_rect(&rect, index);
+            let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+            desk.pointer_down(cx, cy);
+            desk.pointer_up(cx, cy, sw, sh)
+        };
+        let mut ok = opened;
+        if ok {
+            let act = click_swatch(&mut desk, 3);
+            ok = act == DesktopAction::AccentRequest && desk.accent() == 3;
+        }
+        if ok {
+            let cfg = desk.superos_config();
+            ok = write_superos_config(&mut storage, &cfg);
+            desk.set_config_save_status(ok);
+            ok = ok && desk.config_save_status() == ConfigSaveStatus::Saved;
+        }
+        if ok {
+            // Restore the provisioning accent (0) so the ESP
+            // is handed on exactly as shipped.
+            let act = click_swatch(&mut desk, 0);
+            ok = act == DesktopAction::AccentRequest && desk.accent() == 0;
+        }
+        if ok {
+            let cfg = desk.superos_config();
+            ok = write_superos_config(&mut storage, &cfg);
+            desk.set_config_save_status(ok);
+        }
+        let _ = writeln!(serial, "M24: settings verified ok={}", ok);
+        ok
+    };
+
     // -- Render and probe (rectangles derived from live state).
-    desk.render(&mut fb, &DEFAULT_THEME);
+    let theme = desk.theme();
+    desk.render(&mut fb, &theme);
 
     let probe_start = fb.get_pixel(sb.x + 2, sb.y + 4) == Some(rgb(14, 116, 144));
     let probe_taskbar = fb.get_pixel(sw - 124, sh - 6) == Some(rgb(15, 23, 42));
@@ -7938,9 +8015,9 @@ fn desktop_phase(
         .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
     let focused = desk.wm().focused() == Some(term_id);
     let expected_title = if focused {
-        DEFAULT_THEME.title_focused
+        theme.title_focused
     } else {
-        DEFAULT_THEME.title_unfocused
+        theme.title_unfocused
     };
     let probe_title = fb.get_pixel(trect.x + trect.w - 70, trect.y + 14) == Some(expected_title);
 
@@ -7989,7 +8066,7 @@ fn desktop_phase(
     // Reopen the start menu and render the final frame.
     let menu_reopen_ok =
         desk.click(start_center.0, start_center.1, sw, sh) == DesktopAction::ToggleStart;
-    desk.render(&mut fb, &DEFAULT_THEME);
+    desk.render(&mut fb, &theme);
     let probe_menu = fb.get_pixel(menu.x + 15, menu.y + 15) == Some(AppKind::Terminal.body_color());
     let checksum = fb.checksum();
     let _ = writeln!(
@@ -8073,6 +8150,7 @@ fn desktop_phase(
         vfs_write_ok,
         config_ok,
         vfs_dirs_ok,
+        settings_ok,
     )
 }
 
