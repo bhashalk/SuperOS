@@ -59,7 +59,7 @@ use superos_kernel::{
     Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
     TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
     BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
     IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
     KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
     M18_APP_OP_XOR, M18_RESPONSE_LEN, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
@@ -70,7 +70,7 @@ use superos_kernel::{
 
 extern crate alloc;
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 mod stubs;
 use stubs::superos_stub_address;
@@ -1930,7 +1930,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     );
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} session={} user_app={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} session={} user_app={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -1948,6 +1948,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.install_app,
         report.vfs_write,
         report.config,
+        report.vfs_dirs,
         report.live_session,
         report.user_app
     );
@@ -1988,6 +1989,11 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         SUPEROS_VERSION_STR,
         report.ok_count(),
         report.total()
+    );
+    let _ = writeln!(
+        serial,
+        "M23: vfs dirs verified ok={} (mkdir/mv/rmdir lifecycle)",
+        report.vfs_dirs
     );
     all_ok
 }
@@ -4421,6 +4427,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         install_app_ok,
         vfs_write_ok,
         config_ok,
+        vfs_dirs_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
@@ -4447,6 +4454,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             install_app: install_app_ok,
             vfs_write: vfs_write_ok,
             config: config_ok,
+            vfs_dirs: vfs_dirs_ok,
             live_session: session_ok,
             user_app: false,
         },
@@ -7175,16 +7183,16 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool, bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
-        return (false, false, false, false, false, false, false);
+        return (false, false, false, false, false, false, false, false);
     };
     let rw = info.width.min(1024);
     let rh = info.height.min(768);
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
-        return (false, false, false, false, false, false, false);
+        return (false, false, false, false, false, false, false, false);
     };
     let sw = rw as i32;
     let sh = rh as i32;
@@ -7238,7 +7246,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 1.0.0 kernel",
+        "SuperOS 1.1.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7280,7 +7288,7 @@ fn desktop_phase(
                 serial,
                 "M13: desktop verified ok=false (app window open failed)"
             );
-            return (false, false, false, false, false, false, false);
+            return (false, false, false, false, false, false, false, false);
         }
     };
 
@@ -7370,7 +7378,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.0.0 (M22 Stable Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.1.0 (Development Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7627,7 +7635,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("1.0.0") {
+                if line.contains("1.1.0") {
                     saw_version = true;
                 }
             }
@@ -7791,6 +7799,124 @@ fn desktop_phase(
         ok
     };
 
+    // -- M23 vfs dirs: mkdir / mv / rmdir lifecycle through
+    //    the Terminal (net-zero: note + directory are
+    //    removed again before the block ends).
+    let vfs_dirs_ok = {
+        let type_line = |desk: &mut Desktop, text: &[u8]| {
+            for &ch in text {
+                desk.key_event(KeyEvent {
+                    ascii: ch,
+                    pressed: true,
+                });
+            }
+            desk.key_event(KeyEvent {
+                ascii: b'\n',
+                pressed: true,
+            })
+        };
+        let slash = |buf: &[u8]| -> String {
+            let text = core::str::from_utf8(buf).unwrap_or("");
+            if text.starts_with('/') {
+                String::from(text)
+            } else {
+                format!("/{text}")
+            }
+        };
+        // mkdir NEWDIR
+        let act = type_line(&mut desk, b"mkdir NEWDIR");
+        let mut ok = act == DesktopAction::MkdirRequest;
+        if ok {
+            let path = slash(desk.pending_path());
+            let done = match storage.as_mut() {
+                Some(m) => {
+                    m.mkdir(&path).is_ok()
+                        && m.lookup(&path)
+                            .map(|e| e.attr & FAT_ATTR_DIRECTORY != 0)
+                            .unwrap_or(false)
+                }
+                None => false,
+            };
+            desk.term_push_line(if done { "mkdir: done" } else { "mkdir: failed" });
+            ok = done;
+        }
+        // note mv-me (creates /NOTE.TXT in the root)
+        if ok {
+            let act = type_line(&mut desk, b"note mv-me");
+            ok = act == DesktopAction::NoteRequest;
+            if ok {
+                let payload: Vec<u8> = desk.pending_note().to_vec();
+                let done = match storage.as_mut() {
+                    Some(m) => m.write_file_create("/NOTE.TXT", &payload).is_ok(),
+                    None => false,
+                };
+                desk.term_push_line(if done {
+                    "note: written and verified"
+                } else {
+                    "note: write failed"
+                });
+                ok = done;
+            }
+        }
+        // mv NOTE.TXT NEWDIR/MOVED.TXT, then back.
+        for cmd in [
+            &b"mv NOTE.TXT NEWDIR/MOVED.TXT"[..],
+            &b"mv NEWDIR/MOVED.TXT NOTE.TXT"[..],
+        ] {
+            if !ok {
+                break;
+            }
+            let act = type_line(&mut desk, cmd);
+            ok = act == DesktopAction::RenameRequest;
+            if ok {
+                let (src, dst) = (slash(desk.pending_path()), slash(desk.pending_path2()));
+                let done = match storage.as_mut() {
+                    Some(m) => {
+                        m.rename(&src, &dst).is_ok()
+                            && m.lookup(&dst).is_ok()
+                            && m.lookup(&src).is_err()
+                    }
+                    None => false,
+                };
+                desk.term_push_line(if done { "mv: done" } else { "mv: failed" });
+                ok = done;
+            }
+        }
+        // del NOTE.TXT (cleanup of the moved-back note)
+        if ok {
+            let act = type_line(&mut desk, b"del");
+            ok = act == DesktopAction::DeleteNoteRequest;
+            if ok {
+                let done = match storage.as_mut() {
+                    Some(m) => m.delete_file("/NOTE.TXT").is_ok() && m.lookup("/NOTE.TXT").is_err(),
+                    None => false,
+                };
+                desk.term_push_line(if done {
+                    "del: NOTE.TXT removed"
+                } else {
+                    "del: remove failed"
+                });
+                ok = done;
+            }
+        }
+        // rmdir NEWDIR (cleanup; empty again by now)
+        if ok {
+            let act = type_line(&mut desk, b"rmdir NEWDIR");
+            ok = act == DesktopAction::RmdirRequest;
+            if ok {
+                let path = slash(desk.pending_path());
+                let done = match storage.as_mut() {
+                    Some(m) => m.remove_dir(&path).is_ok() && m.lookup(&path).is_err(),
+                    None => false,
+                };
+                desk.term_push_line(if done { "rmdir: done" } else { "rmdir: failed" });
+                ok = done;
+            }
+        }
+        let _ = writeln!(serial, "M23: vfs dirs verified ok={}", ok);
+        ok
+    };
+
     // -- Render and probe (rectangles derived from live state).
     desk.render(&mut fb, &DEFAULT_THEME);
 
@@ -7946,6 +8072,7 @@ fn desktop_phase(
         install_app_ok,
         vfs_write_ok,
         config_ok,
+        vfs_dirs_ok,
     )
 }
 

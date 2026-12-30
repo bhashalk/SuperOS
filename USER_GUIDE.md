@@ -60,6 +60,9 @@ Apps (double-click an icon, or use the Start menu):
 | `ip` | Show the IPv4 address and its source (DHCP or static fallback) |
 | `note <text>` | Write `<text>` to `/NOTE.TXT` on the boot disk (creates or overwrites) |
 | `del` | Delete `/NOTE.TXT` |
+| `mkdir <dir>` | Create a directory on the ESP |
+| `mv <src> <dst>` | Rename/move a file or directory |
+| `rmdir <dir>` | Remove an empty directory |
 | `install` | Run the installer (same as the Install app) |
 
 `note`/`del` are real file operations: the file persists on

@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (M22 Stable Release): the canonical version
+/// SuperOS version (1.1.0 Development): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -21,11 +21,11 @@ pub const SUPEROS_VERSION_MAJOR: u32 = 0;
 pub const SUPEROS_VERSION_MINOR: u32 = 19;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.0.0";
+pub const SUPEROS_VERSION_STR: &str = "1.1.0";
 /// Release codename (Alpha until 1.0 Stable).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.0.0 (M22 Stable Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.1.0 (Development Release)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -1056,6 +1056,10 @@ pub enum StorageError {
     NotDirectory,
     /// A file content read was attempted on a directory.
     IsDirectory,
+    /// Creation target already exists (M23 mkdir).
+    AlreadyExists,
+    /// Directory removal attempted on a non-empty directory (M23).
+    NotEmpty,
 }
 
 impl StorageError {
@@ -1077,6 +1081,8 @@ impl StorageError {
             StorageError::NotFound => "not-found",
             StorageError::NotDirectory => "not-directory",
             StorageError::IsDirectory => "is-directory",
+            StorageError::AlreadyExists => "already-exists",
+            StorageError::NotEmpty => "not-empty",
         }
     }
 }
@@ -2902,6 +2908,8 @@ pub struct SystemReport {
     pub vfs_write: bool,
     /// /SUPEROS.CFG loaded and parsed (M20).
     pub config: bool,
+    /// VFS directory lifecycle proven (mkdir/mv/rmdir) (M23).
+    pub vfs_dirs: bool,
     /// Live-session input round-trip through the real rings and
     /// shell event paths (M18, desktop tail).
     pub live_session: bool,
@@ -2913,7 +2921,7 @@ pub struct SystemReport {
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        17
+        18
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2934,6 +2942,7 @@ impl SystemReport {
             self.install_app,
             self.vfs_write,
             self.config,
+            self.vfs_dirs,
             self.live_session,
             self.user_app,
         ]
@@ -2950,7 +2959,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 17] = [
+        const NAMES: [&str; 18] = [
             "storage",
             "isolation",
             "networking",
@@ -2966,6 +2975,7 @@ impl SystemReport {
             "install_app",
             "vfs_write",
             "config",
+            "vfs_dirs",
             "live_session",
             "user_app",
         ];
@@ -2985,6 +2995,7 @@ impl SystemReport {
             self.install_app,
             self.vfs_write,
             self.config,
+            self.vfs_dirs,
             self.live_session,
             self.user_app,
         ];
@@ -3159,6 +3170,7 @@ struct DirSlot {
     lba: u64,
     off: usize,
     first: u32,
+    size: u32,
     attr: u8,
 }
 
@@ -3266,10 +3278,16 @@ impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
                                 .try_into()
                                 .map_err(|_| StorageError::Io)?,
                         );
+                        let size = u32::from_le_bytes(
+                            sec[off + 28..off + 32]
+                                .try_into()
+                                .map_err(|_| StorageError::Io)?,
+                        );
                         return Ok(Some(DirSlot {
                             lba,
                             off,
                             first: (u32::from(hi) << 16) | u32::from(lo),
+                            size,
                             attr: sec[off + 11],
                         }));
                     }
@@ -3326,13 +3344,14 @@ impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
         name11: &[u8; 11],
         first: u32,
         size: u32,
+        attr: u8,
     ) -> Result<(), StorageError> {
         let mut sec = [0u8; SECTOR_SIZE];
         self.dev.read_sector(slot_lba, &mut sec)?;
         let entry = &mut sec[slot_off..slot_off + DIR_ENTRY_SIZE];
         entry.fill(0);
         entry[0..11].copy_from_slice(name11);
-        entry[11] = 0x20; // archive
+        entry[11] = attr;
         entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
         entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
         entry[28..32].copy_from_slice(&size.to_le_bytes());
@@ -3471,7 +3490,7 @@ impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
         }
         if result.is_ok() {
             let size = u32::try_from(data.len()).map_err(|_| StorageError::OutOfRange)?;
-            result = self.write_entry(slot_lba, slot_off, &name11, first, size);
+            result = self.write_entry(slot_lba, slot_off, &name11, first, size, 0x20);
         }
         if result.is_err() {
             if first != 0 {
@@ -3543,6 +3562,16 @@ impl Desktop {
         &self.pending_note[..self.pending_note_len]
     }
 
+    /// First pending path (mkdir/rmdir target, mv source; M23).
+    pub fn pending_path(&self) -> &[u8] {
+        &self.pending_path[..self.pending_path_len]
+    }
+
+    /// Second pending path (mv destination; M23).
+    pub fn pending_path2(&self) -> &[u8] {
+        &self.pending_path2[..self.pending_path2_len]
+    }
+
     /// Set the configured user name shown by About (M20).
     pub fn set_user_name(&mut self, user: &[u8]) {
         self.sys.set_user(user);
@@ -3586,6 +3615,181 @@ impl Desktop {
             InstallStatus::Failed => "Install failed (see serial log).",
         };
         fb.draw_text_clipped(text_x, btn.y + btn.h + 14, status, font, body, clip);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Directory operations on the mounted ESP (M23): in-place
+// mkdir / rename / rmdir building on the M20 write layer.
+// ---------------------------------------------------------------------
+
+impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
+    /// Write one raw 32-byte directory entry into a zeroed
+    /// sector buffer at `off` (used for "." / ".." entries).
+    fn raw_entry(sec: &mut [u8; SECTOR_SIZE], off: usize, name11: &[u8; 11], first: u32) {
+        let entry = &mut sec[off..off + DIR_ENTRY_SIZE];
+        entry.fill(0);
+        entry[0..11].copy_from_slice(name11);
+        entry[11] = FAT_ATTR_DIRECTORY;
+        entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+    }
+
+    /// Create a subdirectory: allocates a cluster holding
+    /// "." and "..", then publishes the parent slot.
+    /// `AlreadyExists` when the name is taken.
+    pub fn mkdir(&mut self, path: &str) -> Result<(), StorageError> {
+        let (dir_cluster, name11) = self.resolve_parent(path)?;
+        if self.find_slot(dir_cluster, &name11)?.is_some() {
+            return Err(StorageError::AlreadyExists);
+        }
+        let cluster = self.alloc_cluster()?;
+        let result = self.mkdir_publish(dir_cluster, &name11, cluster);
+        match result {
+            Ok(()) => {
+                let _ = self.adjust_fsinfo(-1);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.free_chain(cluster);
+                let _ = self.adjust_fsinfo(0);
+                Err(e)
+            }
+        }
+    }
+
+    fn mkdir_publish(
+        &mut self,
+        dir_cluster: u32,
+        name11: &[u8; 11],
+        cluster: u32,
+    ) -> Result<(), StorageError> {
+        // Zero the whole cluster so stale sectors cannot be
+        // mistaken for live entries.
+        let zero = [0u8; SECTOR_SIZE];
+        for s in 0..u32::from(self.sectors_per_cluster) {
+            self.dev
+                .write_sectors(self.cluster_lba(cluster)? + u64::from(s), &zero)?;
+        }
+        // "." -> self, ".." -> parent (0 when parent is root,
+        // matching the image builder's convention).
+        let dotdot = if dir_cluster == self.root_cluster {
+            0
+        } else {
+            dir_cluster
+        };
+        let mut sec = [0u8; SECTOR_SIZE];
+        Self::raw_entry(&mut sec, 0, b".          ", cluster);
+        Self::raw_entry(&mut sec, DIR_ENTRY_SIZE, b"..         ", dotdot);
+        self.dev.write_sectors(self.cluster_lba(cluster)?, &sec)?;
+        let (lba, off) = self.alloc_slot(dir_cluster)?;
+        self.write_entry(lba, off, name11, cluster, 0, FAT_ATTR_DIRECTORY)
+    }
+
+    /// Rename/move a file or directory. An existing destination
+    /// file is replaced (its chain freed); an existing
+    /// destination directory is an error.
+    pub fn rename(&mut self, src: &str, dst: &str) -> Result<(), StorageError> {
+        let (src_dir, src_name) = self.resolve_parent(src)?;
+        let (dst_dir, dst_name) = self.resolve_parent(dst)?;
+        let src_slot = self
+            .find_slot(src_dir, &src_name)?
+            .ok_or(StorageError::NotFound)?;
+        if src_dir == dst_dir {
+            if src_name == dst_name {
+                return Ok(());
+            }
+        } else if src_slot.attr & FAT_ATTR_DIRECTORY != 0 && dst_dir == src_slot.first {
+            // Moving a directory into itself would cycle.
+            return Err(StorageError::InvalidArgument);
+        }
+        let mut delta: i64 = 0;
+        let (dst_lba, dst_off) = match self.find_slot(dst_dir, &dst_name)? {
+            Some(existing) => {
+                if existing.attr & FAT_ATTR_DIRECTORY != 0 {
+                    return Err(StorageError::IsDirectory);
+                }
+                delta += i64::from(self.free_chain(existing.first)?);
+                (existing.lba, existing.off)
+            }
+            None => self.alloc_slot(dst_dir)?,
+        };
+        self.write_entry(
+            dst_lba,
+            dst_off,
+            &dst_name,
+            src_slot.first,
+            src_slot.size,
+            src_slot.attr,
+        )?;
+        if dst_lba != src_slot.lba || dst_off != src_slot.off {
+            self.mark_deleted(src_slot.lba, src_slot.off)?;
+        }
+        let _ = self.adjust_fsinfo(delta);
+        Ok(())
+    }
+
+    /// Remove an empty directory (only "." / ".." inside).
+    pub fn remove_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        if path.trim_matches('/').is_empty() {
+            return Err(StorageError::InvalidArgument);
+        }
+        let (dir_cluster, name11) = self.resolve_parent(path)?;
+        let slot = self
+            .find_slot(dir_cluster, &name11)?
+            .ok_or(StorageError::NotFound)?;
+        if slot.attr & FAT_ATTR_DIRECTORY == 0 {
+            return Err(StorageError::NotDirectory);
+        }
+        let mut cluster = slot.first;
+        let mut guard = 0u32;
+        loop {
+            if !(2..FAT32_EOC_MIN).contains(&cluster) || guard > self.cluster_count {
+                return Err(StorageError::BadClusterChain);
+            }
+            guard += 1;
+            for s in 0..u32::from(self.sectors_per_cluster) {
+                let lba = self.cluster_lba(cluster)? + u64::from(s);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lba, &mut sec)?;
+                for off in (0..SECTOR_SIZE).step_by(DIR_ENTRY_SIZE) {
+                    match sec[off] {
+                        0x00 | 0xE5 => {}
+                        _ => {
+                            let name = &sec[off..off + 11];
+                            if name != b".          " && name != b"..         " {
+                                return Err(StorageError::NotEmpty);
+                            }
+                        }
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        let freed = self.free_chain(slot.first)?;
+        self.mark_deleted(slot.lba, slot.off)?;
+        let _ = self.adjust_fsinfo(i64::from(freed));
+        Ok(())
+    }
+}
+
+impl<D: BlockDevice + BlockDeviceWrite> VfsMount<D> {
+    /// Create a directory on the mounted ESP (M23).
+    pub fn mkdir(&mut self, path: &str) -> Result<(), StorageError> {
+        self.volume.mkdir(path)
+    }
+
+    /// Rename/move a file or directory on the ESP (M23).
+    pub fn rename(&mut self, src: &str, dst: &str) -> Result<(), StorageError> {
+        self.volume.rename(src, dst)
+    }
+
+    /// Remove an empty directory from the ESP (M23).
+    pub fn remove_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        self.volume.remove_dir(path)
     }
 }
 
@@ -5902,6 +6106,16 @@ pub enum DesktopAction {
     /// The Terminal `del` command was entered; the host shell
     /// should delete /NOTE.TXT and report back (M20).
     DeleteNoteRequest,
+    /// The Terminal `mkdir <path>` command was entered; the
+    /// host shell should create the pending directory (M23).
+    MkdirRequest,
+    /// The Terminal `mv <src> <dst>` command was entered; the
+    /// host shell should rename/move the pending paths (M23).
+    RenameRequest,
+    /// The Terminal `rmdir <path>` command was entered; the
+    /// host shell should remove the pending empty directory
+    /// (M23).
+    RmdirRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -6559,6 +6773,13 @@ pub struct Desktop {
     pending_note_len: usize,
     note_requested: bool,
     del_requested: bool,
+    pending_path: [u8; TERM_INPUT_MAX],
+    pending_path_len: usize,
+    pending_path2: [u8; TERM_INPUT_MAX],
+    pending_path2_len: usize,
+    mkdir_requested: bool,
+    rename_requested: bool,
+    rmdir_requested: bool,
 }
 
 impl Default for Desktop {
@@ -6605,6 +6826,13 @@ impl Desktop {
             pending_note_len: 0,
             note_requested: false,
             del_requested: false,
+            pending_path: [0; TERM_INPUT_MAX],
+            pending_path_len: 0,
+            pending_path2: [0; TERM_INPUT_MAX],
+            pending_path2_len: 0,
+            mkdir_requested: false,
+            rename_requested: false,
+            rmdir_requested: false,
         }
     }
 
@@ -6851,7 +7079,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.0.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.1.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -7008,6 +7236,18 @@ impl Desktop {
                         self.del_requested = false;
                         return DesktopAction::DeleteNoteRequest;
                     }
+                    if self.mkdir_requested {
+                        self.mkdir_requested = false;
+                        return DesktopAction::MkdirRequest;
+                    }
+                    if self.rename_requested {
+                        self.rename_requested = false;
+                        return DesktopAction::RenameRequest;
+                    }
+                    if self.rmdir_requested {
+                        self.rmdir_requested = false;
+                        return DesktopAction::RmdirRequest;
+                    }
                 }
                 DesktopAction::None
             }
@@ -7074,6 +7314,7 @@ impl Desktop {
             self.term_push_line("cmds: help echo ip ls ver uptime devices clear");
             self.term_push_line("install - install SuperOS to a target disk");
             self.term_push_line("note <text> / del - NOTE.TXT file ops");
+            self.term_push_line("mkdir <dir> / mv <src> <dst> / rmdir <dir>");
         } else if cmd == b"echo" {
             let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
             self.term_push_line(arg_text);
@@ -7117,6 +7358,49 @@ impl Desktop {
         } else if cmd == b"del" {
             self.del_requested = true;
             self.term_push_line("del: removing NOTE.TXT...");
+        } else if cmd == b"mkdir" {
+            if arg_len == 0 {
+                self.term_push_line("mkdir: usage: mkdir <dir>");
+            } else {
+                self.pending_path = [0; TERM_INPUT_MAX];
+                self.pending_path[..arg_len].copy_from_slice(&arg[..arg_len]);
+                self.pending_path_len = arg_len;
+                self.mkdir_requested = true;
+                self.term_push_line("mkdir: creating directory...");
+            }
+        } else if cmd == b"rmdir" {
+            if arg_len == 0 {
+                self.term_push_line("rmdir: usage: rmdir <dir>");
+            } else {
+                self.pending_path = [0; TERM_INPUT_MAX];
+                self.pending_path[..arg_len].copy_from_slice(&arg[..arg_len]);
+                self.pending_path_len = arg_len;
+                self.rmdir_requested = true;
+                self.term_push_line("rmdir: removing directory...");
+            }
+        } else if cmd == b"mv" {
+            let sp = arg[..arg_len].iter().position(|&b| b == b' ');
+            let mut dst_start = arg_len;
+            if let Some(pos) = sp {
+                dst_start = pos + 1;
+                while dst_start < arg_len && arg[dst_start] == b' ' {
+                    dst_start += 1;
+                }
+            }
+            if sp == Some(0) || dst_start >= arg_len {
+                self.term_push_line("mv: usage: mv <src> <dst>");
+            } else {
+                let src_len = sp.unwrap_or(arg_len);
+                self.pending_path = [0; TERM_INPUT_MAX];
+                self.pending_path[..src_len].copy_from_slice(&arg[..src_len]);
+                self.pending_path_len = src_len;
+                self.pending_path2 = [0; TERM_INPUT_MAX];
+                let dst_len = arg_len - dst_start;
+                self.pending_path2[..dst_len].copy_from_slice(&arg[dst_start..arg_len]);
+                self.pending_path2_len = dst_len;
+                self.rename_requested = true;
+                self.term_push_line("mv: moving...");
+            }
         } else if cmd == b"ver" {
             self.term_push_line(SUPEROS_VERSION_LINE);
         } else if cmd == b"uptime" {
@@ -10211,7 +10495,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.0.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.1.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -10228,7 +10512,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.0.0 (M22 Stable Release)"));
+        assert!(term_has(&desk, "SuperOS 1.1.0 (Development Release)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -10254,7 +10538,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.0.0"));
+        assert!(term_has(&desk, "SuperOS 1.1.0"));
     }
 
     #[test]
@@ -10271,7 +10555,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.0.0"));
+        assert!(term_has(&desk, "SuperOS 1.1.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -10300,7 +10584,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.0.0"));
+        assert!(term_has(&desk, "SuperOS 1.1.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -10376,7 +10660,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.0.0");
+        assert_eq!(about_line(0), "SuperOS 1.1.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -10942,6 +11226,7 @@ mod tests {
             install_app: true,
             vfs_write: true,
             config: true,
+            vfs_dirs: true,
             live_session: true,
             user_app: true,
         }
@@ -10950,15 +11235,15 @@ mod tests {
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 17);
-        assert_eq!(report.ok_count(), 17);
+        assert_eq!(report.total(), 18);
+        assert_eq!(report.ok_count(), 18);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 15);
+        assert_eq!(broken.ok_count(), 16);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -11048,7 +11333,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.0.0"));
+        assert!(term_has(&desk, "SuperOS 1.1.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -11273,5 +11558,128 @@ mod tests {
                 assert!(m18_response_valid(&resp, op, arg));
             }
         }
+    }
+
+    #[test]
+    fn vfs_mkdir_rename_rmdir() {
+        let mut ram = RamDisk::new(131_072);
+        let layout = gpt_layout(ram.sector_count()).unwrap();
+        write_protective_gpt(
+            &mut ram,
+            &layout,
+            [0xA5; 16],
+            layout.first_usable_lba,
+            layout.last_usable_lba,
+            [0x5A; 16],
+            "SuperOS ESP",
+        )
+        .unwrap();
+        let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
+        {
+            let mut w = Fat32Writer::format(
+                &mut ram,
+                layout.first_usable_lba,
+                esp_sectors,
+                0x5355_5053,
+                "SUPEROS",
+            )
+            .unwrap();
+            w.mkdir("EFI").unwrap();
+        }
+        let mut vfs = VfsMount::mount(ram).unwrap();
+        // mkdir + lookup + file creation through the new dir.
+        vfs.mkdir("/NEWDIR").unwrap();
+        assert!(vfs.lookup("/NEWDIR").unwrap().is_directory());
+        assert!(matches!(
+            vfs.mkdir("/NEWDIR"),
+            Err(StorageError::AlreadyExists)
+        ));
+        vfs.write_file_create("/NEWDIR/A.TXT", b"alpha").unwrap();
+        // Rename across directories.
+        vfs.rename("/NEWDIR/A.TXT", "/B.TXT").unwrap();
+        assert!(matches!(
+            vfs.lookup("/NEWDIR/A.TXT"),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(vfs.lookup("/B.TXT").unwrap().size, 5);
+        // Rename onto an existing file replaces it.
+        vfs.write_file_create("/C.TXT", b"see").unwrap();
+        vfs.rename("/B.TXT", "/C.TXT").unwrap();
+        assert_eq!(vfs.lookup("/C.TXT").unwrap().size, 5);
+        assert!(matches!(vfs.lookup("/B.TXT"), Err(StorageError::NotFound)));
+        // rmdir: non-empty rejected, empty succeeds.
+        vfs.write_file_create("/NEWDIR/X.TXT", b"x").unwrap();
+        assert!(matches!(
+            vfs.remove_dir("/NEWDIR"),
+            Err(StorageError::NotEmpty)
+        ));
+        vfs.delete_file("/NEWDIR/X.TXT").unwrap();
+        vfs.remove_dir("/NEWDIR").unwrap();
+        assert!(matches!(vfs.lookup("/NEWDIR"), Err(StorageError::NotFound)));
+        // Guards: no moving a dir into itself, no rmdir of
+        // root or of a regular file, no renaming the missing.
+        vfs.mkdir("/D1").unwrap();
+        assert!(matches!(
+            vfs.rename("/D1", "/D1/SUB"),
+            Err(StorageError::InvalidArgument)
+        ));
+        assert!(matches!(
+            vfs.remove_dir("/"),
+            Err(StorageError::InvalidArgument)
+        ));
+        assert!(matches!(
+            vfs.remove_dir("/C.TXT"),
+            Err(StorageError::NotDirectory)
+        ));
+        assert!(matches!(
+            vfs.rename("/NOPE.TXT", "/Z.TXT"),
+            Err(StorageError::NotFound)
+        ));
+        // Renamed directory stays fully usable.
+        vfs.rename("/D1", "/D2").unwrap();
+        vfs.write_file_create("/D2/IN.TXT", b"in").unwrap();
+        assert_eq!(vfs.lookup("/D2/IN.TXT").unwrap().size, 2);
+        // Deleting a directory frees it for re-creation.
+        vfs.delete_file("/D2/IN.TXT").unwrap();
+        vfs.remove_dir("/D2").unwrap();
+        vfs.mkdir("/D2").unwrap();
+        assert!(vfs.lookup("/D2").unwrap().is_directory());
+    }
+
+    #[test]
+    fn terminal_mkdir_mv_rmdir_actions() {
+        let mut desk = Desktop::new();
+        let _t = desk
+            .open_app(AppKind::Terminal, Rect::new(200, 120, 420, 260))
+            .unwrap();
+        for &b in b"mkdir NEWDIR" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::MkdirRequest);
+        assert_eq!(desk.pending_path(), b"NEWDIR");
+        assert!(term_has(&desk, "mkdir: creating"));
+        desk.term_push_line("mkdir: done");
+        for &b in b"mv NOTE.TXT NEWDIR/MOVED.TXT" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::RenameRequest);
+        assert_eq!(desk.pending_path(), b"NOTE.TXT");
+        assert_eq!(desk.pending_path2(), b"NEWDIR/MOVED.TXT");
+        for &b in b"rmdir NEWDIR" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::RmdirRequest);
+        assert_eq!(desk.pending_path(), b"NEWDIR");
+        // Usage errors request nothing.
+        for &b in b"mkdir" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::None);
+        assert!(term_has(&desk, "mkdir: usage"));
+        for &b in b"mv ONLYONE" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(desk.key_event(key_ev(b'\n')), DesktopAction::None);
+        assert!(term_has(&desk, "mv: usage"));
     }
 }
