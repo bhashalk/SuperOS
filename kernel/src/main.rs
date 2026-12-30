@@ -63,10 +63,10 @@ use superos_kernel::{
     FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
     IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
     KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
-    M18_RESPONSE_LEN, M26_FRAME_LEN, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR,
-    TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
-    USER_STACK_VADDR, USER_VADDR_LIMIT,
+    M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE,
+    SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
+    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -1950,6 +1950,12 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     //    {magic, count, checksum, pid}; recompute the
     //    checksum from a fresh mount and compare.
     {
+        // Kernel-initiated request (M18 pattern): the app
+        // parks in ipc_recv, so no frame can sit in the
+        // task-0 mailbox ahead of the M09/M18 traffic.
+        let mut req = [0u8; M26_FRAME_LEN];
+        req[0..4].copy_from_slice(&M26_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M26_APP_TASK_ID, req.as_ptr(), req.len() as u64);
         let mut frame = [0u8; M26_FRAME_LEN];
         let start = LAPIC_TICKS.load(Ordering::Relaxed);
         let mut got = u64::MAX;
@@ -1969,7 +1975,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
             Some((size, m26_checksum(&bytes)))
         })();
         let (exp_count, exp_sum) = expected.unwrap_or((0, 0));
-        report.file_syscall = got == M26_FRAME_LEN as u64
+        report.file_syscall = sent
+            && got == M26_FRAME_LEN as u64
             && m26_response_valid(&frame, M26_APP_TASK_ID as u32, exp_count, exp_sum);
         let _ = writeln!(
             serial,

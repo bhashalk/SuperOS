@@ -2,15 +2,17 @@
 # Linked at 0x400000 (USER_CODE_VADDR), like the M09/M18 pair.
 # Regenerate with scripts/build-user.sh.
 #
-# Builds "/SUPEROS.TXT" in its data page, reads the file
-# through the ring-3 file syscall (nr 6: read_file(path, out,
-# cap) -> bytes read or -1), computes the wrapping byte-sum
-# checksum every kernel/lib consumer recomputes the same way
-# (lib.rs m26_checksum), reports {magic, count, checksum, pid}
-# to task 0 over IPC, prints a progress line, and exits.
+# Parks in a blocking ipc_recv until the kernel sends the
+# 16-byte request frame ({magic,0,0,0}), then builds
+# "/SUPEROS.TXT" in its data page, reads the file through the
+# ring-3 file syscall (nr 6: read_file(path, out, cap) ->
+# bytes read or -1), computes the wrapping byte-sum checksum
+# every kernel/lib consumer recomputes the same way (lib.rs
+# m26_checksum), reports {magic, count, checksum, pid} to
+# task 0 over IPC, prints a progress line, and exits.
 #
 # Syscall ABI: rax = number, rdi/rsi/rdx = args; syscall
-# clobbers rcx/r11. Mailbox frame (16 bytes, lib.rs):
+# clobbers rcx/r11. Mailbox frames (16 bytes, lib.rs):
 # magic=0x4D323650, count, checksum, pid.
 M26_MAGIC = 0x4D323650
 SYS_READ_FILE = 6
@@ -21,6 +23,20 @@ RESP_BUF = 0x402800
     .text
     .globl _start
 _start:
+.Lrecv_retry:
+    mov $5, %rax                    # ipc_recv(RESP_BUF, 64)
+    mov $RESP_BUF, %rdi
+    mov $64, %rsi
+    syscall                         # rax = frame len, or -1
+    cmp $16, %rax
+    je .Lgot_request
+    cmp $-1, %rax                   # dispatcher timeout: park
+    je .Lrecv_retry
+    jmp .Lfail
+.Lgot_request:
+    mov RESP_BUF, %eax              # request magic
+    cmp $M26_MAGIC, %eax
+    jne .Lfail
     # "/SUPEROS.TXT\0" materialized in the data page:
     # bytes 2F 53 55 50 45 52 4F 53 2E 54 58 54 00.
     movl $0x5055532F, PATH_BUF
