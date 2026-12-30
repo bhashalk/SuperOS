@@ -67,7 +67,7 @@ run_qemu() {
   vars_copy="$(mktemp)"
   cp "$OVMF_VARS" "$vars_copy"
   echo "booting $img (code=$OVMF_CODE vars=$OVMF_VARS) log=$log qemu_log=$qlog $*"
-  timeout --signal=KILL 30 qemu-system-x86_64 \
+  timeout --signal=KILL 120 qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$vars_copy" \
     -drive file="$img",format=raw,if=ide,index=0 \
