@@ -446,6 +446,14 @@ unsafe fn lidt(pointer: *const TablePointer) {
     asm!("lidt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
 }
 
+unsafe fn sgdt(pointer: *mut TablePointer) {
+    asm!("sgdt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
+}
+
+unsafe fn sidt(pointer: *mut TablePointer) {
+    asm!("sidt [{ptr}]", ptr = in(reg) pointer, options(nostack, preserves_flags));
+}
+
 /// Reload DS/ES/SS/FS/GS with the kernel data selector.
 ///
 /// # Safety
@@ -1093,6 +1101,18 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "SuperOS 0.3.0 (M03 CPU Architecture & SMP) starting on x86_64"
     );
+    // Firmware table pointers (diagnostics for the EBS/AP interaction).
+    let mut fw_gdt = TablePointer::new(0, 0);
+    let mut fw_idt = TablePointer::new(0, 0);
+    unsafe {
+        sgdt(&mut fw_gdt);
+        sidt(&mut fw_idt);
+    }
+    let _ = writeln!(
+        serial,
+        "M03DBG: fw gdt base={:#x} limit={} idt base={:#x} limit={}",
+        fw_gdt.base, fw_gdt.limit, fw_idt.base, fw_idt.limit
+    );
     if system_table.is_null() {
         let _ = writeln!(serial, "FATAL: null system table");
         hang_forever();
@@ -1387,6 +1407,26 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             "M03: APIC/long-mode unavailable - single core only (apic={} long_mode={})",
             features.has_apic, ext_features.has_long_mode
         );
+    }
+
+    // Inspect + neutralize the firmware AP wakeup stub at physical
+    // 0x87000: OVMF MpInitLib wakes APs with INIT/SIPI during
+    // ExitBootServices, and the stub then triple-faults (IDTR reset
+    // to 0, #GP at stub+0x35; CI runs 52701342059/52701557352 and
+    // 52701825838). Patching its entry to a hlt loop parks any AP
+    // firmware tries to wake during the handover.
+    unsafe {
+        let stub = core::ptr::read_volatile(0x87000u64 as *const [u8; 64]);
+        let _ = write!(serial, "M03DBG: stub@87000:");
+        for b in stub.iter() {
+            let _ = write!(serial, " {:02x}", b);
+        }
+        let _ = writeln!(serial);
+        let patch = 0x87000u64 as *mut u8;
+        patch.write(0xF4); // hlt
+        patch.add(1).write(0xEB); // jmp rel8
+        patch.add(2).write(0xFD); // back to the hlt
+        let _ = writeln!(serial, "M03DBG: stub entry patched to hlt loop");
     }
 
     // Hand the machine over: leave firmware boot services for good.
