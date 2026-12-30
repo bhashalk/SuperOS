@@ -29,7 +29,7 @@ recorded in `docs/milestones/`).
 | M19       | Alpha Release                       | ✅ Complete (CI run 52765632326) |
 | M20       | Beta Release                        | ✅ Complete (CI run 52778691372) |
 | M21       | Release Candidate                   | ✅ Complete (CI run 52780651203) |
-| M22       | SuperOS 1.0 Stable                  | ⬜ Planned |
+| M22       | SuperOS 1.0 Stable                  | ✅ Complete (CI run 52781544160) — **1.0.0 released** |
 
 ## Notes
 
