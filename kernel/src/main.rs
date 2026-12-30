@@ -1695,11 +1695,11 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
     let mut ok = true;
 
     // Root listing: expect the volume label skipped, leaving
-    // SUPEROS.TXT, EFI and EMPTY.TXT.
+    // SUPEROS.TXT and EFI (the builder's root contents; the
+    // host-test fixture additionally carries an EMPTY.TXT).
     let mut root_count = 0usize;
     let mut saw_txt = false;
     let mut saw_efi = false;
-    let mut saw_empty = false;
     match vfs.list_path("/", &mut |entry| {
         let _ = writeln!(
             serial,
@@ -1712,7 +1712,6 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
         match entry.name_str() {
             "SUPEROS.TXT" => saw_txt = true,
             "EFI" => saw_efi = true,
-            "EMPTY.TXT" => saw_empty = true,
             _ => {}
         }
         true
@@ -1723,7 +1722,7 @@ fn storage_init(serial: &mut SerialPort) -> Option<VfsMount<AtaBlockDevice>> {
             ok = false;
         }
     }
-    ok &= saw_txt && saw_efi && saw_empty && root_count == 3;
+    ok &= saw_txt && saw_efi && root_count == 2;
 
     // /SUPEROS.TXT: size, byte-exact phrase repetitions, CRC.
     let mut txt_ok = false;
