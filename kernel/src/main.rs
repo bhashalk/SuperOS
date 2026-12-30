@@ -6223,6 +6223,38 @@ fn read_dsdt_s5(dsdt_addr: u32) -> (Option<(u8, u8)>, bool, bool) {
     )
 }
 
+/// Temporary M16 diagnostic: dump the first few "_S5" byte
+/// patterns in the DSDT with their following bytes.
+fn s5_candidate_dump(serial: &mut SerialPort, dsdt_addr: u32) {
+    let addr = u64::from(dsdt_addr);
+    let Some(header) = phys_slice(addr, 36) else {
+        return;
+    };
+    let Some(len) = table_length(header) else {
+        return;
+    };
+    if !(36..=1_048_576).contains(&len) {
+        return;
+    }
+    let Some(dsdt) = phys_slice(addr, len) else {
+        return;
+    };
+    let mut shown = 0usize;
+    for (i, w) in dsdt.windows(3).enumerate() {
+        if w == &b"_S5"[..] && shown < 6 {
+            let tail_end = (i + 16).min(dsdt.len());
+            let _ = writeln!(serial, "M16: s5 cand@{} {:02x?}", i, &dsdt[i..tail_end]);
+            shown += 1;
+        }
+    }
+    let _ = writeln!(
+        serial,
+        "M16: s5 candidates shown={} dsdt_len={}",
+        shown,
+        dsdt.len()
+    );
+}
+
 /// M16 power phase: ACPI discovery (RSDP -> root -> FADT ->
 /// DSDT _S5), HPET probe, PCI inventory. Verified when the
 /// RSDP checksum passes, the FADT parses with a PM1a_CNT port,
@@ -6295,6 +6327,7 @@ fn power_phase(serial: &mut SerialPort) -> bool {
                 fadt.reset_address,
                 fadt.reset_value
             );
+            s5_candidate_dump(serial, fadt.dsdt_address);
             let (types, bst, bif) = read_dsdt_s5(fadt.dsdt_address);
             s5_types = types;
             bst_present = bst;

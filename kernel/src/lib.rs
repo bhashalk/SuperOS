@@ -4658,6 +4658,12 @@ fn try_parse_s5_package(dsdt: &[u8], name_pos: usize) -> Option<(u8, u8)> {
     if type_a > 7 || type_b > 7 {
         return None; // valid sleep types are 0..=7 (0 = unsupported)
     }
+    if type_a == 0 && type_b == 0 {
+        // A (0, 0) package means "S5 not supported" — treat it
+        // as no definition and keep scanning (a stray "_S5"
+        // byte pattern can otherwise shadow the real object).
+        return None;
+    }
     Some((type_a as u8, type_b as u8))
 }
 
@@ -8961,6 +8967,11 @@ mod tests {
         assert_eq!(find_s5_sleep_types(&long_pkg), Some((7, 7)));
         let bad_type = m16_s5_aml(&[0x12, 0x05, 0x02, 0x0A, 9, 0x0A, 7]);
         assert_eq!(find_s5_sleep_types(&bad_type), None);
+        let zero_zero = m16_s5_aml(&[0x12, 0x05, 0x02, 0x00, 0x00]);
+        assert_eq!(find_s5_sleep_types(&zero_zero), None);
+        let mut zz_then_valid = zero_zero.clone();
+        zz_then_valid.extend_from_slice(&byte_pkg);
+        assert_eq!(find_s5_sleep_types(&zz_then_valid), Some((7, 7)));
         // An invalid first definition is skipped for a later valid one.
         let mut both = bad_type.clone();
         both.extend_from_slice(&byte_pkg);
