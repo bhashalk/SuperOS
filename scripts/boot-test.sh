@@ -65,7 +65,7 @@ timeout --signal=KILL 30 qemu-system-x86_64 \
   -audio none \
   -device AC97
 rc=$?
-echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
+echo "qemu exited with code $rc (0 = ACPI S5 power-off, 33 = isa-debug-exit 0x10, 124 = timeout)"
 
 if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
   # M08+ gate: the boot marker alone is not enough — the ATA/GPT/
@@ -90,8 +90,22 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
                 # M15+ gate: audio (PC speaker jingle + AC97
                 # codec/DMA playback) must verify.
                 if grep -q "M15: audio verified ok=true" "$LOG"; then
-                  echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13/M14/M15 verifications found in serial log"
-                  exit 0
+                  # M16+ gate: ACPI power management must verify
+                  # AND the kernel must have powered the VM off
+                  # via ACPI S5 (QEMU exit code 0, not the
+                  # isa-debug-exit fallback 33).
+                  if grep -q "M16: power verified ok=true" "$LOG"; then
+                    if [ "$rc" -eq 0 ]; then
+                      echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13/M14/M15/M16 verifications found in serial log (ACPI S5 power-off)"
+                      exit 0
+                    fi
+                    echo "BOOT TEST FAIL: M16 power verified but ACPI S5 did not power off QEMU (rc=$rc, expected 0)" >&2
+                    cat "$LOG" >&2
+                    exit 1
+                  fi
+                  echo "BOOT TEST FAIL: M08-M15 verified but M16 power verification missing" >&2
+                  cat "$LOG" >&2
+                  exit 1
                 fi
                 echo "BOOT TEST FAIL: M08-M14 verified but M15 audio verification missing" >&2
                 cat "$LOG" >&2

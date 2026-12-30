@@ -4454,6 +4454,284 @@ pub const BOOT_JINGLE: [(u32, u32); 4] = [(523, 140), (659, 140), (784, 140), (1
 /// Silence inserted between jingle notes (ms).
 pub const BOOT_JINGLE_GAP_MS: u32 = 40;
 
+// ---------------------------------------------------------------------
+// ACPI power management (M16): RSDP/root-table/FADT parsing, the
+// DSDT _S5 sleep-type scan, HPET helpers, and a PCI function
+// counter. All parsers are pure and bounds-checked; firmware
+// bytes are never trusted for indexing.
+// ---------------------------------------------------------------------
+
+/// Parsed RSDP (Root System Description Pointer) fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RsdpInfo {
+    /// Structure revision (0 = ACPI 1.0, 2 = ACPI 2.0+).
+    pub revision: u8,
+    /// RSDT physical address (ACPI 1.0 root table).
+    pub rsdt_address: u32,
+    /// XSDT physical address; 0 on ACPI 1.0 (revision < 2).
+    pub xsdt_address: u64,
+    /// Total RSDP length in bytes (20 for v1, 36 for v2+).
+    pub length: usize,
+}
+
+/// Parse an RSDP slice. Requires the "RSDP    " signature and
+/// enough bytes for the revision's fields; checksum validation
+/// is separate (`acpi_checksum_ok` over the declared length).
+pub fn parse_rsdp(bytes: &[u8]) -> Option<RsdpInfo> {
+    if !bytes.starts_with(b"RSDP    ") || bytes.len() < 20 {
+        return None;
+    }
+    let revision = bytes[15];
+    let rsdt_address = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+    if revision >= 2 {
+        if bytes.len() < 36 {
+            return None;
+        }
+        let length_field = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?) as usize;
+        let xsdt_address = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+        Some(RsdpInfo {
+            revision,
+            rsdt_address,
+            xsdt_address,
+            length: if length_field >= 36 { length_field } else { 36 },
+        })
+    } else {
+        Some(RsdpInfo {
+            revision,
+            rsdt_address,
+            xsdt_address: 0,
+            length: 20,
+        })
+    }
+}
+
+/// ACPI table checksum: true when the bytes sum to 0 mod 256.
+pub fn acpi_checksum_ok(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+/// Byte length of the fixed ACPI table header (signature
+/// through creator revision) prefixing every root table.
+pub const ACPI_TABLE_HEADER_LEN: usize = 36;
+
+/// Number of entries in an RSDT (4-byte entries) or XSDT
+/// (8-byte entries) root table slice.
+pub fn acpi_root_entry_count(table: &[u8], entry_size: usize) -> usize {
+    if table.len() < ACPI_TABLE_HEADER_LEN || !(entry_size == 4 || entry_size == 8) {
+        return 0;
+    }
+    (table.len() - ACPI_TABLE_HEADER_LEN) / entry_size
+}
+
+/// Physical address of root-table entry `index`, if present.
+pub fn acpi_root_entry_address(table: &[u8], index: usize, entry_size: usize) -> Option<u64> {
+    let offset = ACPI_TABLE_HEADER_LEN.checked_add(index.checked_mul(entry_size)?)?;
+    let raw = table.get(offset..offset.checked_add(entry_size)?)?;
+    match entry_size {
+        4 => Some(u64::from(u32::from_le_bytes(raw.try_into().ok()?))),
+        8 => Some(u64::from_le_bytes(raw.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// The FADT (FACP) fields the power code needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FadtInfo {
+    /// DSDT physical address (32-bit FADT field).
+    pub dsdt_address: u32,
+    /// PM1a event block I/O port.
+    pub pm1a_evt_blk: u32,
+    /// PM1a control block I/O port (S5 shutdown writes go here).
+    pub pm1a_cnt_blk: u32,
+    /// PM1b control block I/O port, or 0 when absent.
+    pub pm1b_cnt_blk: u32,
+    /// FADT flags word.
+    pub flags: u32,
+    /// RESET_REG generic-address space identifier.
+    pub reset_register_space: u8,
+    /// RESET_REG value to write for a system reset.
+    pub reset_value: u8,
+    /// RESET_REG address (e.g. port 0xCF9).
+    pub reset_address: u64,
+}
+
+impl FadtInfo {
+    /// FADT flags bit 10: the RESET_REG field is valid.
+    pub fn reset_register_supported(&self) -> bool {
+        self.flags & (1 << 10) != 0
+    }
+}
+
+/// Parse a FADT slice (needs at least through RESET_VALUE).
+pub fn parse_fadt(bytes: &[u8]) -> Option<FadtInfo> {
+    if !bytes.starts_with(b"FACP") || bytes.len() < 123 {
+        return None;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
+    };
+    Some(FadtInfo {
+        dsdt_address: u32_at(40)?,
+        pm1a_evt_blk: u32_at(56)?,
+        pm1a_cnt_blk: u32_at(64)?,
+        pm1b_cnt_blk: u32_at(68)?,
+        flags: u32_at(106)?,
+        reset_register_space: *bytes.get(110)?,
+        reset_value: *bytes.get(122)?,
+        reset_address: u64::from_le_bytes(bytes.get(114..122)?.try_into().ok()?),
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// AML PkgLength field size in bytes from its lead byte
+/// (low 6 bits are value bits, top 2 bits count follow bytes).
+fn aml_pkg_length_size(lead: u8) -> usize {
+    1 + usize::from(lead >> 6)
+}
+
+/// Read one AML integer constant (ZeroOp/OneOp/ByteConst/
+/// WordConst/DWordConst/QWordConst) starting at `*pos`.
+fn read_aml_integer(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let op = *bytes.get(*pos)?;
+    *pos += 1;
+    match op {
+        0x00 => Some(0),
+        0x01 => Some(1),
+        0x0A => {
+            let v = *bytes.get(*pos)?;
+            *pos += 1;
+            Some(u64::from(v))
+        }
+        0x0B => {
+            let s = bytes.get(*pos..*pos + 2)?;
+            *pos += 2;
+            Some(u64::from(u16::from_le_bytes(s.try_into().ok()?)))
+        }
+        0x0C => {
+            let s = bytes.get(*pos..*pos + 4)?;
+            *pos += 4;
+            Some(u64::from(u32::from_le_bytes(s.try_into().ok()?)))
+        }
+        0x0E => {
+            let s = bytes.get(*pos..*pos + 8)?;
+            *pos += 8;
+            Some(u64::from_le_bytes(s.try_into().ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Try to parse the Package object that must follow an `_S5`
+/// name segment at `name_pos`, extracting its first two
+/// integer elements as the (SLP_TYPa, SLP_TYPb) sleep values.
+fn try_parse_s5_package(dsdt: &[u8], name_pos: usize) -> Option<(u8, u8)> {
+    let mut pos = name_pos.checked_add(4)?;
+    if *dsdt.get(pos)? != 0x12 {
+        return None; // not a PackageOp (0x12)
+    }
+    pos += 1;
+    let lead = *dsdt.get(pos)?;
+    pos += aml_pkg_length_size(lead);
+    let count = *dsdt.get(pos)?;
+    if count < 2 {
+        return None;
+    }
+    pos += 1;
+    let type_a = read_aml_integer(dsdt, &mut pos)?;
+    let type_b = read_aml_integer(dsdt, &mut pos)?;
+    if type_a > 7 || type_b > 7 {
+        return None; // valid sleep types are 0..=7 (0 = unsupported)
+    }
+    Some((type_a as u8, type_b as u8))
+}
+
+/// Find the `_S5` object's sleep-type package in a DSDT AML
+/// blob. Scans for the "_S5" name segment; a candidate only
+/// counts when a well-formed two-integer Package follows it
+/// (both values <= 7), so stray bytes/strings cannot produce
+/// a false positive — the first valid definition wins.
+pub fn find_s5_sleep_types(dsdt: &[u8]) -> Option<(u8, u8)> {
+    let needle: &[u8] = b"_S5";
+    let mut search_from = 0usize;
+    while search_from + needle.len() <= dsdt.len() {
+        let rel = find_subslice(dsdt.get(search_from..)?, needle)?;
+        let name_pos = search_from + rel;
+        search_from = name_pos + 1;
+        if let Some(types) = try_parse_s5_package(dsdt, name_pos) {
+            return Some(types);
+        }
+    }
+    None
+}
+
+/// True when the 4-character AML name segment (e.g. `_BST`,
+/// `_BIF`, `BAT0`) appears anywhere in the AML blob.
+pub fn aml_name_present(dsdt: &[u8], segment: &[u8; 4]) -> bool {
+    find_subslice(dsdt, segment).is_some()
+}
+
+/// PM1_CNT value that requests sleep type `slp_typ`:
+/// SLP_TYP in bits 12:10, SLP_EN (bit 13) set.
+pub fn s5_pm1_cnt_value(slp_typ: u8) -> u16 {
+    ((u16::from(slp_typ) & 0x7) << 10) | (1 << 13)
+}
+
+/// MMIO base address from an HPET table's base-address GAS
+/// (offset 44; system-memory space 0 only).
+pub fn hpet_base_address(table: &[u8]) -> Option<u64> {
+    if !table.starts_with(b"HPET") || table.len() < 56 || table[44] != 0 {
+        return None;
+    }
+    Some(u64::from_le_bytes(table.get(48..56)?.try_into().ok()?))
+}
+
+/// Number of timers from an HPET capabilities register
+/// (bits 36:32 hold count-1).
+pub fn hpet_num_timers(capabilities: u64) -> u32 {
+    (((capabilities >> 32) & 0x1F) + 1) as u32
+}
+
+/// Count present PCI functions across all buses, mirroring
+/// `find_pci_device`'s multifunction walk.
+pub fn count_pci_functions<C: PciConfigSpace>(cfg: &C) -> usize {
+    let mut count = 0usize;
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            let loc0 = PciLoc {
+                bus,
+                device,
+                function: 0,
+            };
+            let info0 = read_pci_device(cfg, loc0);
+            if info0.vendor_id == 0xFFFF {
+                continue;
+            }
+            count += 1;
+            if info0.header_type & 0x80 != 0 {
+                for function in 1..8u8 {
+                    let loc = PciLoc {
+                        bus,
+                        device,
+                        function,
+                    };
+                    if read_pci_device(cfg, loc).vendor_id != 0xFFFF {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
 /// Vertical pitch between window content lines (px).
 pub const CONTENT_PITCH: i32 = 24;
 /// Terminal prompt prefix drawn before the input line.
@@ -4930,7 +5208,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.15.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.16.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -5160,7 +5438,7 @@ impl Desktop {
                 }
             }
         } else if cmd == b"ver" {
-            self.term_push_line("SuperOS 0.15.0 (M15 Audio and Multimedia)");
+            self.term_push_line("SuperOS 0.16.0 (M16 Power Management)");
         } else if cmd == b"uptime" {
             let mut hm = [0u8; 8];
             format_hms(self.clock_secs, &mut hm);
@@ -8250,7 +8528,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.15.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.16.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -8267,7 +8545,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.15.0 (M15 Audio and Multimedia)"));
+        assert!(term_has(&desk, "SuperOS 0.16.0 (M16 Power Management)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -8293,7 +8571,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.15.0"));
+        assert!(term_has(&desk, "SuperOS 0.16.0"));
     }
 
     #[test]
@@ -8310,7 +8588,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.15.0"));
+        assert!(term_has(&desk, "SuperOS 0.16.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -8339,7 +8617,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.15.0"));
+        assert!(term_has(&desk, "SuperOS 0.16.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -8415,7 +8693,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.15.0");
+        assert_eq!(about_line(0), "SuperOS 0.16.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -8511,5 +8789,183 @@ mod tests {
         let total: u32 = BOOT_JINGLE.iter().map(|&(_, ms)| ms).sum();
         assert!(total > 0 && total <= 1000);
         assert!(BOOT_JINGLE.iter().all(|&(f, ms)| f > 0 && ms > 0));
+    }
+
+    fn m16_put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn m16_put_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn m16_fix_csum(buf: &mut [u8]) {
+        let sum = buf.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        buf[8] = 0u8.wrapping_sub(sum);
+    }
+
+    fn m16_rsdp_v2() -> Vec<u8> {
+        let mut b = vec![0u8; 36];
+        b[0..8].copy_from_slice(b"RSDP    ");
+        b[15] = 2;
+        m16_put_u32(&mut b, 16, 0x000F_1000);
+        m16_put_u32(&mut b, 20, 36);
+        m16_put_u64(&mut b, 24, 0x0000_0005_0000);
+        m16_fix_csum(&mut b);
+        b
+    }
+
+    #[test]
+    fn rsdp_parse_fields_and_checksum() {
+        let b = m16_rsdp_v2();
+        let info = parse_rsdp(&b).expect("valid rsdp");
+        assert_eq!(info.revision, 2);
+        assert_eq!(info.rsdt_address, 0x000F_1000);
+        assert_eq!(info.xsdt_address, 0x0000_0005_0000);
+        assert_eq!(info.length, 36);
+        assert!(acpi_checksum_ok(&b));
+        let mut bad = b.clone();
+        bad[24] ^= 0xFF;
+        assert!(!acpi_checksum_ok(&bad));
+        assert!(parse_rsdp(&bad).is_some()); // structural parse ignores checksum
+        assert!(parse_rsdp(&b[..30]).is_none()); // truncated for v2
+        assert!(parse_rsdp(b"NOPE....").is_none());
+        assert!(parse_rsdp(&[]).is_none());
+        assert!(!acpi_checksum_ok(&[]));
+    }
+
+    #[test]
+    fn rsdp_v1_has_no_xsdt() {
+        let mut b = vec![0u8; 20];
+        b[0..8].copy_from_slice(b"RSDP    ");
+        b[15] = 0;
+        m16_put_u32(&mut b, 16, 0x1234);
+        let info = parse_rsdp(&b).expect("v1 rsdp");
+        assert_eq!(info.xsdt_address, 0);
+        assert_eq!(info.length, 20);
+        assert_eq!(info.rsdt_address, 0x1234);
+    }
+
+    #[test]
+    fn acpi_root_tables_enumerate_entries() {
+        let mut xsdt = vec![0u8; 36 + 16];
+        xsdt[0..4].copy_from_slice(b"XSDT");
+        m16_put_u64(&mut xsdt, 36, 0x1000);
+        m16_put_u64(&mut xsdt, 44, 0x2000);
+        assert_eq!(acpi_root_entry_count(&xsdt, 8), 2);
+        assert_eq!(acpi_root_entry_address(&xsdt, 0, 8), Some(0x1000));
+        assert_eq!(acpi_root_entry_address(&xsdt, 1, 8), Some(0x2000));
+        assert_eq!(acpi_root_entry_address(&xsdt, 2, 8), None);
+
+        let mut rsdt = vec![0u8; 36 + 8];
+        rsdt[0..4].copy_from_slice(b"RSDT");
+        m16_put_u32(&mut rsdt, 36, 0x3000);
+        m16_put_u32(&mut rsdt, 40, 0x4000);
+        assert_eq!(acpi_root_entry_count(&rsdt, 4), 2);
+        assert_eq!(acpi_root_entry_address(&rsdt, 1, 4), Some(0x4000));
+
+        assert_eq!(acpi_root_entry_count(&xsdt, 5), 0);
+        assert_eq!(acpi_root_entry_address(&xsdt, 0, 5), None);
+        assert_eq!(acpi_root_entry_count(&xsdt[..20], 8), 0);
+    }
+
+    fn m16_fadt() -> Vec<u8> {
+        let mut b = vec![0u8; 244];
+        b[0..4].copy_from_slice(b"FACP");
+        m16_put_u32(&mut b, 40, 0x00AB_C000);
+        m16_put_u32(&mut b, 56, 0x800);
+        m16_put_u32(&mut b, 64, 0x804);
+        m16_put_u32(&mut b, 68, 0);
+        m16_put_u32(&mut b, 106, (1 << 10) | 1);
+        b[110] = 1;
+        m16_put_u64(&mut b, 114, 0xCF9);
+        b[122] = 6;
+        b
+    }
+
+    #[test]
+    fn fadt_parse_fields() {
+        let f = parse_fadt(&m16_fadt()).expect("valid fadt");
+        assert_eq!(f.dsdt_address, 0x00AB_C000);
+        assert_eq!(f.pm1a_evt_blk, 0x800);
+        assert_eq!(f.pm1a_cnt_blk, 0x804);
+        assert_eq!(f.pm1b_cnt_blk, 0);
+        assert_eq!(f.flags, (1 << 10) | 1);
+        assert!(f.reset_register_supported());
+        assert_eq!(f.reset_register_space, 1);
+        assert_eq!(f.reset_value, 6);
+        assert_eq!(f.reset_address, 0xCF9);
+        let mut no_reset = m16_fadt();
+        m16_put_u32(&mut no_reset, 106, 1);
+        assert!(!parse_fadt(&no_reset).unwrap().reset_register_supported());
+        assert!(parse_fadt(&m16_fadt()[..100]).is_none());
+        let mut bad = m16_fadt();
+        bad[0] = b'X';
+        assert!(parse_fadt(&bad).is_none());
+    }
+
+    fn m16_s5_aml(pkg: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x5B, 0x82, 0x2E, 0x99];
+        v.push(0x08); // NameOp
+        v.extend_from_slice(b"_S5_");
+        v.extend_from_slice(pkg);
+        v
+    }
+
+    #[test]
+    fn s5_scan_extracts_sleep_types() {
+        let byte_pkg = m16_s5_aml(&[0x12, 0x05, 0x02, 0x0A, 7, 0x0A, 7]);
+        assert_eq!(find_s5_sleep_types(&byte_pkg), Some((7, 7)));
+        let word_pkg = m16_s5_aml(&[0x12, 0x05, 0x02, 0x0B, 5, 0x00, 0x00]);
+        assert_eq!(find_s5_sleep_types(&word_pkg), Some((5, 0)));
+        let dword_pkg = m16_s5_aml(&[0x12, 0x07, 0x02, 0x0C, 5, 0, 0, 0, 0x01]);
+        assert_eq!(find_s5_sleep_types(&dword_pkg), Some((5, 1)));
+        let long_pkg = m16_s5_aml(&[0x12, 0x41, 0x07, 0x02, 0x0A, 7, 0x0A, 7]);
+        assert_eq!(find_s5_sleep_types(&long_pkg), Some((7, 7)));
+        let bad_type = m16_s5_aml(&[0x12, 0x05, 0x02, 0x0A, 9, 0x0A, 7]);
+        assert_eq!(find_s5_sleep_types(&bad_type), None);
+        // An invalid first definition is skipped for a later valid one.
+        let mut both = bad_type.clone();
+        both.extend_from_slice(&byte_pkg);
+        assert_eq!(find_s5_sleep_types(&both), Some((7, 7)));
+        // Stray "_S5" bytes without a Package are not a definition.
+        assert_eq!(find_s5_sleep_types(b"xx_S5_yy"), None);
+        assert_eq!(find_s5_sleep_types(&[]), None);
+    }
+
+    #[test]
+    fn s5_pm1_cnt_value_and_aml_names() {
+        assert_eq!(s5_pm1_cnt_value(7), 0x3C00);
+        assert_eq!(s5_pm1_cnt_value(5), 0x3400);
+        assert_eq!(s5_pm1_cnt_value(0), 0x2000);
+        let aml: &[u8] = b"...._BST....BAT0";
+        assert!(aml_name_present(aml, b"_BST"));
+        assert!(aml_name_present(aml, b"BAT0"));
+        assert!(!aml_name_present(aml, b"_BIF"));
+        assert!(!aml_name_present(&[], b"_BST"));
+    }
+
+    #[test]
+    fn hpet_table_and_timer_helpers() {
+        let mut t = vec![0u8; 56];
+        t[0..4].copy_from_slice(b"HPET");
+        t[44] = 0;
+        m16_put_u64(&mut t, 48, 0xFED0_0000);
+        assert_eq!(hpet_base_address(&t), Some(0xFED0_0000));
+        t[44] = 1; // system-I/O space: not a memory base we can read
+        assert_eq!(hpet_base_address(&t), None);
+        assert_eq!(hpet_base_address(&t[..40]), None);
+        assert_eq!(hpet_num_timers(0), 1);
+        assert_eq!(hpet_num_timers(2u64 << 32), 3);
+        assert_eq!(hpet_num_timers(0x1Fu64 << 32), 32);
+    }
+
+    #[test]
+    fn pci_function_count_walks_multifunction() {
+        let pci = MockPci::new();
+        pci.device(0, 3, 0, 0x8086, 0x100E, 0x0080_0000); // multifunction
+        pci.device(0, 3, 1, 0x8086, 0x2415, 0);
+        pci.device(0, 5, 0, 0x1234, 0x1111, 0);
+        assert_eq!(count_pci_functions(&pci), 3);
     }
 }

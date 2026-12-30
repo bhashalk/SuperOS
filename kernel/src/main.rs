@@ -39,27 +39,29 @@ use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use superos_kernel::{
-    brand_string, builtin_font, composite, decode_mouse_packet, draw_cursor, encode_arp,
-    encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo, encode_ipv4,
-    encode_udp, fault_was_user_access, fault_was_write, find_pci_device, find_usable_region,
-    format_hms, gradient_channel, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
+    acpi_checksum_ok, acpi_root_entry_address, acpi_root_entry_count, aml_name_present,
+    brand_string, builtin_font, composite, count_pci_functions, decode_mouse_packet, draw_cursor,
+    encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo,
+    encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_pci_device,
+    find_s5_sleep_types, find_usable_region, format_hms, gradient_channel, hpet_base_address,
+    hpet_num_timers, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
     memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
     parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
-    parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
-    parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    rgb, sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, user_pt_index,
-    user_range_ok, window_close_rect, AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32,
-    Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FaultAction,
-    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr,
-    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo,
-    TablePointer, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
-    AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH,
-    DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
-    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H,
-    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
-    USER_VADDR_LIMIT,
+    parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    parse_logical_processors, parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base,
+    pci_enable_mmio_busmaster, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor,
+    syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, window_close_rect,
+    AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo,
+    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, FaultAction, FilesEntry, Framebuffer,
+    HeapArena, HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState,
+    PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient,
+    TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE,
+    BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR,
+    USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -3207,7 +3209,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.15.0 (M15 Audio and Multimedia) starting on x86_64"
+        "SuperOS 0.16.0 (M16 Power Management) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3234,6 +3236,10 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         hang_forever();
     }
     let bs = unsafe { &*st.boot_services };
+
+    // M16: capture the ACPI RSDP address from the UEFI
+    // configuration table now, while firmware tables are live.
+    capture_acpi_rsdp(st);
 
     // Firmware identification (diagnostics only).
     let _ = write!(serial, "firmware: ");
@@ -3846,6 +3852,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let audio_ok = audio_phase(&mut serial);
 
+    let power_ok = power_phase(&mut serial);
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3915,11 +3923,18 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
+        "M16: power ready={} (ACPI power management + hardware inventory)",
+        power_ok
+    );
+
+    let _ = writeln!(
+        serial,
         "M03: LAPIC timer fired {} ticks on vector 64 during the IRQ0 window",
         LAPIC_TICKS.load(Ordering::Relaxed)
     );
 
     let _ = writeln!(serial, "{}", BOOT_OK_MARKER);
+    acpi_power_off(&mut serial);
     debug_exit(0x10);
     hang_forever()
 }
@@ -6038,6 +6053,378 @@ fn ac97_playback(serial: &mut SerialPort) -> bool {
     ok
 }
 
+// ---------------------------------------------------------------------
+// M16: ACPI power management + hardware inventory. The RSDP
+// address is captured from the UEFI configuration table before
+// ExitBootServices; discovery then walks RSDP -> XSDT/RSDT ->
+// FADT (PM1a/PM1b_CNT ports, reset register) -> DSDT (_S5 sleep
+// types, battery objects), probes the HPET, and counts PCI
+// functions. At the very end of boot the kernel requests an
+// ACPI S5 soft-off, which powers the QEMU VM down (exit 0).
+// ---------------------------------------------------------------------
+
+/// UEFI ACPI 2.0+ configuration-table GUID
+/// (8868e871-e4f1-11d3-bc22-0080c73c8881), little-endian bytes.
+const EFI_ACPI20_GUID_BYTES: [u8; 16] = [
+    0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81,
+];
+/// UEFI ACPI 1.0 configuration-table GUID
+/// (eb9d2d30-2d88-11d3-9a16-0090273fc14d), little-endian bytes.
+const EFI_ACPI10_GUID_BYTES: [u8; 16] = [
+    0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D,
+];
+
+/// One UEFI configuration-table entry (GUID + table pointer).
+#[repr(C)]
+struct ConfigTableEntry {
+    guid: [u8; 16],
+    table: *mut c_void,
+}
+
+/// RSDP physical address captured before ExitBootServices.
+static ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
+/// PM1a_CNT / PM1b_CNT I/O ports from the FADT (0 = absent).
+static ACPI_PM1A_CNT: AtomicU32 = AtomicU32::new(0);
+static ACPI_PM1B_CNT: AtomicU32 = AtomicU32::new(0);
+/// SLP_TYPa / SLP_TYPb from the DSDT `_S5` package.
+static ACPI_SLP_TYPA: AtomicU32 = AtomicU32::new(0);
+static ACPI_SLP_TYPB: AtomicU32 = AtomicU32::new(0);
+
+/// M16: walk the UEFI configuration table (before
+/// ExitBootServices) and stash the RSDP physical address for
+/// later ACPI discovery. The ACPI 2.0 GUID wins; the ACPI 1.0
+/// GUID is the fallback, per the UEFI/ACPI specifications.
+fn capture_acpi_rsdp(st: &SystemTable) {
+    if st.configuration_table.is_null() {
+        return;
+    }
+    let count = st.number_of_table_entries.min(128);
+    let entries = unsafe {
+        core::slice::from_raw_parts(st.configuration_table as *const ConfigTableEntry, count)
+    };
+    let mut found20 = 0u64;
+    let mut found10 = 0u64;
+    for entry in entries {
+        let ptr = entry.table as u64;
+        if ptr == 0 {
+            continue;
+        }
+        if entry.guid == EFI_ACPI20_GUID_BYTES && found20 == 0 {
+            found20 = ptr;
+        }
+        if entry.guid == EFI_ACPI10_GUID_BYTES && found10 == 0 {
+            found10 = ptr;
+        }
+    }
+    let rsdp = if found20 != 0 { found20 } else { found10 };
+    if rsdp != 0 {
+        ACPI_RSDP_ADDR.store(rsdp, Ordering::Relaxed);
+    }
+}
+
+/// Read-only view of firmware memory inside the identity map
+/// (first 4 GiB). ACPI tables are firmware-owned and persist
+/// for the whole boot, hence the 'static lifetime.
+fn phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
+    if addr == 0 || addr >= 0x1_0000_0000 {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+}
+
+/// First 4 bytes of a table header as an array, for signature
+/// comparisons.
+fn table_sig4(header: &[u8]) -> Option<[u8; 4]> {
+    header.get(..4)?.try_into().ok()
+}
+
+/// Length field (offset 4) of a table header slice.
+fn table_length(header: &[u8]) -> Option<usize> {
+    Some(u32::from_le_bytes(header.get(4..8)?.try_into().ok()?) as usize)
+}
+
+/// Summary of one ACPI root-table walk.
+struct AcpiInventory {
+    entries: usize,
+    facp_addr: Option<u64>,
+    hpet_addr: Option<u64>,
+    mcfg_found: bool,
+}
+
+/// Walk an RSDT/XSDT at `root_addr` (`entry_size` 4 or 8),
+/// noting FACP/HPET/MCFG locations. None when the root table
+/// header itself is implausible.
+fn acpi_walk_root(root_addr: u64, entry_size: usize) -> Option<AcpiInventory> {
+    let header = phys_slice(root_addr, 36)?;
+    let total_len = table_length(header)?;
+    if !(36..=1_048_576).contains(&total_len) {
+        return None;
+    }
+    let table = phys_slice(root_addr, total_len)?;
+    let count = acpi_root_entry_count(table, entry_size).min(64);
+    let mut inv = AcpiInventory {
+        entries: count,
+        facp_addr: None,
+        hpet_addr: None,
+        mcfg_found: false,
+    };
+    for i in 0..count {
+        let Some(entry) = acpi_root_entry_address(table, i, entry_size) else {
+            continue;
+        };
+        let Some(h) = phys_slice(entry, 36) else {
+            continue;
+        };
+        match table_sig4(h) {
+            Some(sig) if sig == *b"FACP" => inv.facp_addr = Some(entry),
+            Some(sig) if sig == *b"HPET" => inv.hpet_addr = Some(entry),
+            Some(sig) if sig == *b"MCFG" => inv.mcfg_found = true,
+            _ => {}
+        }
+    }
+    Some(inv)
+}
+
+/// Read and parse the FADT at `addr` (length-bounded).
+fn read_fadt(addr: u64) -> Option<FadtInfo> {
+    let header = phys_slice(addr, 36)?;
+    let len = table_length(header)?;
+    if !(123..=8192).contains(&len) {
+        return None;
+    }
+    parse_fadt(phys_slice(addr, len)?)
+}
+
+/// Read the DSDT at `addr` and extract (_S5 types, _BST
+/// present, _BIF present).
+fn read_dsdt_s5(dsdt_addr: u32) -> (Option<(u8, u8)>, bool, bool) {
+    let addr = u64::from(dsdt_addr);
+    let Some(header) = phys_slice(addr, 36) else {
+        return (None, false, false);
+    };
+    let Some(len) = table_length(header) else {
+        return (None, false, false);
+    };
+    if !(36..=1_048_576).contains(&len) {
+        return (None, false, false);
+    }
+    let Some(dsdt) = phys_slice(addr, len) else {
+        return (None, false, false);
+    };
+    (
+        find_s5_sleep_types(dsdt),
+        aml_name_present(dsdt, b"_BST"),
+        aml_name_present(dsdt, b"_BIF"),
+    )
+}
+
+/// M16 power phase: ACPI discovery (RSDP -> root -> FADT ->
+/// DSDT _S5), HPET probe, PCI inventory. Verified when the
+/// RSDP checksum passes, the FADT parses with a PM1a_CNT port,
+/// and the DSDT yields sane _S5 sleep types (the values the
+/// final S5 soft-off will use).
+fn power_phase(serial: &mut SerialPort) -> bool {
+    let rsdp_addr = ACPI_RSDP_ADDR.load(Ordering::Relaxed);
+    let Some(rsdp_bytes) = phys_slice(rsdp_addr, 36) else {
+        let _ = writeln!(
+            serial,
+            "M16: acpi rsdp missing (not captured from firmware)"
+        );
+        return false;
+    };
+    let Some(rsdp) = parse_rsdp(rsdp_bytes) else {
+        let _ = writeln!(serial, "M16: acpi rsdp parse failed at {:#x}", rsdp_addr);
+        return false;
+    };
+    let span_len = rsdp.length.min(4096);
+    let Some(rsdp_full) = phys_slice(rsdp_addr, span_len) else {
+        let _ = writeln!(serial, "M16: acpi rsdp slice failed");
+        return false;
+    };
+    let csum_span = if rsdp.revision >= 2 { span_len } else { 20 };
+    let csum_ok = acpi_checksum_ok(&rsdp_full[..csum_span.min(span_len)]);
+    let _ = writeln!(
+        serial,
+        "M16: acpi rsdp rev={} xsdt={:#x} rsdt={:#x} len={} csum_ok={}",
+        rsdp.revision, rsdp.xsdt_address, rsdp.rsdt_address, rsdp.length, csum_ok
+    );
+    let rsdp_ok = csum_ok;
+
+    // Root table: XSDT (8-byte entries) on ACPI 2.0+, else RSDT.
+    let (root_addr, entry_size) = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
+        (rsdp.xsdt_address, 8usize)
+    } else {
+        (u64::from(rsdp.rsdt_address), 4usize)
+    };
+    let inventory = acpi_walk_root(root_addr, entry_size);
+    let (entries, facp_addr, hpet_addr, mcfg_found) = match &inventory {
+        Some(inv) => (inv.entries, inv.facp_addr, inv.hpet_addr, inv.mcfg_found),
+        None => (0, None, None, false),
+    };
+    let _ = writeln!(
+        serial,
+        "M16: acpi root entries={} facp={} hpet={} mcfg={}",
+        entries,
+        facp_addr.is_some(),
+        hpet_addr.is_some(),
+        mcfg_found
+    );
+
+    // FADT -> PM1a/PM1b_CNT ports, then DSDT _S5 scan.
+    let mut facp_ok = false;
+    let mut s5_types: Option<(u8, u8)> = None;
+    let (mut bst_present, mut bif_present) = (false, false);
+    if let Some(facp_addr) = facp_addr {
+        if let Some(fadt) = read_fadt(facp_addr) {
+            facp_ok = true;
+            ACPI_PM1A_CNT.store(fadt.pm1a_cnt_blk, Ordering::Relaxed);
+            ACPI_PM1B_CNT.store(fadt.pm1b_cnt_blk, Ordering::Relaxed);
+            let _ = writeln!(
+                serial,
+                "M16: acpi fadt dsdt={:#010x} pm1a_cnt={:#06x} pm1b_cnt={:#06x} flags={:#010x} reset_sup={} reset_addr={:#x} reset_val={:#04x}",
+                fadt.dsdt_address,
+                fadt.pm1a_cnt_blk,
+                fadt.pm1b_cnt_blk,
+                fadt.flags,
+                fadt.reset_register_supported(),
+                fadt.reset_address,
+                fadt.reset_value
+            );
+            let (types, bst, bif) = read_dsdt_s5(fadt.dsdt_address);
+            s5_types = types;
+            bst_present = bst;
+            bif_present = bif;
+        } else {
+            let _ = writeln!(serial, "M16: acpi fadt parse failed");
+        }
+    }
+    match s5_types {
+        Some((typa, typb)) => {
+            ACPI_SLP_TYPA.store(u32::from(typa), Ordering::Relaxed);
+            ACPI_SLP_TYPB.store(u32::from(typb), Ordering::Relaxed);
+            let _ = writeln!(
+                serial,
+                "M16: acpi s5 sleep types typa={} typb={} (from DSDT _S5)",
+                typa, typb
+            );
+        }
+        None => {
+            let _ = writeln!(serial, "M16: acpi s5 sleep types not found in DSDT");
+        }
+    }
+    let battery_present = bst_present || bif_present;
+    let _ = writeln!(
+        serial,
+        "M16: acpi battery bst={} bif={} {}",
+        bst_present,
+        bif_present,
+        if battery_present {
+            "present"
+        } else {
+            "mains only"
+        }
+    );
+
+    // HPET probe (read-only MMIO capabilities).
+    let mut hpet_ok = false;
+    if let Some(hpet_addr) = hpet_addr {
+        if let Some(hpet_bytes) = phys_slice(hpet_addr, 64) {
+            if let Some(base) = hpet_base_address(hpet_bytes) {
+                if base != 0 && base < 0x1_0000_0000 {
+                    let caps = unsafe { core::ptr::read_volatile(base as *const u64) };
+                    if caps != 0 && caps != u64::MAX {
+                        hpet_ok = true;
+                        let _ = writeln!(
+                            serial,
+                            "M16: hpet base={:#x} timers={} caps={:#018x}",
+                            base,
+                            hpet_num_timers(caps),
+                            caps
+                        );
+                    }
+                }
+            }
+        }
+        if !hpet_ok {
+            let _ = writeln!(serial, "M16: hpet present but unusable");
+        }
+    } else {
+        let _ = writeln!(serial, "M16: hpet absent");
+    }
+
+    // PCI hardware inventory.
+    let cfg = PciCf8;
+    let pci_functions = count_pci_functions(&cfg);
+
+    let verified =
+        rsdp_ok && facp_ok && s5_types.is_some() && ACPI_PM1A_CNT.load(Ordering::Relaxed) != 0;
+    let _ = writeln!(
+        serial,
+        "M16: hardware pci_functions={} power_state={}",
+        pci_functions,
+        if battery_present { "battery" } else { "mains" }
+    );
+    if verified {
+        let _ = register_device(DeviceInfo {
+            name: "acpi-power",
+            bus: "ACPI",
+            irq: None,
+            vector: None,
+            driver: "acpi",
+            state: device_state(true),
+        });
+        if hpet_ok {
+            let _ = register_device(DeviceInfo {
+                name: "hpet",
+                bus: "MMIO",
+                irq: None,
+                vector: None,
+                driver: "hpet",
+                state: device_state(true),
+            });
+        }
+    }
+    let _ = writeln!(
+        serial,
+        "M16: power verified ok={} (ACPI RSDP/root/FADT, S5 sleep types, HPET + PCI inventory)",
+        verified
+    );
+    verified
+}
+
+/// M16 tail action: request ACPI S5 soft-off through PM1a_CNT
+/// (and PM1b_CNT when present) using the sleep types extracted
+/// from the DSDT `_S5` package. On QEMU this powers the VM
+/// down (exit code 0); if the firmware ignores it, boot falls
+/// through to the isa-debug-exit path.
+fn acpi_power_off(serial: &mut SerialPort) {
+    let pm1a = ACPI_PM1A_CNT.load(Ordering::Relaxed);
+    let pm1b = ACPI_PM1B_CNT.load(Ordering::Relaxed);
+    let typa = ACPI_SLP_TYPA.load(Ordering::Relaxed);
+    let typb = ACPI_SLP_TYPB.load(Ordering::Relaxed);
+    if pm1a == 0 || pm1a > 0xFFFF || typa == 0 {
+        let _ = writeln!(
+            serial,
+            "M16: acpi s5 skipped (no PM1a_CNT/SLP_TYPa from FADT/DSDT)"
+        );
+        return;
+    }
+    let _ = writeln!(
+        serial,
+        "M16: acpi s5 off pm1a_cnt={:#06x} typa={} pm1b_cnt={:#06x} typb={}",
+        pm1a, typa, pm1b, typb
+    );
+    unsafe {
+        outw(pm1a as u16, s5_pm1_cnt_value(typa as u8));
+        if pm1b != 0 && pm1b <= 0xFFFF && typb != 0 {
+            outw(pm1b as u16, s5_pm1_cnt_value(typb as u8));
+        }
+    }
+    // QEMU powers off immediately; give real hardware a moment
+    // before the debug-exit fallback in the caller.
+    sleep_ticks_ms(100);
+}
+
 /// M15 audio bring-up: PC-speaker boot jingle, then AC'97 DMA
 /// playback of generated sine buffers.
 fn audio_phase(serial: &mut SerialPort) -> bool {
@@ -6208,7 +6595,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.15.0 kernel",
+        "SuperOS 0.16.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -6340,7 +6727,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.15.0 (M15 Audio and Multimedia)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.16.0 (M16 Power Management)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
