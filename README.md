@@ -5,7 +5,7 @@ from scratch: `no_std` Rust kernel, UEFI-first boot, and an original desktop
 environment developed milestone by milestone (M01 → M22). SuperOS does not
 use the Linux kernel.
 
-> **Status: M16 (Power Management and Hardware Support) — complete.**
+> **Status: M17 (Installer and Recovery) — complete.**
 > The kernel boots as a UEFI application, logs over serial, parses the
 > firmware memory map, draws to the GOP framebuffer, then installs its
 > own GDT/IDT, remaps the PIC with a 100 Hz PIT timer, and enables its
@@ -15,9 +15,9 @@ use the Linux kernel.
 > A preemptive scheduler (M04) runs kernel workers plus a ring-3
 > user task that enters via `SYSCALL` and exchanges IPC messages
 > with the bootstrap task (M05), and a kernel heap carved from
-> UEFI conventional memory serves as the global allocator (M06), a device registry + PS/2 keyboard driver sit on IOAPIC IRQ routing (M07), an ATA PIO driver mounts the boot disk's FAT32 ESP through a VFS (M08), ring-3 processes run in per-task page tables with fault containment and validated syscall pointers (M09), and a PCI/e1000 driver carries a small ARP/IPv4/ICMP/DHCP/UDP/TCP stack proven against a host echo server (M10), a GOP graphics engine renders 2D primitives and bitmap/PSF2 text from a back buffer (M11), a window manager/compositor paints a three-window desktop with focus, z-order, damage tracking and a PS/2 mouse cursor (M12), and the original SuperOS desktop shell adds icons, a taskbar with clock, a start menu, and per-app window contents — boot log, live ESP file listing, system info — all routed through one click handler (M13), and the M14 system applications make those windows work: a Terminal that executes commands (`help`, `ls`, `ip`, …) from real keyboard events, a Files app that navigates the ESP with live VFS listings and file views, an About page composed from system info, plus window dragging, working close buttons, and live PS/2 mouse/keyboard interrupt input (M14), and an audio subsystem that plays a PIT-channel-2 PC speaker boot jingle and streams generated stereo sine buffers through an AC'97 codec via bus-master DMA to completion (M15), plus ACPI power management that discovers RSDP/XSDT/FADT firmware tables (captured pre-ExitBootServices), parses the DSDT _S5 sleep types, probes the HPET, inventories PCI hardware, and powers the machine off with a real S5 soft-off at the end of boot (M16).
+> UEFI conventional memory serves as the global allocator (M06), a device registry + PS/2 keyboard driver sit on IOAPIC IRQ routing (M07), an ATA PIO driver mounts the boot disk's FAT32 ESP through a VFS (M08), ring-3 processes run in per-task page tables with fault containment and validated syscall pointers (M09), and a PCI/e1000 driver carries a small ARP/IPv4/ICMP/DHCP/UDP/TCP stack proven against a host echo server (M10), a GOP graphics engine renders 2D primitives and bitmap/PSF2 text from a back buffer (M11), a window manager/compositor paints a three-window desktop with focus, z-order, damage tracking and a PS/2 mouse cursor (M12), and the original SuperOS desktop shell adds icons, a taskbar with clock, a start menu, and per-app window contents — boot log, live ESP file listing, system info — all routed through one click handler (M13), and the M14 system applications make those windows work: a Terminal that executes commands (`help`, `ls`, `ip`, …) from real keyboard events, a Files app that navigates the ESP with live VFS listings and file views, an About page composed from system info, plus window dragging, working close buttons, and live PS/2 mouse/keyboard interrupt input (M14), and an audio subsystem that plays a PIT-channel-2 PC speaker boot jingle and streams generated stereo sine buffers through an AC'97 codec via bus-master DMA to completion (M15), plus ACPI power management that discovers RSDP/XSDT/FADT firmware tables (captured pre-ExitBootServices), parses the DSDT _S5 sleep types, probes the HPET, inventories PCI hardware, and powers the machine off with a real S5 soft-off at the end of boot (M16), and an installer that writes a fresh GPT + FAT32 ESP onto a second disk — streaming the bootloader and ESP payload across — repairs a lost primary GPT from its backup, and is proven end-to-end by byte-verifying the written image host-side and booting the installed disk (M17).
 > The serial marker `SUPEROS_BOOT_OK`
-> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M16.md`](docs/milestones/M16.md).
+> and emulator exit code 33 prove the full sequence. See [`docs/milestones/M17.md`](docs/milestones/M17.md).
 
 ## Architecture (current and planned)
 
@@ -25,6 +25,7 @@ use the Linux kernel.
 SuperOS Desktop Experience      (shell + applications: M13-M14 complete)
 Audio + Multimedia (PC speaker + AC97 DMA: M15 complete)
 Power Management + Hardware Inventory (ACPI RSDP/FADT/_S5, HPET, S5 off: M16 complete)
+Installer + Recovery (GPT/FAT32 writer, ATA PIO writes, backup-GPT repair: M17 complete)
   Desktop shell | compositor/window manager | applications
 System Services                 (planned: M15-M16)
   Audio | network | storage | input | device management
