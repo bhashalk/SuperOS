@@ -468,15 +468,16 @@ unsafe fn reload_data_segments() {
 /// The caller must have already loaded a GDT containing `selector`.
 #[inline(never)] // single emission for the numeric label below
 unsafe fn reload_code_segment(selector: u16) {
-    // The selector is pushed as a 16-bit value (push cx): a far return
-    // pops a 16-bit CS plus a 64-bit RIP, so this keeps RSP balanced.
+    // REX.W far return (retfq): pops a 64-bit RIP and a 64-bit CS, so
+    // both pushed values are full registers. (Plain retf #GPs in QEMU;
+    // see M02 CI runs 52698685574 / 52698881004.)
     asm!(
-        "push cx",
+        "push {sel}",
         "lea rax, [rip + 2f]",
         "push rax",
-        "retf",
+        "retfq",
         "2:",
-        in("cx") selector,
+        sel = in(reg) selector as u64,
         lateout("rax") _,
     );
     let mut serial = SerialPort;
@@ -493,7 +494,15 @@ fn load_gdt(serial: &mut SerialPort) {
     let _ = writeln!(serial, "M02: lgdt done, reloading data segments");
     // SAFETY: the needed selector was just installed by lgdt above.
     unsafe { reload_data_segments() };
-    let _ = writeln!(serial, "M02: reloading code segment (retf)");
+    let current_cs: u16;
+    unsafe {
+        asm!("mov ax, cs", out("ax") current_cs, options(nomem, nostack, preserves_flags));
+    }
+    let _ = writeln!(
+        serial,
+        "M02: reloading code segment (retfq): current cs {:#x} -> {:#x}",
+        current_cs, KERNEL_CODE_SELECTOR
+    );
     // SAFETY: same as above, for the kernel code selector.
     unsafe { reload_code_segment(KERNEL_CODE_SELECTOR) };
     let _ = writeln!(serial, "M02: GDT active");
