@@ -61,7 +61,9 @@ timeout --signal=KILL 30 qemu-system-x86_64 \
   -smp 4 \
   -m 256M \
   -netdev user,id=net0 \
-  -device e1000,netdev=net0,mac=52:54:00:12:34:56
+  -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+  -audio none \
+  -device AC97
 rc=$?
 echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
 
@@ -85,8 +87,15 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
               # commands, Files navigation, pointer drag, live
               # input) must verify.
               if grep -q "M14: applications verified ok=true" "$LOG"; then
-                echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13/M14 verifications found in serial log"
-                exit 0
+                # M15+ gate: audio (PC speaker jingle + AC97
+                # codec/DMA playback) must verify.
+                if grep -q "M15: audio verified ok=true" "$LOG"; then
+                  echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10/M11/M12/M13/M14/M15 verifications found in serial log"
+                  exit 0
+                fi
+                echo "BOOT TEST FAIL: M08-M14 verified but M15 audio verification missing" >&2
+                cat "$LOG" >&2
+                exit 1
               fi
               echo "BOOT TEST FAIL: M08-M13 verified but M14 applications verification missing" >&2
               cat "$LOG" >&2

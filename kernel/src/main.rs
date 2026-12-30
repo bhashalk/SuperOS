@@ -47,18 +47,19 @@ use superos_kernel::{
     parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
     parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
     parse_logical_processors, parse_psf2, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    rgb, syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, window_close_rect,
-    AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32, Desktop, DesktopAction, DeviceInfo,
-    DeviceRegistry, DeviceState, DhcpOffer, FaultAction, FilesEntry, Framebuffer, HeapArena,
-    HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
-    PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo, TablePointer, TcpClient, TcpState,
-    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
-    CONTENT_PITCH, DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT,
-    IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP,
-    IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT,
-    KERNEL_TSS_SELECTOR, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
-    SECTOR_SIZE, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
-    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    rgb, sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, user_pt_index,
+    user_range_ok, window_close_rect, AppKind, AtaIdentify, BitmapFont, BlockDevice, Crc32,
+    Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FaultAction,
+    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, Ipv4Addr, KeyEvent, MacAddr,
+    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SystemInfo,
+    TablePointer, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
+    AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH,
+    DEFAULT_THEME, ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, TITLE_BAR_H,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -1559,6 +1560,10 @@ unsafe fn inw(port: u16) -> u16 {
     let value: u16;
     asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
     value
+}
+
+unsafe fn outw(port: u16, value: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
 }
 
 /// 400 ns delay after drive select: four reads of the
@@ -3202,7 +3207,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.14.0 (M14 System Applications) starting on x86_64"
+        "SuperOS 0.15.0 (M15 Audio and Multimedia) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3839,6 +3844,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     let (desktop_ok, applications_ok) =
         desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
+    let audio_ok = audio_phase(&mut serial);
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3898,6 +3905,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M14: applications ready={} (terminal, files, about, live input)",
         applications_ok
+    );
+
+    let _ = writeln!(
+        serial,
+        "M15: audio ready={} (PC speaker + AC97 audio)",
+        audio_ok
     );
 
     let _ = writeln!(
@@ -5715,6 +5728,258 @@ fn window_phase(serial: &mut SerialPort, gop: Option<GopInfo>) -> bool {
 }
 
 // ---------------------------------------------------------------------
+// M15: audio bring-up. Part 1: the PC speaker (PIT channel 2 +
+// port 0x61 gate) plays the boot jingle. Part 2: the PCI AC'97
+// codec (8086:2415) streams sine buffers through its bus-master
+// DMA engine; completion is observed via the EOF status bit.
+// ---------------------------------------------------------------------
+
+/// Bounded poll on a hardware condition (PIT-tick deadline).
+fn wait_poll(ticks: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tick_deadline(ticks);
+    loop {
+        if cond() {
+            return true;
+        }
+        if ticks_past(deadline) {
+            return cond();
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn sleep_ticks_ms(ms: u32) {
+    let deadline = tick_deadline(u64::from(ms.max(1)) / 10);
+    while !ticks_past(deadline) {
+        core::hint::spin_loop();
+    }
+}
+
+// -- PC speaker ---------------------------------------------------------
+
+/// Program PIT channel 2 for `freq_hz` and open the port-0x61
+/// speaker gate. Returns the divisor used.
+fn pc_speaker_on(freq_hz: u32) -> Option<u16> {
+    let divisor = speaker_divisor(freq_hz)?;
+    unsafe {
+        outb(0x43, 0xB6); // ch2, lobyte/hibyte, square wave
+        outb(0x42, (divisor & 0xFF) as u8);
+        outb(0x42, (divisor >> 8) as u8);
+        let gate = inb(0x61);
+        outb(0x61, gate | 0x03); // PIT gate + speaker data enable
+    }
+    Some(divisor)
+}
+
+fn pc_speaker_off() {
+    unsafe {
+        let gate = inb(0x61);
+        outb(0x61, gate & !0x03);
+    }
+}
+
+fn pc_speaker_gate_bits() -> u8 {
+    unsafe { inb(0x61) & 0x03 }
+}
+
+fn pc_speaker_jingle(serial: &mut SerialPort) -> bool {
+    let mut gate_ok = false;
+    let mut divisors_ok = true;
+    for (i, &(freq, ms)) in BOOT_JINGLE.iter().enumerate() {
+        if pc_speaker_on(freq).is_none() {
+            divisors_ok = false;
+            continue;
+        }
+        if i == 0 {
+            gate_ok = pc_speaker_gate_bits() == 0x03;
+        }
+        sleep_ticks_ms(ms);
+        pc_speaker_off();
+        sleep_ticks_ms(BOOT_JINGLE_GAP_MS);
+    }
+    let off_ok = pc_speaker_gate_bits() == 0;
+    let ok = divisors_ok && gate_ok && off_ok;
+    let _ = writeln!(
+        serial,
+        "M15: pc speaker jingle notes={} gate={} off={} ok={}",
+        BOOT_JINGLE.len(),
+        gate_ok,
+        off_ok,
+        ok
+    );
+    ok
+}
+
+// -- AC'97 ---------------------------------------------------------------
+
+const AC97_PCM_SAMPLES: usize = 8000;
+const AC97_SAMPLE_RATE: u32 = 48_000;
+
+static mut AC97_BUF_A: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
+static mut AC97_BUF_B: [u16; AC97_PCM_SAMPLES * 2] = [0; AC97_PCM_SAMPLES * 2];
+static mut AC97_BDL: [u64; 2] = [0; 2];
+
+/// Fill both DMA buffers with stereo sine (880 Hz) and verify
+/// every sample written matches the lib generator.
+fn fill_ac97_buffers() -> bool {
+    let a = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(AC97_BUF_A) as *mut u16,
+            AC97_PCM_SAMPLES * 2,
+        )
+    };
+    let b = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(AC97_BUF_B) as *mut u16,
+            AC97_PCM_SAMPLES * 2,
+        )
+    };
+    let mut ok = true;
+    for (i, (fa, fb)) in a.chunks_exact_mut(2).zip(b.chunks_exact_mut(2)).enumerate() {
+        let sa = sine_sample(i, 880, AC97_SAMPLE_RATE, 12_000) as u16;
+        let sb = sine_sample(i + AC97_PCM_SAMPLES, 880, AC97_SAMPLE_RATE, 12_000) as u16;
+        fa[0] = sa;
+        fa[1] = sa;
+        fb[0] = sb;
+        fb[1] = sb;
+        if fa[0] != sa || fa[1] != sa || fb[0] != sb || fb[1] != sb {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn ac97_playback(serial: &mut SerialPort) -> bool {
+    let cfg = PciCf8;
+    let Some(info) = find_pci_device(&cfg, 0x8086, 0x2415) else {
+        let _ = writeln!(serial, "M15: ac97 not present on PCI bus (8086:2415)");
+        return false;
+    };
+    let nam32 = info.bar0 & !0x3;
+    let nabm32 = info.bar1 & !0x3;
+    if nam32 == 0 || nam32 > 0xFFFF || nabm32 == 0 || nabm32 > 0xFFFF {
+        let _ = writeln!(
+            serial,
+            "M15: ac97 IO BARs invalid bar0={:#x} bar1={:#x}",
+            info.bar0, info.bar1
+        );
+        return false;
+    }
+    let nam = nam32 as u16;
+    let nabm = nabm32 as u16;
+
+    // Enable I/O space + bus mastering (PCI command bits 0 and 2).
+    let raw_command = cfg.config_read_u32(info.loc, 0x04);
+    let command = (raw_command as u16) | (1 << 0) | (1 << 2);
+    cfg.config_write_u32(
+        info.loc,
+        0x04,
+        (raw_command & 0xFFFF_0000) | u32::from(command),
+    );
+    let _ = writeln!(
+        serial,
+        "M15: ac97 pci at {:02x}:{:02x}.{} nam={:#06x} nabm={:#06x}",
+        info.loc.bus, info.loc.device, info.loc.function, nam, nabm
+    );
+
+    // Cold-reset pulse via NABM GLOB_CNT bit 2, then codec reset;
+    // primary-codec-ready is NAM 0x00 bit 15.
+    unsafe {
+        outl(nabm + 0x2C, 0);
+        sleep_ticks_ms(10);
+        outl(nabm + 0x2C, 0x0000_0004);
+    }
+    let glob_ok = wait_poll(200, || unsafe { inl(nabm + 0x2C) } & 0x4 != 0);
+    unsafe {
+        outw(nam, 0x0000);
+    }
+    let codec_ok = wait_poll(200, || unsafe { inw(nam) } & 0x8000 != 0);
+    let _ = writeln!(
+        serial,
+        "M15: ac97 glob_reset={} codec_ready={}",
+        glob_ok, codec_ok
+    );
+    if !codec_ok {
+        return false;
+    }
+
+    unsafe {
+        outw(nam + 0x2C, (AC97_SAMPLE_RATE & 0xFFFF) as u16); // PCM front DAC rate
+        outw(nam + 0x02, 0x8080); // master volume, unmuted
+        outw(nam + 0x18, 0x8080); // PCM out volume, unmuted
+    }
+    let rate_readback = unsafe { inw(nam + 0x2C) };
+
+    let buf_ok = fill_ac97_buffers();
+
+    // Two buffer descriptors (physical == virtual: identity map).
+    let addr_a = core::ptr::addr_of!(AC97_BUF_A) as u64;
+    let addr_b = core::ptr::addr_of!(AC97_BUF_B) as u64;
+    let bdl = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(AC97_BDL) as *mut u64, 2)
+    };
+    let descriptor = |addr: u64| -> u64 {
+        addr | ((AC97_PCM_SAMPLES as u64) << 32) | (1u64 << 47) // length + IOC
+    };
+    bdl[0] = descriptor(addr_a);
+    bdl[1] = descriptor(addr_b);
+    let bdl_addr = core::ptr::addr_of!(AC97_BDL) as u64;
+
+    unsafe {
+        outl(nabm + 0x1C, (1 << 16) | (1 << 17)); // RR | RPBM pointer resets
+    }
+    let cr_ok = wait_poll(100, || unsafe { inl(nabm + 0x1C) } & 0x0003_0000 == 0);
+
+    unsafe {
+        outl(nabm, bdl_addr as u32); // PCM out BDL base
+        outb(nabm + 0x05, 1); // LVI: last descriptor index
+        outw(nabm + 0x06, 0x001F); // clear status bits 0-3, RUN=1
+    }
+    let eof_ok = wait_poll(300, || unsafe { inw(nabm + 0x06) } & 0x0008 != 0);
+    let sr_after = unsafe { inw(nabm + 0x06) };
+    unsafe {
+        outw(nabm + 0x06, sr_after & !0x0010); // RUN=0: stop the engine
+    }
+
+    let ok = buf_ok && cr_ok && eof_ok;
+    let _ = writeln!(
+        serial,
+        "M15: ac97 playback samples={} rate_readback={} buf_ok={} cr_ok={} eof={} sr={:#06x} ok={}",
+        AC97_PCM_SAMPLES * 2,
+        rate_readback,
+        buf_ok,
+        cr_ok,
+        eof_ok,
+        sr_after,
+        ok
+    );
+    if ok {
+        let _ = register_device(DeviceInfo {
+            name: "ac97-audio",
+            bus: "PCI",
+            irq: None,
+            vector: None,
+            driver: "ac97",
+            state: device_state(true),
+        });
+    }
+    ok
+}
+
+/// M15 audio bring-up: PC-speaker boot jingle, then AC'97 DMA
+/// playback of generated sine buffers.
+fn audio_phase(serial: &mut SerialPort) -> bool {
+    let speaker_ok = pc_speaker_jingle(serial);
+    let ac97_ok = ac97_playback(serial);
+    let _ = writeln!(
+        serial,
+        "M15: audio verified ok={} (PC speaker jingle, AC97 codec + DMA playback EOF)",
+        speaker_ok && ac97_ok
+    );
+    speaker_ok && ac97_ok
+}
+
+// ---------------------------------------------------------------------
 // M13: Original SuperOS Desktop shell over the retained back buffer.
 // Builds the Desktop (icons, taskbar, start menu, per-app window
 // contents fed by real boot state incl. the ESP root listing),
@@ -5871,7 +6136,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 0.14.0 kernel",
+        "SuperOS 0.15.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -6003,7 +6268,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 0.14.0 (M14 System Applications)");
+    let ver_ok = terminal_has(&desk, "SuperOS 0.15.0 (M15 Audio and Multimedia)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");

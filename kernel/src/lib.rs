@@ -4410,6 +4410,50 @@ fn line_str(line: &[u8; CONTENT_LINE_MAX]) -> &str {
     core::str::from_utf8(&line[..end]).unwrap_or("")
 }
 
+// ---------------------------------------------------------------------
+// M15: audio math — PC-speaker PIT divisors, a sine table/sample
+// generator for PCM buffers, and the boot jingle.
+// ---------------------------------------------------------------------
+
+/// PIT channel input clock (Hz); channel 2 drives the PC speaker.
+pub const PIT_INPUT_HZ: u32 = 1_193_182;
+
+/// PIT divisor for `freq_hz`: `round(input / freq)` clamped to
+/// the 16-bit hardware range [2, 65535]; `None` for 0 Hz.
+pub fn speaker_divisor(freq_hz: u32) -> Option<u16> {
+    if freq_hz == 0 {
+        return None;
+    }
+    let d = (PIT_INPUT_HZ + freq_hz / 2) / freq_hz;
+    Some(d.clamp(2, 65_535) as u16)
+}
+
+/// One full sine period in 64 steps, scaled to i16 full scale.
+pub const SINE_TABLE: [i16; 64] = [
+    0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356,
+    32137, 32609, 32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329, 23170, 20787, 18204,
+    15446, 12539, 9512, 6393, 3212, 0, -3212, -6393, -9512, -12539, -15446, -18204, -20787, -23170,
+    -25329, -27245, -28898, -30273, -31356, -32137, -32609, -32767, -32609, -32137, -31356, -30273,
+    -28898, -27245, -25329, -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212,
+];
+
+/// Sine sample `index` for `freq_hz` at `sample_rate`, scaled to
+/// `amplitude` (integer math; 0 for a zero rate/frequency).
+pub fn sine_sample(index: usize, freq_hz: u32, sample_rate: u32, amplitude: i16) -> i16 {
+    if sample_rate == 0 || freq_hz == 0 {
+        return 0;
+    }
+    let phase = (index as u64 * u64::from(freq_hz) * 64 / u64::from(sample_rate)) % 64;
+    let v = i32::from(SINE_TABLE[phase as usize]);
+    (v * i32::from(amplitude) / 32767) as i16
+}
+
+/// Boot jingle: (frequency Hz, duration ms) note pairs (C5 E5 G5 C6).
+pub const BOOT_JINGLE: [(u32, u32); 4] = [(523, 140), (659, 140), (784, 140), (1047, 280)];
+
+/// Silence inserted between jingle notes (ms).
+pub const BOOT_JINGLE_GAP_MS: u32 = 40;
+
 /// Vertical pitch between window content lines (px).
 pub const CONTENT_PITCH: i32 = 24;
 /// Terminal prompt prefix drawn before the input line.
@@ -4886,7 +4930,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 0.14.0");
+        line_put(&mut line, &mut pos, "SuperOS 0.15.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -4945,7 +4989,7 @@ impl Desktop {
 
         line = [0; CONTENT_LINE_MAX];
         pos = 0;
-        line_put(&mut line, &mut pos, "M14 System Applications");
+        line_put(&mut line, &mut pos, "M15 Audio and Multimedia");
         self.about_push(&line);
     }
 
@@ -5116,7 +5160,7 @@ impl Desktop {
                 }
             }
         } else if cmd == b"ver" {
-            self.term_push_line("SuperOS 0.14.0 (M14 System Applications)");
+            self.term_push_line("SuperOS 0.15.0 (M15 Audio and Multimedia)");
         } else if cmd == b"uptime" {
             let mut hm = [0u8; 8];
             format_hms(self.clock_secs, &mut hm);
@@ -8206,7 +8250,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 0.14.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 0.15.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -8223,7 +8267,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.14.0 (M14 System Applications)"));
+        assert!(term_has(&desk, "SuperOS 0.15.0 (M15 Audio and Multimedia)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -8249,7 +8293,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.14.0"));
+        assert!(term_has(&desk, "SuperOS 0.15.0"));
     }
 
     #[test]
@@ -8266,7 +8310,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 0.14.0"));
+        assert!(term_has(&desk, "SuperOS 0.15.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -8295,7 +8339,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 0.14.0"));
+        assert!(term_has(&desk, "SuperOS 0.15.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -8371,7 +8415,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 0.14.0");
+        assert_eq!(about_line(0), "SuperOS 0.15.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -8426,5 +8470,46 @@ mod tests {
         assert_eq!(entry.len, 24);
         assert_eq!(entry.name_str().len(), 24);
         assert_eq!(entry.size, 9);
+    }
+
+    #[test]
+    fn speaker_divisor_math() {
+        assert_eq!(speaker_divisor(0), None);
+        assert_eq!(speaker_divisor(440), Some(2712));
+        assert_eq!(speaker_divisor(100_000), Some(12));
+        assert_eq!(speaker_divisor(10), Some(65_535)); // clamped high
+        assert_eq!(speaker_divisor(1_000_000), Some(2)); // clamped low
+                                                         // Every jingle note has a usable divisor.
+        for &(freq, _ms) in BOOT_JINGLE.iter() {
+            assert!(speaker_divisor(freq).is_some());
+        }
+    }
+
+    #[test]
+    fn sine_table_and_sample() {
+        assert_eq!(SINE_TABLE[0], 0);
+        assert_eq!(SINE_TABLE[16], 32767);
+        assert_eq!(SINE_TABLE[32], 0);
+        assert_eq!(SINE_TABLE[48], -32767);
+        // 750 Hz at 48 kHz steps exactly one table entry per sample.
+        assert_eq!(sine_sample(16, 750, 48_000, 32767), 32767);
+        assert_eq!(sine_sample(48, 750, 48_000, 32767), -32767);
+        assert_eq!(sine_sample(0, 440, 48_000, 12000), 0);
+        assert_eq!(sine_sample(10, 0, 48_000, 12000), 0);
+        assert_eq!(sine_sample(10, 440, 0, 12000), 0);
+        // Amplitude scaling follows the table exactly.
+        assert_eq!(sine_sample(16, 750, 48_000, 12000), 12000);
+        // Output stays within ±amplitude for arbitrary phase.
+        for i in 0..2000usize {
+            let s = sine_sample(i, 880, 48_000, 12000);
+            assert!(s.abs() <= 12000, "sample {i} = {s}");
+        }
+    }
+
+    #[test]
+    fn boot_jingle_is_short_and_positive() {
+        let total: u32 = BOOT_JINGLE.iter().map(|&(_, ms)| ms).sum();
+        assert!(total > 0 && total <= 1000);
+        assert!(BOOT_JINGLE.iter().all(|&(f, ms)| f > 0 && ms > 0));
     }
 }
