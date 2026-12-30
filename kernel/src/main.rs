@@ -1302,8 +1302,9 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         apic.write(LAPIC_ESR, 0);
         let _ = apic.read(LAPIC_ESR);
         apic.write(LAPIC_SVR, 0x100 | 255);
-        apic.write(LAPIC_LINT0, 0x1_0000);
-        apic.write(LAPIC_LINT1, 0x1_0000);
+        // LINT0 stays as firmware left it: the legacy PIC reaches the
+        // BSP as ExtINT through LINT0, and the IRQ0 self-test depends
+        // on that path. APs mask their own LINTs in ap_entry.
         apic.write(LAPIC_LVT_ERROR, 0x1_0000);
         let _ = writeln!(
             serial,
