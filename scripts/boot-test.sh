@@ -59,7 +59,9 @@ timeout --signal=KILL 30 qemu-system-x86_64 \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -d int,cpu_reset -D "$QLOG" \
   -smp 4 \
-  -m 256M
+  -m 256M \
+  -netdev user,id=net0 \
+  -device e1000,netdev=net0,mac=52:54:00:12:34:56
 rc=$?
 echo "qemu exited with code $rc (33 = isa-debug-exit 0x10, 124 = timeout)"
 
@@ -69,8 +71,15 @@ if grep -q "SUPEROS_BOOT_OK" "$LOG"; then
   if grep -q "M08: storage+vfs verified ok=true" "$LOG"; then
     # M09+ gate: per-process isolation must verify too.
     if grep -q "M09: isolation verified ok=true" "$LOG"; then
-      echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09 verifications found in serial log"
-      exit 0
+      # M10+ gate: the networking stack (DHCP/static IPv4, ARP,
+      # ICMP, TCP echo round-trip over the e1000) must verify.
+      if grep -q "M10: networking verified ok=true" "$LOG"; then
+        echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08/M09/M10 verifications found in serial log"
+        exit 0
+      fi
+      echo "BOOT TEST FAIL: M08/M09 verified but M10 networking verification missing" >&2
+      cat "$LOG" >&2
+      exit 1
     fi
     echo "BOOT TEST FAIL: M08 verified but M09 isolation verification missing" >&2
     cat "$LOG" >&2

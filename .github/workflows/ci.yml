@@ -46,11 +46,56 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf
 
+      - name: Start TCP echo server (host side of guest TCP test)
+        run: |
+          cat > /tmp/superos_echo.py <<'PY'
+          import socket
+          import threading
+          srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(("127.0.0.1", 10007))
+          srv.listen(5)
+          open("/tmp/superos_echo_ready", "w").write("ready")
+          print("echo server listening on 127.0.0.1:10007", flush=True)
+          def handle(conn, addr):
+              total = 0
+              try:
+                  while True:
+                      data = conn.recv(4096)
+                      if not data:
+                          break
+                      total += len(data)
+                      conn.sendall(data)
+              except OSError as exc:
+                  print(f"echo conn {addr} ended: {exc}", flush=True)
+              print(f"echo connection {addr}: {total} bytes echoed", flush=True)
+              conn.close()
+          while True:
+              conn, addr = srv.accept()
+              threading.Thread(target=handle, args=(conn, addr), daemon=True).start()
+          PY
+          rm -f /tmp/superos_echo_ready
+          nohup python3 /tmp/superos_echo.py > /tmp/superos_echo_stdout.log 2>&1 &
+          for i in $(seq 1 50); do
+            if [ -f /tmp/superos_echo_ready ]; then
+              echo "echo server ready"
+              break
+            fi
+            sleep 0.2
+          done
+          test -f /tmp/superos_echo_ready
+
       - name: Boot test (QEMU/OVMF, serial log)
         run: |
           ./scripts/boot-test.sh artifacts/super-os-uefi.img boot.log
           echo "--- serial log ---"
           cat boot.log
+
+      - name: Echo server log
+        if: always()
+        run: |
+          echo "--- echo server stdout ---"
+          cat /tmp/superos_echo_stdout.log || true
 
       - name: Checksums
         run: |

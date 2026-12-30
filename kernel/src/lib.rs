@@ -2168,6 +2168,1063 @@ pub fn fault_was_write(error_code: u64) -> bool {
     error_code & (1 << 1) != 0
 }
 
+// ---------------------------------------------------------------------
+// Networking stack (M10) — Ethernet / ARP / IPv4 / ICMP / UDP /
+// DHCP packet formats, the IPv4 checksum, a minimal TCP client
+// state machine, and pure PCI enumeration helpers. All of it is
+// host-testable against crafted frames; kernel/src/main.rs owns
+// the e1000 NIC driver and the boot-time wire exchanges.
+// ---------------------------------------------------------------------
+
+/// 48-bit Ethernet address.
+pub type MacAddr = [u8; 6];
+/// IPv4 address in network order.
+pub type Ipv4Addr = [u8; 4];
+
+/// EtherType: IPv4.
+pub const ETHERTYPE_IPV4: u16 = 0x0800;
+/// EtherType: ARP.
+pub const ETHERTYPE_ARP: u16 = 0x0806;
+
+/// IP protocol numbers used by the stack.
+pub const IP_PROTO_ICMP: u8 = 1;
+pub const IP_PROTO_TCP: u8 = 6;
+pub const IP_PROTO_UDP: u8 = 17;
+
+/// Failure modes for packet builders/parsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetError {
+    /// Buffer too short for the structure being decoded.
+    Truncated,
+    /// Version/type fields do not match the expected protocol.
+    BadVersion,
+    /// Header or payload checksum mismatch.
+    BadChecksum,
+    /// A length field disagrees with the buffer/caller limits.
+    BadLength,
+    /// Well-formed but unsupported here (e.g. fragmentation).
+    Unsupported,
+    /// Caller supplied an impossible argument (oversize output).
+    InvalidArgument,
+}
+
+impl NetError {
+    /// Stable lowercase name for boot logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetError::Truncated => "truncated",
+            NetError::BadChecksum => "bad-checksum",
+            NetError::BadLength => "bad-length",
+            NetError::BadVersion => "bad-version",
+            NetError::Unsupported => "unsupported",
+            NetError::InvalidArgument => "invalid-argument",
+        }
+    }
+}
+
+fn get_u16be(buf: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([buf[off], buf[off + 1]])
+}
+
+fn get_u32be(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn put_u16be(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+}
+
+fn put_u32be(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// accumulate a one's-complement sum over 16-bit big-endian words.
+fn checksum_sum(mut sum: u32, data: &[u8]) -> u32 {
+    let mut chunks = data.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let [last] = chunks.remainder() {
+        sum += u32::from(*last) << 8;
+    }
+    sum
+}
+
+fn checksum_finish(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// RFC 1071 internet checksum of `data` (odd tail byte padded).
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    checksum_finish(checksum_sum(0, data))
+}
+
+/// Checksum including a pseudo-header prefix (UDP/TCP): the
+/// `pseudo` bytes are conceptually prepended without copying.
+fn transport_checksum(pseudo: &[u8], data: &[u8]) -> u16 {
+    checksum_finish(checksum_sum(checksum_sum(0, pseudo), data))
+}
+
+fn ip_pseudo_header(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, len: u16) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[0..4].copy_from_slice(&src);
+    p[4..8].copy_from_slice(&dst);
+    p[8] = 0;
+    p[9] = protocol;
+    put_u16be(&mut p, 10, len);
+    p
+}
+
+/// Parsed Ethernet header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EthernetHeader {
+    pub dst: MacAddr,
+    pub src: MacAddr,
+    pub ethertype: u16,
+}
+
+/// Decode an Ethernet header; payload is everything after it
+/// (wire padding included — upper layers use their own length
+/// fields to trim).
+pub fn parse_ethernet(frame: &[u8]) -> Result<(EthernetHeader, &[u8]), NetError> {
+    if frame.len() < 14 {
+        return Err(NetError::Truncated);
+    }
+    let mut dst = [0u8; 6];
+    dst.copy_from_slice(&frame[0..6]);
+    let mut src = [0u8; 6];
+    src.copy_from_slice(&frame[6..12]);
+    Ok((
+        EthernetHeader {
+            dst,
+            src,
+            ethertype: get_u16be(frame, 12),
+        },
+        &frame[14..],
+    ))
+}
+
+/// Encode header + payload into `out`, zero-padding the payload
+/// to the 46-byte Ethernet minimum. Returns the frame length
+/// (without FCS — the NIC appends it).
+pub fn encode_ethernet(
+    dst: MacAddr,
+    src: MacAddr,
+    ethertype: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let wire_payload = core::cmp::max(payload.len(), 46);
+    let total = 14 + wire_payload;
+    if out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    out[0..6].copy_from_slice(&dst);
+    out[6..12].copy_from_slice(&src);
+    put_u16be(out, 12, ethertype);
+    out[14..14 + payload.len()].copy_from_slice(payload);
+    for byte in &mut out[14 + payload.len()..total] {
+        *byte = 0;
+    }
+    Ok(total)
+}
+
+/// Parsed ARP packet (Ethernet/IPv4 form only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpPacket {
+    pub is_reply: bool,
+    pub sender_mac: MacAddr,
+    pub sender_ip: Ipv4Addr,
+    pub target_mac: MacAddr,
+    pub target_ip: Ipv4Addr,
+}
+
+/// Encode a 28-byte ARP request/reply.
+pub fn encode_arp(
+    is_reply: bool,
+    sender_mac: MacAddr,
+    sender_ip: Ipv4Addr,
+    target_mac: MacAddr,
+    target_ip: Ipv4Addr,
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    if out.len() < 28 {
+        return Err(NetError::InvalidArgument);
+    }
+    put_u16be(out, 0, 1); // hardware type: Ethernet
+    put_u16be(out, 2, ETHERTYPE_IPV4);
+    out[4] = 6;
+    out[5] = 4;
+    put_u16be(out, 6, if is_reply { 2 } else { 1 });
+    out[8..14].copy_from_slice(&sender_mac);
+    out[14..18].copy_from_slice(&sender_ip);
+    out[18..24].copy_from_slice(&target_mac);
+    out[24..28].copy_from_slice(&target_ip);
+    Ok(28)
+}
+
+/// Decode and validate an Ethernet/IPv4 ARP packet.
+pub fn parse_arp(bytes: &[u8]) -> Result<ArpPacket, NetError> {
+    if bytes.len() < 28 {
+        return Err(NetError::Truncated);
+    }
+    if get_u16be(bytes, 0) != 1
+        || get_u16be(bytes, 2) != ETHERTYPE_IPV4
+        || bytes[4] != 6
+        || bytes[5] != 4
+    {
+        return Err(NetError::BadVersion);
+    }
+    let oper = get_u16be(bytes, 6);
+    if oper != 1 && oper != 2 {
+        return Err(NetError::Unsupported);
+    }
+    let mut packet = ArpPacket {
+        is_reply: oper == 2,
+        sender_mac: [0; 6],
+        sender_ip: [0; 4],
+        target_mac: [0; 6],
+        target_ip: [0; 4],
+    };
+    packet.sender_mac.copy_from_slice(&bytes[8..14]);
+    packet.sender_ip.copy_from_slice(&bytes[14..18]);
+    packet.target_mac.copy_from_slice(&bytes[18..24]);
+    packet.target_ip.copy_from_slice(&bytes[24..28]);
+    Ok(packet)
+}
+
+/// Parsed IPv4 header fields the stack acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Header {
+    pub header_len: u16,
+    pub total_len: u16,
+    pub identification: u16,
+    /// Flags + fragment offset (DF is bit 14, offset bits 0..13).
+    pub flags_fragment: u16,
+    pub ttl: u8,
+    pub protocol: u8,
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+}
+
+impl Ipv4Header {
+    /// True when this is a fragment (MF set or nonzero offset).
+    /// M10 drops fragments rather than reassembling them.
+    pub fn is_fragment(&self) -> bool {
+        self.flags_fragment & 0x2000 != 0 || self.flags_fragment & 0x1FFF != 0
+    }
+}
+
+/// Encode a 20-byte-header IPv4 packet (DF set) around `payload`.
+pub fn encode_ipv4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    protocol: u8,
+    identification: u16,
+    ttl: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = 20 + payload.len();
+    if total > u16::MAX as usize || out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    out[0] = 0x45; // version 4, IHL 5
+    out[1] = 0; // DSCP/ECN
+    put_u16be(out, 2, total as u16);
+    put_u16be(out, 4, identification);
+    put_u16be(out, 6, 0x4000); // DF, no fragmentation intended
+    out[8] = ttl;
+    out[9] = protocol;
+    out[10..12].copy_from_slice(&[0, 0]);
+    out[12..16].copy_from_slice(&src);
+    out[16..20].copy_from_slice(&dst);
+    let checksum = internet_checksum(&out[0..20]);
+    put_u16be(out, 10, checksum);
+    out[20..total].copy_from_slice(payload);
+    Ok(total)
+}
+
+/// Decode and checksum-validate an IPv4 packet, returning the
+/// header and the payload trimmed to the total-length field.
+pub fn parse_ipv4(bytes: &[u8]) -> Result<(Ipv4Header, &[u8]), NetError> {
+    if bytes.len() < 20 {
+        return Err(NetError::Truncated);
+    }
+    if bytes[0] >> 4 != 4 {
+        return Err(NetError::BadVersion);
+    }
+    let ihl = u16::from(bytes[0] & 0x0F) * 4;
+    if ihl < 20 || (ihl as usize) > bytes.len() {
+        return Err(NetError::BadLength);
+    }
+    let total_len = get_u16be(bytes, 2);
+    if (total_len as usize) < ihl as usize || (total_len as usize) > bytes.len() {
+        return Err(NetError::BadLength);
+    }
+    if internet_checksum(&bytes[0..ihl as usize]) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    let mut src = [0u8; 4];
+    src.copy_from_slice(&bytes[12..16]);
+    let mut dst = [0u8; 4];
+    dst.copy_from_slice(&bytes[16..20]);
+    Ok((
+        Ipv4Header {
+            header_len: ihl,
+            total_len,
+            identification: get_u16be(bytes, 4),
+            flags_fragment: get_u16be(bytes, 6),
+            ttl: bytes[8],
+            protocol: bytes[9],
+            src,
+            dst,
+        },
+        &bytes[ihl as usize..total_len as usize],
+    ))
+}
+
+/// Encode an ICMP echo request (type 8) or reply (type 0).
+pub fn encode_icmp_echo(
+    is_reply: bool,
+    identifier: u16,
+    sequence: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = 8 + payload.len();
+    if out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    out[0] = if is_reply { 0 } else { 8 };
+    out[1] = 0;
+    out[2..4].copy_from_slice(&[0, 0]);
+    put_u16be(out, 4, identifier);
+    put_u16be(out, 6, sequence);
+    out[8..total].copy_from_slice(payload);
+    let checksum = internet_checksum(&out[0..total]);
+    put_u16be(out, 2, checksum);
+    Ok(total)
+}
+
+/// Decode an ICMP echo message; checksum validated.
+pub fn parse_icmp_echo(bytes: &[u8]) -> Result<(bool, u16, u16, &[u8]), NetError> {
+    if bytes.len() < 8 {
+        return Err(NetError::Truncated);
+    }
+    let is_reply = match bytes[0] {
+        0 => true,
+        8 => false,
+        _ => return Err(NetError::Unsupported),
+    };
+    if bytes[1] != 0 || internet_checksum(bytes) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    Ok((
+        is_reply,
+        get_u16be(bytes, 4),
+        get_u16be(bytes, 6),
+        &bytes[8..],
+    ))
+}
+
+/// Encode a UDP datagram with checksum (zero computed maps to
+/// 0xFFFF per RFC 768).
+pub fn encode_udp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = 8 + payload.len();
+    if total > u16::MAX as usize || out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    put_u16be(out, 0, src_port);
+    put_u16be(out, 2, dst_port);
+    put_u16be(out, 4, total as u16);
+    out[6..8].copy_from_slice(&[0, 0]);
+    out[8..total].copy_from_slice(payload);
+    let pseudo = ip_pseudo_header(src_ip, dst_ip, IP_PROTO_UDP, total as u16);
+    let mut checksum = transport_checksum(&pseudo, &out[0..total]);
+    if checksum == 0 {
+        checksum = 0xFFFF;
+    }
+    put_u16be(out, 6, checksum);
+    Ok(total)
+}
+
+/// Decode a UDP datagram. A zero checksum field is accepted
+/// (checksum optional in IPv4); a nonzero one must validate.
+pub fn parse_udp(
+    bytes: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> Result<(u16, u16, &[u8]), NetError> {
+    if bytes.len() < 8 {
+        return Err(NetError::Truncated);
+    }
+    let len = get_u16be(bytes, 4) as usize;
+    if len < 8 || len > bytes.len() {
+        return Err(NetError::BadLength);
+    }
+    let datagram = &bytes[0..len];
+    let wire_checksum = get_u16be(datagram, 6);
+    if wire_checksum != 0 {
+        let pseudo = ip_pseudo_header(src_ip, dst_ip, IP_PROTO_UDP, len as u16);
+        if transport_checksum(&pseudo, datagram) != 0 {
+            return Err(NetError::BadChecksum);
+        }
+    }
+    Ok((
+        get_u16be(datagram, 0),
+        get_u16be(datagram, 2),
+        &datagram[8..],
+    ))
+}
+
+/// Parsed DHCP offer/ack essentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DhcpOffer {
+    pub yiaddr: Ipv4Addr,
+    pub server_ip: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+    pub router: Ipv4Addr,
+    pub lease_secs: u32,
+    /// DHCP message type: 2 = OFFER, 5 = ACK.
+    pub message_type: u8,
+}
+
+const DHCP_MAGIC: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
+
+/// Encode a DHCP REQUEST (after an implicit DISCOVER exchange
+/// the kernel merges: discover is this same builder shape with
+/// message type 1 — see `encode_dhcp`).
+pub fn encode_dhcp_request(out: &mut [u8], xid: u32, mac: MacAddr) -> Result<usize, NetError> {
+    encode_dhcp(out, xid, mac, 3)
+}
+
+/// Encode a DHCP DISCOVER (message type 1) or REQUEST (3).
+pub fn encode_dhcp(
+    out: &mut [u8],
+    xid: u32,
+    mac: MacAddr,
+    message_type: u8,
+) -> Result<usize, NetError> {
+    encode_dhcp_inner(out, xid, mac, message_type, None, None)
+}
+
+/// Encode a DHCP REQUEST naming the offered address (option
+/// 50) and server (option 54), as polite clients do.
+pub fn encode_dhcp_request_full(
+    out: &mut [u8],
+    xid: u32,
+    mac: MacAddr,
+    requested_ip: Ipv4Addr,
+    server_ip: Ipv4Addr,
+) -> Result<usize, NetError> {
+    encode_dhcp_inner(out, xid, mac, 3, Some(requested_ip), Some(server_ip))
+}
+
+fn encode_dhcp_inner(
+    out: &mut [u8],
+    xid: u32,
+    mac: MacAddr,
+    message_type: u8,
+    requested_ip: Option<Ipv4Addr>,
+    server_ip: Option<Ipv4Addr>,
+) -> Result<usize, NetError> {
+    // BOOTP header (236) + magic cookie (4) + options.
+    const OPTIONS: usize = 64;
+    let total = 236 + 4 + OPTIONS;
+    if out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    for byte in &mut out[0..total] {
+        *byte = 0;
+    }
+    out[0] = 1; // op: BOOTREQUEST
+    out[1] = 1; // htype: Ethernet
+    out[2] = 6; // hlen
+    put_u32be(out, 4, xid);
+    put_u16be(out, 10, 0x8000); // broadcast flag
+    out[28..34].copy_from_slice(&mac);
+    out[236..240].copy_from_slice(&DHCP_MAGIC);
+    let mut o = 240;
+    let mut opt = |code: u8, value: &[u8]| {
+        out[o] = code;
+        out[o + 1] = value.len() as u8;
+        out[o + 2..o + 2 + value.len()].copy_from_slice(value);
+        o += 2 + value.len();
+    };
+    opt(53, &[message_type]);
+    if let Some(ip) = requested_ip {
+        opt(50, &ip);
+    }
+    if let Some(server) = server_ip {
+        opt(54, &server);
+    }
+    opt(55, &[1, 3, 6, 51]); // subnet, router, DNS, lease time
+    opt(51, &3600u32.to_be_bytes());
+    out[o] = 255; // end
+    o += 1;
+    Ok(o)
+}
+
+/// Decode a DHCP OFFER/ACK, harvesting yiaddr + key options.
+pub fn parse_dhcp(bytes: &[u8]) -> Result<DhcpOffer, NetError> {
+    if bytes.len() < 240 {
+        return Err(NetError::Truncated);
+    }
+    if bytes[0] != 2 || bytes[236..240] != DHCP_MAGIC {
+        return Err(NetError::BadVersion);
+    }
+    let mut offer = DhcpOffer {
+        yiaddr: [0; 4],
+        server_ip: [0; 4],
+        subnet_mask: [255, 255, 255, 0],
+        router: [0; 4],
+        lease_secs: 0,
+        message_type: 0,
+    };
+    offer.yiaddr.copy_from_slice(&bytes[16..20]);
+    offer.server_ip.copy_from_slice(&bytes[20..24]);
+    let mut o = 240usize;
+    while o + 2 <= bytes.len() {
+        let code = bytes[o];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            o += 1;
+            continue;
+        }
+        let len = bytes[o + 1] as usize;
+        let Some(start) = o.checked_add(2) else {
+            return Err(NetError::Truncated);
+        };
+        let Some(end) = start.checked_add(len) else {
+            return Err(NetError::Truncated);
+        };
+        if end > bytes.len() {
+            return Err(NetError::Truncated);
+        }
+        let value = &bytes[start..end];
+        match code {
+            53 if len == 1 => offer.message_type = value[0],
+            54 if len == 4 => offer.server_ip.copy_from_slice(value),
+            1 if len == 4 => offer.subnet_mask.copy_from_slice(value),
+            3 if len == 4 => offer.router.copy_from_slice(value),
+            51 if len == 4 => offer.lease_secs = get_u32be(value, 0),
+            _ => {}
+        }
+        o = end;
+    }
+    if offer.message_type != 2 && offer.message_type != 5 {
+        return Err(NetError::Unsupported);
+    }
+    Ok(offer)
+}
+
+/// PCI configuration-space access abstracted for enumeration
+/// (implemented with CF8/CFC port I/O in the kernel).
+pub trait PciConfigSpace {
+    fn config_read_u32(&self, loc: PciLoc, offset: u8) -> u32;
+    fn config_write_u32(&self, loc: PciLoc, offset: u8, value: u32);
+}
+
+/// A PCI device location (bus/device/function).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciLoc {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+/// Decoded header fields enumeration needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciDeviceInfo {
+    pub loc: PciLoc,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub command: u16,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub header_type: u8,
+    pub bar0: u32,
+    pub bar1: u32,
+}
+
+/// Read the identity/BAR0/BAR1 fields of one function.
+pub fn read_pci_device<C: PciConfigSpace>(cfg: &C, loc: PciLoc) -> PciDeviceInfo {
+    let id = cfg.config_read_u32(loc, 0x00);
+    let cmd_status = cfg.config_read_u32(loc, 0x04);
+    let class_rev = cfg.config_read_u32(loc, 0x08);
+    let header = cfg.config_read_u32(loc, 0x0C);
+    PciDeviceInfo {
+        loc,
+        vendor_id: id as u16,
+        device_id: (id >> 16) as u16,
+        command: cmd_status as u16,
+        class_code: (class_rev >> 24) as u8,
+        subclass: (class_rev >> 16) as u8,
+        header_type: (header >> 16) as u8,
+        bar0: cfg.config_read_u32(loc, 0x10),
+        bar1: cfg.config_read_u32(loc, 0x14),
+    }
+}
+
+/// Scan buses/devices (function 0 first, then the rest of a
+/// multi-function device) for a vendor/device pair.
+pub fn find_pci_device<C: PciConfigSpace>(
+    cfg: &C,
+    vendor_id: u16,
+    device_id: u16,
+) -> Option<PciDeviceInfo> {
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            let loc0 = PciLoc {
+                bus,
+                device,
+                function: 0,
+            };
+            let info0 = read_pci_device(cfg, loc0);
+            if info0.vendor_id == 0xFFFF {
+                continue;
+            }
+            if info0.vendor_id == vendor_id && info0.device_id == device_id {
+                return Some(info0);
+            }
+            if info0.header_type & 0x80 != 0 {
+                for function in 1..8u8 {
+                    let loc = PciLoc {
+                        bus,
+                        device,
+                        function,
+                    };
+                    let info = read_pci_device(cfg, loc);
+                    if info.vendor_id == vendor_id && info.device_id == device_id {
+                        return Some(info);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decode BAR0/BAR1 into a 64-bit MMIO base, or `None` for an
+/// I/O BAR (bit 0 set) — the e1000's BAR0 is MMIO.
+pub fn pci_bar_mmio_base(bar0: u32, bar1: u32) -> Option<u64> {
+    if bar0 & 1 != 0 {
+        return None;
+    }
+    let kind = (bar0 >> 1) & 0x3;
+    let base = u64::from(bar0 & 0xFFFF_FFF0);
+    if kind == 0x2 {
+        // 64-bit BAR: BAR1 holds the high dword.
+        Some(base | (u64::from(bar1) << 32))
+    } else {
+        Some(base)
+    }
+}
+
+/// Command register with memory-space and bus-mastering
+/// enables set (what a DMA-capable NIC needs).
+pub fn pci_enable_mmio_busmaster(command: u16) -> u16 {
+    command | (1 << 1) | (1 << 2)
+}
+
+// TCP flags (byte 13 of the header).
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
+/// Parsed TCP segment header (options, if any, are skipped —
+/// data offset locates the payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+}
+
+/// Decode a TCP segment and verify its checksum against the
+/// pseudo-header for `src_ip`/`dst_ip`.
+pub fn parse_tcp(
+    bytes: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> Result<(TcpInfo, &[u8]), NetError> {
+    if bytes.len() < 20 {
+        return Err(NetError::Truncated);
+    }
+    let offset = (bytes[12] as usize >> 4) * 4;
+    if offset < 20 || offset > bytes.len() {
+        return Err(NetError::BadLength);
+    }
+    let pseudo = ip_pseudo_header(src_ip, dst_ip, IP_PROTO_TCP, bytes.len() as u16);
+    if transport_checksum(&pseudo, bytes) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    Ok((
+        TcpInfo {
+            src_port: get_u16be(bytes, 0),
+            dst_port: get_u16be(bytes, 2),
+            seq: get_u32be(bytes, 4),
+            ack: get_u32be(bytes, 8),
+            flags: bytes[13],
+            window: get_u16be(bytes, 14),
+        },
+        &bytes[offset..],
+    ))
+}
+
+/// Encode a TCP segment (20-byte header, no options).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tcp(
+    out: &mut [u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Result<usize, NetError> {
+    let total = 20 + payload.len();
+    if out.len() < total {
+        return Err(NetError::InvalidArgument);
+    }
+    put_u16be(out, 0, src_port);
+    put_u16be(out, 2, dst_port);
+    put_u32be(out, 4, seq);
+    put_u32be(out, 8, ack);
+    out[12] = 5 << 4; // data offset 20 bytes, NS zero
+    out[13] = flags;
+    put_u16be(out, 14, window);
+    out[16..18].copy_from_slice(&[0, 0]);
+    out[18..20].copy_from_slice(&[0, 0]);
+    out[20..total].copy_from_slice(payload);
+    let pseudo = ip_pseudo_header(src_ip, dst_ip, IP_PROTO_TCP, total as u16);
+    let checksum = transport_checksum(&pseudo, &out[0..total]);
+    put_u16be(out, 16, checksum);
+    Ok(total)
+}
+
+/// TCP connection states for the boot-time client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpState {
+    Closed,
+    SynSent,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    LastAck,
+    TimeWait,
+}
+
+/// Buffer capacities for the single-connection client (the
+/// boot test moves one short greeting each way).
+pub const TCP_TX_CAPACITY: usize = 1024;
+pub const TCP_RX_CAPACITY: usize = 1024;
+
+/// Minimal active-open TCP client: SYN handshake, one data
+/// flight with retransmission of the unacked range, in-order
+/// payload acceptance with ACKs, and FIN close from either
+/// side. No out-of-order reassembly, no options negotiation,
+/// no listening — a client for short request/response
+/// exchanges, which is all M10 needs. Segments are emitted
+/// through caller callbacks (fully encoded, checksum in);
+/// the caller owns timing/retransmit pacing.
+pub struct TcpClient {
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    state: TcpState,
+    iss: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    tx_data: [u8; TCP_TX_CAPACITY],
+    tx_len: usize,
+    rx_data: [u8; TCP_RX_CAPACITY],
+    rx_len: usize,
+    reset_seen: bool,
+    scratch: [u8; 20 + TCP_TX_CAPACITY],
+}
+
+impl TcpClient {
+    /// Advertised receive window.
+    pub const WINDOW: u16 = TCP_RX_CAPACITY as u16;
+
+    /// A fresh client; `iss` is our initial send sequence.
+    pub fn new(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        iss: u32,
+    ) -> Self {
+        Self {
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            state: TcpState::Closed,
+            iss,
+            snd_una: iss,
+            snd_nxt: iss,
+            rcv_nxt: 0,
+            tx_data: [0; TCP_TX_CAPACITY],
+            tx_len: 0,
+            rx_data: [0; TCP_RX_CAPACITY],
+            rx_len: 0,
+            reset_seen: false,
+            scratch: [0; 20 + TCP_TX_CAPACITY],
+        }
+    }
+
+    /// Current connection state.
+    pub fn state(&self) -> TcpState {
+        self.state
+    }
+
+    /// True if a RST killed the connection.
+    pub fn reset_seen(&self) -> bool {
+        self.reset_seen
+    }
+
+    /// Application bytes received so far (in-order, capped).
+    pub fn received(&self) -> &[u8] {
+        &self.rx_data[..self.rx_len]
+    }
+
+    /// Sequence space sent but not yet ACKed (data + FIN).
+    pub fn send_unacked(&self) -> u32 {
+        self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    /// Queue application data for transmission (before or after
+    /// connect; flushed on establishment / `send_pending`).
+    pub fn queue_data(&mut self, data: &[u8]) -> Result<(), NetError> {
+        if self.tx_len + data.len() > TCP_TX_CAPACITY {
+            return Err(NetError::InvalidArgument);
+        }
+        self.tx_data[self.tx_len..self.tx_len + data.len()].copy_from_slice(data);
+        self.tx_len += data.len();
+        Ok(())
+    }
+
+    /// Emit one segment: header + `tx_data[start..end]`.
+    fn emit(
+        &mut self,
+        out: &mut dyn FnMut(&[u8]),
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        tx_start: usize,
+        tx_end: usize,
+    ) {
+        let payload_len = tx_end - tx_start;
+        let local_ip = self.local_ip;
+        let remote_ip = self.remote_ip;
+        let local_port = self.local_port;
+        let remote_port = self.remote_port;
+        // tx_data and scratch are disjoint fields, so the
+        // payload slice can borrow one while the other is the
+        // encode target.
+        let encoded = encode_tcp(
+            &mut self.scratch,
+            local_ip,
+            remote_ip,
+            local_port,
+            remote_port,
+            seq,
+            ack,
+            flags,
+            Self::WINDOW,
+            &self.tx_data[tx_start..tx_end],
+        );
+        debug_assert!(encoded.is_ok());
+        out(&self.scratch[0..20 + payload_len]);
+    }
+
+    /// Active open: emit SYN, move to SynSent.
+    pub fn connect(&mut self, out: &mut dyn FnMut(&[u8])) {
+        self.snd_una = self.iss;
+        self.snd_nxt = self.iss.wrapping_add(1);
+        self.rcv_nxt = 0;
+        self.state = TcpState::SynSent;
+        self.emit(out, self.iss, 0, TCP_SYN, 0, 0);
+    }
+
+    /// Send any queued-but-unsent application data (one segment;
+    /// the boot flight is far below MTU).
+    pub fn send_pending(&mut self, out: &mut dyn FnMut(&[u8])) {
+        if self.state != TcpState::Established {
+            return;
+        }
+        let data_end_seq = self.iss.wrapping_add(1).wrapping_add(self.tx_len as u32);
+        if self.snd_nxt.wrapping_sub(data_end_seq) != 0
+            && data_end_seq.wrapping_sub(self.snd_nxt) < 0x8000_0000
+        {
+            let start = self.snd_nxt.wrapping_sub(self.iss.wrapping_add(1)) as usize;
+            let seq = self.snd_nxt;
+            let ack = self.rcv_nxt;
+            self.snd_nxt = data_end_seq;
+            self.emit(out, seq, ack, TCP_ACK | TCP_PSH, start, self.tx_len);
+        }
+    }
+
+    /// Retransmit the oldest unacked flight (data, FIN, or SYN).
+    pub fn retransmit(&mut self, out: &mut dyn FnMut(&[u8])) {
+        match self.state {
+            TcpState::SynSent => {
+                let iss = self.iss;
+                self.emit(out, iss, 0, TCP_SYN, 0, 0);
+            }
+            TcpState::Closed | TcpState::TimeWait => {}
+            _ => {
+                let data_end_seq = self.iss.wrapping_add(1).wrapping_add(self.tx_len as u32);
+                let unacked_data = self.snd_una.wrapping_sub(data_end_seq) != 0
+                    && data_end_seq.wrapping_sub(self.snd_una) < 0x8000_0000;
+                if unacked_data {
+                    let start = self.snd_una.wrapping_sub(self.iss.wrapping_add(1)) as usize;
+                    let end_in_window =
+                        core::cmp::min(self.tx_len, start.saturating_add(TCP_TX_CAPACITY));
+                    let seq = self.snd_una;
+                    let ack = self.rcv_nxt;
+                    self.emit(out, seq, ack, TCP_ACK | TCP_PSH, start, end_in_window);
+                } else if matches!(self.state, TcpState::FinWait1 | TcpState::LastAck) {
+                    // Our FIN occupies snd_nxt-1; still unacked.
+                    let fin_seq = self.snd_nxt.wrapping_sub(1);
+                    if self.snd_una == fin_seq {
+                        let ack = self.rcv_nxt;
+                        self.emit(out, fin_seq, ack, TCP_FIN | TCP_ACK, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Initiate close: emit FIN+ACK and move toward closed.
+    pub fn close(&mut self, out: &mut dyn FnMut(&[u8])) {
+        if matches!(self.state, TcpState::Established | TcpState::CloseWait) {
+            let seq = self.snd_nxt;
+            let ack = self.rcv_nxt;
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
+            self.state = if self.state == TcpState::CloseWait {
+                TcpState::LastAck
+            } else {
+                TcpState::FinWait1
+            };
+            self.emit(out, seq, ack, TCP_FIN | TCP_ACK, 0, 0);
+        }
+    }
+
+    /// Feed one received IP payload (TCP segment) into the
+    /// state machine, emitting any response segments.
+    pub fn on_segment(
+        &mut self,
+        bytes: &[u8],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        out: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), NetError> {
+        let (info, payload) = parse_tcp(bytes, src_ip, dst_ip)?;
+        if info.src_port != self.remote_port
+            || info.dst_port != self.local_port
+            || src_ip != self.remote_ip
+        {
+            return Err(NetError::Unsupported);
+        }
+        if info.flags & TCP_RST != 0 {
+            self.state = TcpState::Closed;
+            self.reset_seen = true;
+            return Ok(());
+        }
+        match self.state {
+            TcpState::Closed => Ok(()),
+            TcpState::SynSent => {
+                if info.flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK)
+                    && info.ack == self.iss.wrapping_add(1)
+                {
+                    self.rcv_nxt = info.seq.wrapping_add(1);
+                    self.snd_una = info.ack;
+                    self.state = TcpState::Established;
+                    let seq = self.snd_nxt;
+                    let ack = self.rcv_nxt;
+                    self.emit(out, seq, ack, TCP_ACK, 0, 0);
+                    self.send_pending(out);
+                }
+                Ok(())
+            }
+            _ => {
+                let mut fin_acked = false;
+                if info.flags & TCP_ACK != 0 {
+                    // Accept only ACKs inside [snd_una, snd_nxt].
+                    let in_window = info.ack.wrapping_sub(self.snd_una)
+                        <= self.snd_nxt.wrapping_sub(self.snd_una);
+                    if in_window {
+                        self.snd_una = info.ack;
+                        fin_acked = matches!(self.state, TcpState::FinWait1 | TcpState::LastAck)
+                            && info.ack == self.snd_nxt;
+                    }
+                }
+                let mut got_fin = false;
+                if !payload.is_empty()
+                    && self.state == TcpState::Established
+                    && info.seq == self.rcv_nxt
+                {
+                    let take =
+                        core::cmp::min(payload.len(), TCP_RX_CAPACITY.saturating_sub(self.rx_len));
+                    self.rx_data[self.rx_len..self.rx_len + take].copy_from_slice(&payload[..take]);
+                    self.rx_len += take;
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(payload.len() as u32);
+                    let seq = self.snd_nxt;
+                    let ack = self.rcv_nxt;
+                    self.emit(out, seq, ack, TCP_ACK, 0, 0);
+                }
+                if info.flags & TCP_FIN != 0
+                    && info.seq.wrapping_add(payload.len() as u32) == self.rcv_nxt
+                    && self.state != TcpState::TimeWait
+                {
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                    got_fin = true;
+                    let seq = self.snd_nxt;
+                    let ack = self.rcv_nxt;
+                    self.emit(out, seq, ack, TCP_ACK, 0, 0);
+                }
+                match self.state {
+                    TcpState::Established if got_fin => self.state = TcpState::CloseWait,
+                    TcpState::FinWait1 if fin_acked && got_fin => self.state = TcpState::TimeWait,
+                    TcpState::FinWait1 if fin_acked => self.state = TcpState::FinWait2,
+                    TcpState::FinWait1 if got_fin => self.state = TcpState::TimeWait,
+                    TcpState::FinWait2 if got_fin => self.state = TcpState::TimeWait,
+                    TcpState::LastAck if fin_acked => self.state = TcpState::Closed,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2793,7 +3850,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn ps2_decoder_qwerty_rows_not_alphabetical() {
         // Regression: rows are QWERTY-ordered; range arithmetic
@@ -3517,5 +4573,520 @@ mod tests {
         );
         assert!(!parse_leaf7_ebx(1 << 6).smep);
         assert!(!parse_leaf7_ebx(1 << 20).smap);
+    }
+    // ---------------- M10 networking ----------------
+
+    #[test]
+    fn internet_checksum_properties() {
+        assert_eq!(internet_checksum(&[]), 0xFFFF);
+        assert_eq!(internet_checksum(&[0xFF, 0xFF]), 0x0000);
+        assert_eq!(internet_checksum(&[0x01]), 0xFEFF);
+        // data + its checksum must verify to zero (RFC 1071),
+        // odd and even lengths.
+        for sample in [
+            &[0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7][..],
+            &[0x45, 0x00, 0x00, 0x73, 0x00, 0x00][..],
+            &[0x01, 0x02, 0x03][..],
+            &[0xAA][..],
+        ] {
+            let c = internet_checksum(sample);
+            let mut wire = [0u8; 16];
+            wire[..sample.len()].copy_from_slice(sample);
+            // Odd-length data gets an explicit zero pad byte
+            // (the checksum routine pads internally the same way).
+            let mut at = sample.len();
+            if at % 2 == 1 {
+                wire[at] = 0;
+                at += 1;
+            }
+            wire[at] = (c >> 8) as u8;
+            wire[at + 1] = c as u8;
+            assert_eq!(internet_checksum(&wire[..at + 2]), 0);
+        }
+    }
+
+    #[test]
+    fn ethernet_roundtrip_and_padding() {
+        let mut frame = [0u8; 128];
+        let len = encode_ethernet(
+            [0xAA; 6],
+            [0xBB; 6],
+            ETHERTYPE_IPV4,
+            &[1, 2, 3, 4],
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(len, 60); // 14 + 46 minimum payload
+        let (hdr, payload) = parse_ethernet(&frame[..len]).unwrap();
+        assert_eq!(hdr.dst, [0xAA; 6]);
+        assert_eq!(hdr.src, [0xBB; 6]);
+        assert_eq!(hdr.ethertype, ETHERTYPE_IPV4);
+        assert_eq!(&payload[0..4], &[1, 2, 3, 4]);
+        assert_eq!(payload[4], 0); // zero padding
+        assert_eq!(
+            encode_ethernet([0; 6], [0; 6], 0x0800, &[0u8; 10], &mut [0u8; 20]),
+            Err(NetError::InvalidArgument)
+        );
+        assert_eq!(parse_ethernet(&[0u8; 10]), Err(NetError::Truncated));
+    }
+
+    #[test]
+    fn arp_roundtrip_and_rejects() {
+        let mut buf = [0u8; 28];
+        let n = encode_arp(
+            false,
+            [1, 2, 3, 4, 5, 6],
+            [192, 168, 1, 2],
+            [0; 6],
+            [192, 168, 1, 1],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(n, 28);
+        let pkt = parse_arp(&buf).unwrap();
+        assert!(!pkt.is_reply);
+        assert_eq!(pkt.sender_mac, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(pkt.sender_ip, [192, 168, 1, 2]);
+        assert_eq!(pkt.target_ip, [192, 168, 1, 1]);
+        let mut bad = buf;
+        bad[4] = 5; // wrong address length
+        assert_eq!(parse_arp(&bad), Err(NetError::BadVersion));
+        assert_eq!(parse_arp(&buf[..20]), Err(NetError::Truncated));
+    }
+
+    #[test]
+    fn ipv4_roundtrip_checksum_and_fragment_flag() {
+        let mut buf = [0u8; 64];
+        let n = encode_ipv4(
+            [10, 0, 2, 15],
+            [10, 0, 2, 2],
+            IP_PROTO_UDP,
+            0x1234,
+            64,
+            &[9, 8, 7, 6, 5],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(n, 25);
+        let (hdr, payload) = parse_ipv4(&buf[..n]).unwrap();
+        assert_eq!(hdr.total_len, 25);
+        assert_eq!(hdr.identification, 0x1234);
+        assert_eq!(hdr.protocol, IP_PROTO_UDP);
+        assert_eq!(hdr.src, [10, 0, 2, 15]);
+        assert_eq!(hdr.dst, [10, 0, 2, 2]);
+        assert_eq!(payload, &[9, 8, 7, 6, 5]);
+        assert!(!hdr.is_fragment());
+
+        // Corrupt a header byte -> checksum failure.
+        let mut bad = buf;
+        bad[8] ^= 0xFF;
+        assert_eq!(parse_ipv4(&bad[..n]), Err(NetError::BadChecksum));
+        // Version 6 -> BadVersion (checked before checksum).
+        let mut v6 = buf;
+        v6[0] = 0x65;
+        assert_eq!(parse_ipv4(&v6[..n]), Err(NetError::BadVersion));
+        // MF fragment with a repaired checksum parses + flags.
+        let mut frag = buf;
+        frag[6] = 0x20; // MF set
+        frag[10] = 0;
+        frag[11] = 0;
+        let c = internet_checksum(&frag[0..20]);
+        frag[10] = (c >> 8) as u8;
+        frag[11] = c as u8;
+        let (fhdr, _) = parse_ipv4(&frag[..n]).unwrap();
+        assert!(fhdr.is_fragment());
+        // Oversize output buffer is refused.
+        assert_eq!(
+            encode_ipv4([0; 4], [0; 4], 17, 1, 64, &[0u8; 40], &mut [0u8; 30]),
+            Err(NetError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn icmp_echo_roundtrip_and_rejects() {
+        let mut buf = [0u8; 32];
+        let n = encode_icmp_echo(false, 0xBEEF, 7, b"pingdata!", &mut buf).unwrap();
+        assert_eq!(n, 17);
+        let (is_reply, id, seq, payload) = parse_icmp_echo(&buf[..n]).unwrap();
+        assert!(!is_reply);
+        assert_eq!((id, seq), (0xBEEF, 7));
+        assert_eq!(payload, b"pingdata!");
+        let mut bad = buf;
+        bad[10] ^= 0x01;
+        assert_eq!(parse_icmp_echo(&bad[..n]), Err(NetError::BadChecksum));
+        let mut wrong = buf;
+        wrong[0] = 3; // destination unreachable, fix checksum
+        wrong[2] = 0;
+        wrong[3] = 0;
+        let c = internet_checksum(&wrong[..n]);
+        wrong[2] = (c >> 8) as u8;
+        wrong[3] = c as u8;
+        assert_eq!(parse_icmp_echo(&wrong[..n]), Err(NetError::Unsupported));
+    }
+
+    #[test]
+    fn udp_roundtrip_zero_checksum_and_rejects() {
+        let mut buf = [0u8; 64];
+        let n = encode_udp([10, 0, 2, 15], [10, 0, 2, 2], 68, 67, b"dhcp-ish", &mut buf).unwrap();
+        let (sp, dp, payload) = parse_udp(&buf[..n], [10, 0, 2, 15], [10, 0, 2, 2]).unwrap();
+        assert_eq!((sp, dp), (68, 67));
+        assert_eq!(payload, b"dhcp-ish");
+        // Zero checksum is legal in IPv4 UDP.
+        let mut zeroed = buf;
+        zeroed[6] = 0;
+        zeroed[7] = 0;
+        assert!(parse_udp(&zeroed[..n], [10, 0, 2, 15], [10, 0, 2, 2]).is_ok());
+        // Corruption with a checksum present is caught.
+        let mut bad = buf;
+        bad[9] ^= 0x40;
+        assert_eq!(
+            parse_udp(&bad[..n], [10, 0, 2, 15], [10, 0, 2, 2]),
+            Err(NetError::BadChecksum)
+        );
+        // Length field beyond the buffer.
+        let mut long = buf;
+        long[4] = 0xFF;
+        assert_eq!(
+            parse_udp(&long[..n], [10, 0, 2, 15], [10, 0, 2, 2]),
+            Err(NetError::BadLength)
+        );
+    }
+
+    #[test]
+    fn dhcp_encode_shape_and_offer_parse() {
+        let mut buf = [0u8; 512];
+        let n = encode_dhcp(&mut buf, 0xAABBCCDD, [0x52, 0x54, 0, 12, 34, 56], 1).unwrap();
+        assert_eq!(n, 256);
+        assert_eq!(buf[0], 1); // BOOTREQUEST
+        assert_eq!(&buf[4..8], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(&buf[28..34], &[0x52, 0x54, 0, 12, 34, 56]);
+        assert_eq!(&buf[236..240], &DHCP_MAGIC);
+        assert_eq!((buf[240], buf[241], buf[242]), (53, 1, 1)); // DISCOVER
+
+        // Hand-built OFFER.
+        let mut offer = [0u8; 300];
+        offer[0] = 2;
+        offer[16..20].copy_from_slice(&[10, 0, 2, 15]); // yiaddr
+        offer[20..24].copy_from_slice(&[10, 0, 2, 9]); // siaddr (opt54 wins)
+        offer[236..240].copy_from_slice(&DHCP_MAGIC);
+        let opts: [u8; 28] = [
+            53, 1, 2, //
+            54, 4, 10, 0, 2, 2, //
+            1, 4, 255, 255, 255, 0, //
+            3, 4, 10, 0, 2, 1, //
+            51, 4, 0, 0, 0x1C, 0x20, //
+            255,
+        ];
+        offer[240..240 + opts.len()].copy_from_slice(&opts);
+        let parsed = parse_dhcp(&offer).unwrap();
+        assert_eq!(parsed.message_type, 2);
+        assert_eq!(parsed.yiaddr, [10, 0, 2, 15]);
+        assert_eq!(parsed.server_ip, [10, 0, 2, 2]);
+        assert_eq!(parsed.subnet_mask, [255, 255, 255, 0]);
+        assert_eq!(parsed.router, [10, 0, 2, 1]);
+        assert_eq!(parsed.lease_secs, 7200);
+
+        let mut bad_magic = offer;
+        bad_magic[237] = 0;
+        assert_eq!(parse_dhcp(&bad_magic), Err(NetError::BadVersion));
+        assert_eq!(parse_dhcp(&buf[..n]), Err(NetError::BadVersion)); // op=1 ours
+    }
+
+    struct MockReg {
+        bus: u8,
+        dev: u8,
+        func: u8,
+        off: u8,
+        val: u32,
+    }
+
+    struct MockPci {
+        regs: core::cell::RefCell<[MockReg; 32]>,
+        used: core::cell::Cell<usize>,
+    }
+
+    impl MockPci {
+        fn new() -> Self {
+            Self {
+                regs: core::cell::RefCell::new(core::array::from_fn(|_| MockReg {
+                    bus: 0,
+                    dev: 0,
+                    func: 0,
+                    off: 0,
+                    val: 0,
+                })),
+                used: core::cell::Cell::new(0),
+            }
+        }
+        fn set(&self, bus: u8, dev: u8, func: u8, off: u8, val: u32) {
+            let i = self.used.get();
+            self.regs.borrow_mut()[i] = MockReg {
+                bus,
+                dev,
+                func,
+                off,
+                val,
+            };
+            self.used.set(i + 1);
+        }
+        fn device(&self, bus: u8, dev: u8, func: u8, vendor: u16, device: u16, header: u32) {
+            self.set(
+                bus,
+                dev,
+                func,
+                0x00,
+                u32::from(device) << 16 | u32::from(vendor),
+            );
+            self.set(bus, dev, func, 0x04, 0x0000_0007);
+            self.set(bus, dev, func, 0x08, 0x0200_0001);
+            self.set(bus, dev, func, 0x0C, header);
+            self.set(bus, dev, func, 0x10, 0xFEB0_0008);
+            self.set(bus, dev, func, 0x14, 0);
+        }
+    }
+
+    impl PciConfigSpace for MockPci {
+        fn config_read_u32(&self, loc: PciLoc, offset: u8) -> u32 {
+            for reg in self.regs.borrow().iter().take(self.used.get()) {
+                if reg.bus == loc.bus
+                    && reg.dev == loc.device
+                    && reg.func == loc.function
+                    && reg.off == offset
+                {
+                    return reg.val;
+                }
+            }
+            0xFFFF_FFFF
+        }
+        fn config_write_u32(&self, loc: PciLoc, offset: u8, value: u32) {
+            let mut regs = self.regs.borrow_mut();
+            for reg in regs.iter_mut().take(self.used.get()) {
+                if reg.bus == loc.bus
+                    && reg.dev == loc.device
+                    && reg.func == loc.function
+                    && reg.off == offset
+                {
+                    reg.val = value;
+                    return;
+                }
+            }
+            drop(regs);
+            self.set(loc.bus, loc.device, loc.function, offset, value);
+        }
+    }
+
+    #[test]
+    fn pci_scan_finds_e1000_and_multifunction() {
+        let pci = MockPci::new();
+        pci.device(0, 3, 0, 0x8086, 0x100E, 0);
+        let found = find_pci_device(&pci, 0x8086, 0x100E).unwrap();
+        assert_eq!(found.loc.device, 3);
+        assert_eq!(found.vendor_id, 0x8086);
+        assert_eq!(found.device_id, 0x100E);
+        assert_eq!(found.class_code, 0x02);
+        assert_eq!(found.subclass, 0x00);
+        assert_eq!(found.bar0, 0xFEB0_0008);
+        assert_eq!(pci_bar_mmio_base(found.bar0, found.bar1), Some(0xFEB0_0000));
+        assert!(find_pci_device(&pci, 0x8086, 0x9999).is_none());
+
+        // Multi-function device: target on function 1.
+        let pci2 = MockPci::new();
+        pci2.device(0, 5, 0, 0x1234, 0x5678, 0x0080_0000); // hdr type byte2 = 0x80
+        pci2.device(0, 5, 1, 0x8086, 0x100E, 0);
+        let found2 = find_pci_device(&pci2, 0x8086, 0x100E).unwrap();
+        assert_eq!(found2.loc.function, 1);
+    }
+
+    #[test]
+    fn pci_bar_and_command_helpers() {
+        assert_eq!(pci_bar_mmio_base(0xFEB0_0000, 0), Some(0xFEB0_0000));
+        assert_eq!(pci_bar_mmio_base(0xFEB0_0008, 0), Some(0xFEB0_0000));
+        assert_eq!(pci_bar_mmio_base(0xFEB0_000C, 1), Some(0x1_FEB0_0000));
+        assert_eq!(pci_bar_mmio_base(0x0000_C001, 0), None); // I/O BAR
+        assert_eq!(pci_enable_mmio_busmaster(0x0000), 0x0006);
+        assert_eq!(pci_enable_mmio_busmaster(0x0007), 0x0007);
+    }
+
+    struct Segs {
+        buf: [[u8; 1600]; 10],
+        lens: [usize; 10],
+        n: usize,
+    }
+
+    impl Segs {
+        fn new() -> Self {
+            Self {
+                buf: [[0; 1600]; 10],
+                lens: [0; 10],
+                n: 0,
+            }
+        }
+        fn push(&mut self, seg: &[u8]) {
+            self.buf[self.n][..seg.len()].copy_from_slice(seg);
+            self.lens[self.n] = seg.len();
+            self.n += 1;
+        }
+        fn get(&self, i: usize) -> &[u8] {
+            &self.buf[i][..self.lens[i]]
+        }
+    }
+
+    const TCP_LOCAL: Ipv4Addr = [10, 0, 2, 15];
+    const TCP_REMOTE: Ipv4Addr = [10, 0, 2, 2];
+
+    fn peer_segment(seq: u32, ack: u32, flags: u8, payload: &[u8], out: &mut [u8]) -> usize {
+        encode_tcp(
+            out, TCP_REMOTE, TCP_LOCAL, 7, 12345, seq, ack, flags, 8192, payload,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tcp_client_full_exchange_simulation() {
+        let mut segs = Segs::new();
+        let mut client = TcpClient::new(TCP_LOCAL, 12345, TCP_REMOTE, 7, 1000);
+        client.queue_data(b"hello").unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client.connect(&mut emit);
+        }
+        assert_eq!(client.state(), TcpState::SynSent);
+        assert_eq!(segs.n, 1);
+        let (syn, syn_payload) = parse_tcp(segs.get(0), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(syn.seq, 1000);
+        assert_eq!(syn.flags & TCP_SYN, TCP_SYN);
+        assert!(syn_payload.is_empty());
+
+        // SYN retransmit is identical.
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client.retransmit(&mut emit);
+        }
+        assert_eq!(segs.get(1), segs.get(0));
+
+        // Peer SYN+ACK (peer seq 5000) -> our ACK + data flight.
+        let mut wire = [0u8; 1600];
+        let n = peer_segment(5000, 1001, TCP_SYN | TCP_ACK, &[], &mut wire);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(client.state(), TcpState::Established);
+        assert_eq!(segs.n, 4); // ACK + PSH data
+        let (ackseg, _) = parse_tcp(segs.get(2), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!((ackseg.seq, ackseg.ack), (1001, 5001));
+        assert_eq!(ackseg.flags & TCP_PSH, 0);
+        let (data, payload) = parse_tcp(segs.get(3), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(data.seq, 1001);
+        assert_eq!(payload, b"hello");
+
+        // Wrong-port segment is rejected by the tuple filter.
+        let mut wire2 = [0u8; 1600];
+        let n2 = encode_tcp(
+            &mut wire2,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            9999,
+            12345,
+            5001,
+            1006,
+            TCP_ACK,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            assert_eq!(
+                client.on_segment(&wire2[..n2], TCP_REMOTE, TCP_LOCAL, &mut emit),
+                Err(NetError::Unsupported)
+            );
+        }
+
+        // Peer ACKs our data, then sends "world!" in order.
+        let n = peer_segment(5001, 1006, TCP_ACK, &[], &mut wire);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        // Out-of-order payload (seq 6000) is ignored.
+        let n = peer_segment(6000, 1006, TCP_ACK | TCP_PSH, b"nope", &mut wire);
+        let before = segs.n;
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(client.received(), b"");
+        assert_eq!(segs.n, before);
+
+        let n = peer_segment(5001, 1006, TCP_ACK | TCP_PSH, b"world!", &mut wire);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(client.received(), b"world!");
+        let (ackseg, _) = parse_tcp(segs.get(segs.n - 1), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(ackseg.ack, 5007);
+
+        // Peer FIN -> CloseWait; our close -> LastAck; peer ACK -> Closed.
+        let n = peer_segment(5007, 1006, TCP_FIN | TCP_ACK, &[], &mut wire);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(client.state(), TcpState::CloseWait);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client.close(&mut emit);
+        }
+        assert_eq!(client.state(), TcpState::LastAck);
+        let (finseg, _) = parse_tcp(segs.get(segs.n - 1), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(finseg.seq, 1006);
+        assert_ne!(finseg.flags & TCP_FIN, 0);
+        let n = peer_segment(5008, 1007, TCP_ACK, &[], &mut wire);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            client
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(client.state(), TcpState::Closed);
+        assert!(!client.reset_seen());
+    }
+
+    #[test]
+    fn tcp_client_rst_and_bad_checksum() {
+        let mut segs = Segs::new();
+        let mut client = TcpClient::new(TCP_LOCAL, 12345, TCP_REMOTE, 7, 42);
+        let mut emit = |s: &[u8]| segs.push(s);
+        client.connect(&mut emit);
+        drop(emit);
+        let mut wire = [0u8; 512];
+        let n = peer_segment(900, 43, TCP_RST | TCP_ACK, &[], &mut wire);
+        let mut emit2 = |_: &[u8]| {};
+        client
+            .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit2)
+            .unwrap();
+        assert_eq!(client.state(), TcpState::Closed);
+        assert!(client.reset_seen());
+
+        // Corrupt segment -> BadChecksum propagates.
+        let mut client2 = TcpClient::new(TCP_LOCAL, 12345, TCP_REMOTE, 7, 42);
+        let n = peer_segment(900, 43, TCP_ACK, b"data", &mut wire);
+        wire[20] ^= 0xFF;
+        assert_eq!(
+            client2.on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit2),
+            Err(NetError::BadChecksum)
+        );
     }
 }

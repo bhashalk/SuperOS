@@ -37,14 +37,19 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use superos_kernel::{
-    brand_string, fault_was_user_access, fault_was_write, find_usable_region, huge_1gib_entry,
-    huge_2mib_entry, ioapic_entry, make_idt_entry, memory_map_summary, pack_pixel, page_entry,
-    page_fault_action, page_table_pointer, parse_address_sizes, parse_ata_identify,
-    parse_extended_leaf, parse_leaf1, parse_leaf7_ebx, parse_logical_processors, syscall_star_msr,
-    tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice, Crc32, DeviceInfo,
-    DeviceRegistry, DeviceState, FaultAction, HeapArena, HeapStats, KeyEvent, Ps2Decoder,
-    StorageError, TablePointer, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    brand_string, encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet,
+    encode_icmp_echo, encode_ipv4, fault_was_user_access, fault_was_write, find_pci_device,
+    find_usable_region, huge_1gib_entry, huge_2mib_entry, ioapic_entry, make_idt_entry,
+    memory_map_summary, pack_pixel, page_entry, page_fault_action, page_table_pointer,
+    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
+    parse_extended_leaf, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    parse_logical_processors, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
+    syscall_star_msr, tss_descriptor_pair, user_pt_index, user_range_ok, AtaIdentify, BlockDevice,
+    Crc32, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FaultAction, HeapArena, HeapStats,
+    Ipv4Addr, KeyEvent, MacAddr, PciConfigSpace, PciLoc, Ps2Decoder, StorageError, TablePointer,
+    TcpClient, TcpState, VfsMount, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_OK_MARKER,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
     KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, MAX_CPUS,
     PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
     USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
@@ -3148,7 +3153,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
-        "SuperOS 0.9.0 (M09 Process Isolation and Security) starting on x86_64"
+        "SuperOS 0.10.0 (M10 Networking Stack) starting on x86_64"
     );
     // Firmware table pointers (diagnostics for the EBS/AP interaction).
     let mut fw_gdt = TablePointer::new(0, 0);
@@ -3776,6 +3781,8 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         isolation_ok
     );
 
+    let networking_ok = network_phase(&mut serial);
+
     if heap_ok {
         let heap_stats = KERNEL_ALLOCATOR.stats();
         let _ = writeln!(
@@ -3809,6 +3816,12 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
 
     let _ = writeln!(
         serial,
+        "M10: networking ready={} (PCI e1000 + ARP/IPv4/ICMP/DHCP/TCP stack)",
+        networking_ok
+    );
+
+    let _ = writeln!(
+        serial,
         "M03: LAPIC timer fired {} ticks on vector 64 during the IRQ0 window",
         LAPIC_TICKS.load(Ordering::Relaxed)
     );
@@ -3816,6 +3829,1131 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     let _ = writeln!(serial, "{}", BOOT_OK_MARKER);
     debug_exit(0x10);
     hang_forever()
+}
+
+// ---------------------------------------------------------------------
+// Networking (M10): PCI configuration access + Intel 82540
+// (e1000) NIC driver. Polling only — boot-time exchanges don't
+// need NIC interrupts, and QEMU's user-net (SLIRP) device is
+// exactly this chip. DMA rings live in static storage; the
+// kernel identity-maps the first 4 GiB supervisor-only, so
+// descriptor/buffer physical addresses equal their pointers.
+// ---------------------------------------------------------------------
+
+unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    asm!(
+        "in eax, dx",
+        in("dx") port,
+        out("eax") value,
+        options(nomem, nostack, preserves_flags)
+    );
+    value
+}
+
+unsafe fn outl(port: u16, value: u32) {
+    asm!(
+        "out dx, eax",
+        in("dx") port,
+        in("eax") value,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
+const PCI_CONFIG_DATA: u16 = 0xCFC;
+
+/// Port-I/O implementation of the library's PCI config trait.
+struct PciCf8;
+
+fn pci_config_address(loc: PciLoc, offset: u8) -> u32 {
+    0x8000_0000
+        | (u32::from(loc.bus) << 16)
+        | (u32::from(loc.device) << 11)
+        | (u32::from(loc.function) << 8)
+        | u32::from(offset & 0xFC)
+}
+
+impl PciConfigSpace for PciCf8 {
+    fn config_read_u32(&self, loc: PciLoc, offset: u8) -> u32 {
+        unsafe {
+            outl(PCI_CONFIG_ADDRESS, pci_config_address(loc, offset));
+            inl(PCI_CONFIG_DATA)
+        }
+    }
+
+    fn config_write_u32(&self, loc: PciLoc, offset: u8, value: u32) {
+        unsafe {
+            outl(PCI_CONFIG_ADDRESS, pci_config_address(loc, offset));
+            outl(PCI_CONFIG_DATA, value);
+        }
+    }
+}
+
+// 82540 register offsets.
+const REG_CTRL: u32 = 0x0000;
+const REG_STATUS: u32 = 0x0008;
+const REG_EERD: u32 = 0x0014;
+const REG_IMS: u32 = 0x00D0;
+const REG_IMC: u32 = 0x00D8;
+const REG_RCTL: u32 = 0x0100;
+const REG_TCTL: u32 = 0x0400;
+const REG_TIPG: u32 = 0x0410;
+const REG_RDBAL: u32 = 0x2800;
+const REG_RDBAH: u32 = 0x2804;
+const REG_RDLEN: u32 = 0x2808;
+const REG_RDH: u32 = 0x2810;
+const REG_RDT: u32 = 0x2818;
+const REG_TDBAL: u32 = 0x3800;
+const REG_TDBAH: u32 = 0x3804;
+const REG_TDLEN: u32 = 0x3808;
+const REG_TDH: u32 = 0x3810;
+const REG_TDT: u32 = 0x3818;
+const REG_MTA: u32 = 0x5200;
+const REG_RAL0: u32 = 0x5400;
+const REG_RAH0: u32 = 0x5404;
+
+const CTRL_SLU: u32 = 1 << 6; // set link up
+const CTRL_ASDE: u32 = 1 << 9; // auto speed/duplex enable
+const CTRL_RST: u32 = 1 << 26;
+const EERD_START: u32 = 1 << 0;
+const EERD_DONE: u32 = 1 << 4;
+const PROBE_SPIN_LIMIT: usize = 1_000_000;
+const STATUS_LU: u32 = 1 << 1;
+
+const RX_COUNT: usize = 32;
+const TX_COUNT: usize = 8;
+const FRAME_MAX: usize = 2048;
+
+/// Legacy RX descriptor (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RxDesc {
+    addr: u64,
+    status: u16,
+    errors: u16,
+    length: u16,
+    checksum: u16,
+}
+
+/// Legacy TX descriptor (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TxDesc {
+    addr: u64,
+    length: u16,
+    cso: u8,
+    cmd: u8,
+    status: u8,
+    css: u8,
+    special: u16,
+}
+
+const ZERO_RX_DESC: RxDesc = RxDesc {
+    addr: 0,
+    status: 0,
+    errors: 0,
+    length: 0,
+    checksum: 0,
+};
+const ZERO_TX_DESC: TxDesc = TxDesc {
+    addr: 0,
+    length: 0,
+    cso: 0,
+    cmd: 0,
+    status: 0,
+    css: 0,
+    special: 0,
+};
+
+#[repr(C, align(16))]
+struct RxRing {
+    descs: [RxDesc; RX_COUNT],
+    bufs: [[u8; FRAME_MAX]; RX_COUNT],
+}
+
+#[repr(C, align(16))]
+struct TxRing {
+    descs: [TxDesc; TX_COUNT],
+    bufs: [[u8; FRAME_MAX]; TX_COUNT],
+}
+
+static mut RX_RING: RxRing = RxRing {
+    descs: [ZERO_RX_DESC; RX_COUNT],
+    bufs: [[0; FRAME_MAX]; RX_COUNT],
+};
+static mut TX_RING: TxRing = TxRing {
+    descs: [ZERO_TX_DESC; TX_COUNT],
+    bufs: [[0; FRAME_MAX]; TX_COUNT],
+};
+
+fn rx_ring() -> &'static mut RxRing {
+    unsafe { &mut *core::ptr::addr_of_mut!(RX_RING) }
+}
+
+fn tx_ring() -> &'static mut TxRing {
+    unsafe { &mut *core::ptr::addr_of_mut!(TX_RING) }
+}
+
+/// Polled Intel e1000 (82540EM) driver.
+struct E1000 {
+    mmio: u64,
+    mac: MacAddr,
+    rx_head: usize,
+    tx_tail: usize,
+    rx_frames: u64,
+    tx_frames: u64,
+}
+
+impl E1000 {
+    fn reg_read(&self, offset: u32) -> u32 {
+        unsafe { core::ptr::read_volatile((self.mmio + u64::from(offset)) as *const u32) }
+    }
+
+    fn reg_write(&self, offset: u32, value: u32) {
+        unsafe {
+            core::ptr::write_volatile((self.mmio + u64::from(offset)) as *mut u32, value);
+        }
+    }
+
+    fn eeprom_read_word(&self, addr: u16) -> Option<u16> {
+        self.reg_write(REG_EERD, (u32::from(addr) << 8) | EERD_START);
+        for _ in 0..PROBE_SPIN_LIMIT {
+            let value = self.reg_read(REG_EERD);
+            if value & EERD_DONE != 0 {
+                return Some((value >> 16) as u16);
+            }
+        }
+        None
+    }
+
+    fn read_mac(&self) -> MacAddr {
+        let mut mac = [0u8; 6];
+        if let (Some(w0), Some(w1), Some(w2)) = (
+            self.eeprom_read_word(0),
+            self.eeprom_read_word(1),
+            self.eeprom_read_word(2),
+        ) {
+            mac = [
+                w0 as u8,
+                (w0 >> 8) as u8,
+                w1 as u8,
+                (w1 >> 8) as u8,
+                w2 as u8,
+                (w2 >> 8) as u8,
+            ];
+        }
+        if mac == [0; 6] {
+            let lo = self.reg_read(REG_RAL0);
+            let hi = self.reg_read(REG_RAH0);
+            mac = [
+                lo as u8,
+                (lo >> 8) as u8,
+                (lo >> 16) as u8,
+                (lo >> 24) as u8,
+                hi as u8,
+                (hi >> 8) as u8,
+            ];
+        }
+        if mac == [0; 6] {
+            mac = [0x52, 0x54, 0x00, 0xC0, 0xFF, 0xEE];
+        }
+        mac
+    }
+
+    /// Reset the chip, load the MAC, build rings, enable TX/RX.
+    /// Returns true only when link reads up afterwards.
+    fn init(&mut self, serial: &mut SerialPort) -> bool {
+        self.reg_write(REG_IMC, 0xFFFF_FFFF);
+        self.reg_write(REG_RCTL, 0);
+        self.reg_write(REG_TCTL, 0);
+        let ctrl = self.reg_read(REG_CTRL);
+        self.reg_write(REG_CTRL, ctrl | CTRL_RST);
+        let mut reset_done = false;
+        for _ in 0..PROBE_SPIN_LIMIT {
+            if self.reg_read(REG_CTRL) & CTRL_RST == 0 {
+                reset_done = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !reset_done {
+            let _ = writeln!(serial, "M10: e1000 reset bit never cleared");
+            return false;
+        }
+        let ctrl = self.reg_read(REG_CTRL);
+        self.reg_write(REG_CTRL, ctrl | CTRL_SLU | CTRL_ASDE);
+
+        self.mac = self.read_mac();
+        let lo = u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]);
+        let hi = u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]) | (1 << 31);
+        self.reg_write(REG_RAL0, lo);
+        self.reg_write(REG_RAH0, hi);
+        for i in 0..128u32 {
+            self.reg_write(REG_MTA + 4 * i, 0);
+        }
+
+        // RX ring.
+        {
+            let ring = rx_ring();
+            for i in 0..RX_COUNT {
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!(ring.descs[i].addr),
+                        core::ptr::addr_of!(ring.bufs[i]) as u64,
+                    );
+                    core::ptr::write_volatile(core::ptr::addr_of_mut!(ring.descs[i].status), 0u16);
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let base = core::ptr::addr_of!(RX_RING) as u64;
+            self.reg_write(REG_RDBAL, base as u32);
+            self.reg_write(REG_RDBAH, (base >> 32) as u32);
+            self.reg_write(REG_RDLEN, (RX_COUNT * 16) as u32);
+            self.reg_write(REG_RDH, 0);
+            self.reg_write(REG_RDT, (RX_COUNT - 1) as u32);
+        }
+        // TX ring.
+        {
+            let ring = tx_ring();
+            for i in 0..TX_COUNT {
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!(ring.descs[i].addr),
+                        core::ptr::addr_of!(ring.bufs[i]) as u64,
+                    );
+                    core::ptr::write_volatile(core::ptr::addr_of_mut!(ring.descs[i].status), 0u8);
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let base = core::ptr::addr_of!(TX_RING) as u64;
+            self.reg_write(REG_TDBAL, base as u32);
+            self.reg_write(REG_TDBAH, (base >> 32) as u32);
+            self.reg_write(REG_TDLEN, (TX_COUNT * 16) as u32);
+            self.reg_write(REG_TDH, 0);
+            self.reg_write(REG_TDT, 0);
+        }
+        self.reg_write(REG_TIPG, 0x00A0_200A);
+        self.reg_write(REG_IMS, 0);
+        // TCTL: enable, pad short packets, CT=0x0F, COLD=0x40.
+        self.reg_write(REG_TCTL, (1 << 1) | (1 << 3) | (0x0F << 8) | (0x40 << 12));
+        // RCTL: enable, store bad, accept unicast/multicast
+        // promiscuous + broadcast, 2048-byte buffers, strip CRC.
+        self.reg_write(
+            REG_RCTL,
+            (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 15) | (1 << 26),
+        );
+
+        let link_deadline = tick_deadline(200);
+        let mut link_up = false;
+        while !ticks_past(link_deadline) {
+            if self.reg_read(REG_STATUS) & STATUS_LU != 0 {
+                link_up = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let speed = match (self.reg_read(REG_STATUS) >> 6) & 0x3 {
+            0 => "10",
+            1 => "100",
+            2 => "1000",
+            _ => "?",
+        };
+        let _ = writeln!(
+            serial,
+            "M10: e1000 link={} speed={}Mbps status=0x{:08x}",
+            if link_up { "up" } else { "down" },
+            speed,
+            self.reg_read(REG_STATUS)
+        );
+        link_up
+    }
+
+    /// Transmit one full Ethernet frame; waits (bounded) for
+    /// the descriptor-done writeback.
+    fn tx_frame(&mut self, frame: &[u8]) -> bool {
+        if frame.is_empty() || frame.len() > FRAME_MAX {
+            return false;
+        }
+        let idx = self.tx_tail;
+        let done = {
+            let ring = tx_ring();
+            ring.bufs[idx][..frame.len()].copy_from_slice(frame);
+            let desc = &mut ring.descs[idx];
+            unsafe {
+                core::ptr::write_volatile(
+                    core::ptr::addr_of_mut!(desc.addr),
+                    core::ptr::addr_of!(ring.bufs[idx]) as u64,
+                );
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.length), frame.len() as u16);
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.cso), 0u8);
+                // EOP | RS (request status writeback), legacy DTYP.
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.cmd), 0x09u8);
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.css), 0u8);
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.special), 0u16);
+                core::ptr::write_volatile(core::ptr::addr_of_mut!(desc.status), 0u8);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.reg_write(REG_TDT, ((idx + 1) % TX_COUNT) as u32);
+            let deadline = tick_deadline(200);
+            let mut ok = false;
+            while !ticks_past(deadline) {
+                let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(desc.status)) };
+                if status & 1 != 0 {
+                    ok = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            ok
+        };
+        self.tx_tail = (idx + 1) % TX_COUNT;
+        self.tx_frames += 1;
+        done
+    }
+
+    /// Poll one received frame into `out`, returning its
+    /// length; advances the hardware tail past the descriptor.
+    fn rx_poll_into(&mut self, out: &mut [u8]) -> Option<usize> {
+        let idx = self.rx_head;
+        let ring = rx_ring();
+        let status =
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[idx].status)) };
+        if status & 1 == 0 {
+            return None;
+        }
+        let len = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ring.descs[idx].length)) }
+            as usize;
+        let n = core::cmp::min(len, out.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::addr_of!(ring.bufs[idx]) as *const u8,
+                out.as_mut_ptr(),
+                n,
+            );
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(ring.descs[idx].status), 0u16);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.reg_write(REG_RDT, idx as u32);
+        self.rx_head = (idx + 1) % RX_COUNT;
+        self.rx_frames += 1;
+        Some(n)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Protocol glue (M10): the frame dispatcher that joins the
+// e1000 driver to the library's packet formats — ARP cache
+// (single entry: the gateway, which is also the TCP test peer
+// under SLIRP), DHCP client, ICMP echo, and TCP segment
+// emission through the cached neighbour only (never ARP from
+// inside a receive callback; retransmits recover drops).
+// ---------------------------------------------------------------------
+
+fn ticks_now() -> u64 {
+    LAPIC_TICKS.load(Ordering::Relaxed)
+}
+
+fn tick_deadline(delta: u64) -> u64 {
+    ticks_now().wrapping_add(delta)
+}
+
+fn ticks_past(deadline: u64) -> bool {
+    (ticks_now().wrapping_sub(deadline) as i64) >= 0
+}
+
+fn ticks_since(t: u64) -> u64 {
+    ticks_now().wrapping_sub(t)
+}
+
+/// What a handled frame turned out to be (waiters stop on
+/// anything except `Ignored`).
+enum FrameOutcome {
+    Ignored,
+    ArpReply,
+    ArpAnswered,
+    DhcpOffer(DhcpOffer),
+    DhcpAck(DhcpOffer),
+    IcmpEchoReply(u16),
+    IcmpEchoAnswered,
+    TcpHandled,
+}
+
+const STATIC_IPV4: Ipv4Addr = [10, 0, 2, 15];
+const STATIC_GATEWAY: Ipv4Addr = [10, 0, 2, 2];
+const STATIC_MASK: Ipv4Addr = [255, 255, 255, 0];
+const BROADCAST_IPV4: Ipv4Addr = [255, 255, 255, 255];
+const UNSPECIFIED_IPV4: Ipv4Addr = [0, 0, 0, 0];
+/// Host-side echo listener port for the TCP round-trip test
+/// (CI runs an echo server on the host; SLIRP forwards
+/// guest connections to 10.0.2.2:<port> there).
+const TCP_ECHO_PORT: u16 = 10007;
+const TCP_CLIENT_PORT: u16 = 12345;
+
+fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .zip(mask.iter())
+        .all(|((x, y), m)| x & m == y & m)
+}
+
+/// Wired stack state for the boot-time exchanges.
+struct NetStack {
+    nic: E1000,
+    ip: Ipv4Addr,
+    mask: Ipv4Addr,
+    gateway: Ipv4Addr,
+    arp_ip: Ipv4Addr,
+    arp_mac: MacAddr,
+    arp_valid: bool,
+    ip_id: u16,
+    dhcp_xid: u32,
+    pending_icmp_seq: u16,
+}
+
+impl NetStack {
+    fn new(nic: E1000) -> Self {
+        Self {
+            nic,
+            ip: UNSPECIFIED_IPV4,
+            mask: STATIC_MASK,
+            gateway: UNSPECIFIED_IPV4,
+            arp_ip: UNSPECIFIED_IPV4,
+            arp_mac: [0; 6],
+            arp_valid: false,
+            ip_id: 1,
+            dhcp_xid: 0,
+            pending_icmp_seq: 0,
+        }
+    }
+
+    fn next_hop(&self, dst: Ipv4Addr) -> Ipv4Addr {
+        if same_subnet(dst, self.ip, self.mask) {
+            dst
+        } else {
+            self.gateway
+        }
+    }
+
+    /// Cached neighbour MAC only (no wire traffic).
+    fn cached_mac_for(&self, dst: Ipv4Addr) -> Option<MacAddr> {
+        let hop = self.next_hop(dst);
+        if self.arp_valid && self.arp_ip == hop {
+            Some(self.arp_mac)
+        } else {
+            None
+        }
+    }
+
+    fn send_eth(&mut self, dst_mac: MacAddr, ethertype: u16, payload: &[u8]) -> bool {
+        let mut frame = [0u8; 1600];
+        match encode_ethernet(dst_mac, self.nic.mac, ethertype, payload, &mut frame) {
+            Ok(n) => self.nic.tx_frame(&frame[..n]),
+            Err(_) => false,
+        }
+    }
+
+    /// Send an IP packet, resolving the next-hop MAC over ARP
+    /// when needed (broadcast destinations skip resolution).
+    fn send_ip(&mut self, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> bool {
+        let dst_mac = if dst == BROADCAST_IPV4 {
+            [0xFF; 6]
+        } else {
+            let hop = self.next_hop(dst);
+            match self.mac_for(hop) {
+                Some(mac) => mac,
+                None => return false,
+            }
+        };
+        let mut packet = [0u8; 1600];
+        let n = match encode_ipv4(
+            self.ip,
+            dst,
+            protocol,
+            self.ip_id,
+            128,
+            payload,
+            &mut packet,
+        ) {
+            Ok(n) => {
+                self.ip_id = self.ip_id.wrapping_add(1);
+                n
+            }
+            Err(_) => return false,
+        };
+        self.send_eth(dst_mac, ETHERTYPE_IPV4, &packet[..n])
+    }
+
+    /// Emit a TCP segment from the client state machine using
+    /// only the cached neighbour (see module note).
+    fn send_tcp_segment(&mut self, segment: &[u8], dst: Ipv4Addr) -> bool {
+        let Some(dst_mac) = self.cached_mac_for(dst) else {
+            return false;
+        };
+        let mut packet = [0u8; 1600];
+        let n = match encode_ipv4(
+            self.ip,
+            dst,
+            IP_PROTO_TCP,
+            self.ip_id,
+            128,
+            segment,
+            &mut packet,
+        ) {
+            Ok(n) => {
+                self.ip_id = self.ip_id.wrapping_add(1);
+                n
+            }
+            Err(_) => return false,
+        };
+        self.send_eth(dst_mac, ETHERTYPE_IPV4, &packet[..n])
+    }
+
+    fn mac_for(&mut self, ip: Ipv4Addr) -> Option<MacAddr> {
+        if self.arp_valid && self.arp_ip == ip {
+            return Some(self.arp_mac);
+        }
+        if self.arp_exchange(ip) {
+            Some(self.arp_mac)
+        } else {
+            None
+        }
+    }
+
+    /// WHO-HAS `target` and wait for the reply that fills the
+    /// single-entry cache.
+    fn arp_exchange(&mut self, target: Ipv4Addr) -> bool {
+        if target == UNSPECIFIED_IPV4 {
+            return false;
+        }
+        let mut payload = [0u8; 28];
+        if encode_arp(false, self.nic.mac, self.ip, [0; 6], target, &mut payload).is_err() {
+            return false;
+        }
+        if !self.send_eth([0xFF; 6], ETHERTYPE_ARP, &payload) {
+            return false;
+        }
+        let mut buf = [0u8; FRAME_MAX];
+        let deadline = tick_deadline(150);
+        while !ticks_past(deadline) {
+            if let Some(n) = self.nic.rx_poll_into(&mut buf) {
+                let _ = self.handle_frame(&buf[..n], None);
+                if self.arp_valid && self.arp_ip == target {
+                    return true;
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        self.arp_valid && self.arp_ip == target
+    }
+
+    /// Dispatch one received Ethernet frame.
+    fn handle_frame(&mut self, frame: &[u8], tcp: Option<&mut TcpClient>) -> FrameOutcome {
+        let Ok((eth, payload)) = parse_ethernet(frame) else {
+            return FrameOutcome::Ignored;
+        };
+        match eth.ethertype {
+            ETHERTYPE_ARP => {
+                let Ok(arp) = parse_arp(payload) else {
+                    return FrameOutcome::Ignored;
+                };
+                if !arp.is_reply && arp.target_ip == self.ip && self.ip != UNSPECIFIED_IPV4 {
+                    let mut reply = [0u8; 28];
+                    if encode_arp(
+                        true,
+                        self.nic.mac,
+                        self.ip,
+                        arp.sender_mac,
+                        arp.sender_ip,
+                        &mut reply,
+                    )
+                    .is_ok()
+                    {
+                        let _ = self.send_eth(arp.sender_mac, ETHERTYPE_ARP, &reply);
+                    }
+                    return FrameOutcome::ArpAnswered;
+                }
+                if arp.is_reply && arp.target_ip == self.ip {
+                    self.arp_ip = arp.sender_ip;
+                    self.arp_mac = arp.sender_mac;
+                    self.arp_valid = true;
+                    return FrameOutcome::ArpReply;
+                }
+                FrameOutcome::Ignored
+            }
+            ETHERTYPE_IPV4 => {
+                let Ok((hdr, ip_payload)) = parse_ipv4(payload) else {
+                    return FrameOutcome::Ignored;
+                };
+                if hdr.is_fragment() {
+                    return FrameOutcome::Ignored;
+                }
+                if hdr.dst != self.ip && hdr.dst != BROADCAST_IPV4 {
+                    return FrameOutcome::Ignored;
+                }
+                match hdr.protocol {
+                    IP_PROTO_ICMP => {
+                        let Ok((is_reply, id, seq, echo_payload)) = parse_icmp_echo(ip_payload)
+                        else {
+                            return FrameOutcome::Ignored;
+                        };
+                        if !is_reply {
+                            if hdr.dst != self.ip {
+                                return FrameOutcome::Ignored;
+                            }
+                            let mut buf = [0u8; 1472];
+                            if let Ok(n) = encode_icmp_echo(true, id, seq, echo_payload, &mut buf) {
+                                let _ = self.send_ip(hdr.src, IP_PROTO_ICMP, &buf[..n]);
+                            }
+                            return FrameOutcome::IcmpEchoAnswered;
+                        }
+                        if seq != 0 && seq == self.pending_icmp_seq {
+                            return FrameOutcome::IcmpEchoReply(seq);
+                        }
+                        FrameOutcome::Ignored
+                    }
+                    IP_PROTO_UDP => {
+                        let Ok((src_port, dst_port, udp_payload)) =
+                            parse_udp(ip_payload, hdr.src, hdr.dst)
+                        else {
+                            return FrameOutcome::Ignored;
+                        };
+                        if src_port != 67 || dst_port != 68 || self.dhcp_xid == 0 {
+                            return FrameOutcome::Ignored;
+                        }
+                        if udp_payload.len() < 8
+                            || u32::from_be_bytes([
+                                udp_payload[4],
+                                udp_payload[5],
+                                udp_payload[6],
+                                udp_payload[7],
+                            ]) != self.dhcp_xid
+                        {
+                            return FrameOutcome::Ignored;
+                        }
+                        let Ok(offer) = parse_dhcp(udp_payload) else {
+                            return FrameOutcome::Ignored;
+                        };
+                        if offer.message_type == 2 {
+                            return FrameOutcome::DhcpOffer(offer);
+                        }
+                        if offer.message_type == 5 {
+                            return FrameOutcome::DhcpAck(offer);
+                        }
+                        FrameOutcome::Ignored
+                    }
+                    IP_PROTO_TCP => {
+                        if let Some(client) = tcp {
+                            let dst_ip = hdr.src;
+                            let mut emit = |segment: &[u8]| {
+                                let _ = self.send_tcp_segment(segment, dst_ip);
+                            };
+                            if client
+                                .on_segment(ip_payload, hdr.src, hdr.dst, &mut emit)
+                                .is_ok()
+                            {
+                                return FrameOutcome::TcpHandled;
+                            }
+                        }
+                        FrameOutcome::Ignored
+                    }
+                    _ => FrameOutcome::Ignored,
+                }
+            }
+            _ => FrameOutcome::Ignored,
+        }
+    }
+
+    /// Poll frames until a non-ignored outcome or the deadline.
+    fn wait_outcome(
+        &mut self,
+        buf: &mut [u8],
+        mut tcp: Option<&mut TcpClient>,
+        deadline: u64,
+    ) -> Option<FrameOutcome> {
+        while !ticks_past(deadline) {
+            if let Some(n) = self.nic.rx_poll_into(buf) {
+                match self.handle_frame(&buf[..n], tcp.as_deref_mut()) {
+                    FrameOutcome::Ignored => {}
+                    other => return Some(other),
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        None
+    }
+
+    /// DHCP DISCOVER/REQUEST with bounded retries; on success
+    /// the address/mask/gateway are installed.
+    fn dhcp_exchange(&mut self, serial: &mut SerialPort) -> bool {
+        const XID: u32 = 0xC0DE_1001;
+        self.dhcp_xid = XID;
+        let mut buf = [0u8; FRAME_MAX];
+        let mut payload = [0u8; 512];
+        for attempt in 0..2 {
+            let plen = match encode_dhcp(&mut payload, XID, self.nic.mac, 1) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &payload[..plen]) {
+                let _ = writeln!(serial, "M10: DHCP discover tx failed");
+                continue;
+            }
+            let _ = writeln!(
+                serial,
+                "M10: DHCP discover sent (xid={:#010x}, attempt {})",
+                XID,
+                attempt + 1
+            );
+            let deadline = tick_deadline(300);
+            let mut offered: Option<DhcpOffer> = None;
+            while offered.is_none() {
+                let outcome = self.wait_outcome(&mut buf, None, deadline);
+                match outcome {
+                    Some(FrameOutcome::DhcpOffer(offer)) => offered = Some(offer),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            let Some(offer) = offered else {
+                continue;
+            };
+            let _ = writeln!(
+                serial,
+                "M10: DHCP offer yiaddr={}.{}.{}.{} server={}.{}.{}.{} lease={}s",
+                offer.yiaddr[0],
+                offer.yiaddr[1],
+                offer.yiaddr[2],
+                offer.yiaddr[3],
+                offer.server_ip[0],
+                offer.server_ip[1],
+                offer.server_ip[2],
+                offer.server_ip[3],
+                offer.lease_secs
+            );
+            let plen = match encode_dhcp_request_full(
+                &mut payload,
+                XID,
+                self.nic.mac,
+                offer.yiaddr,
+                offer.server_ip,
+            ) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if !self.send_ip(BROADCAST_IPV4, IP_PROTO_UDP, &payload[..plen]) {
+                continue;
+            }
+            let deadline = tick_deadline(300);
+            let mut acked: Option<DhcpOffer> = None;
+            while acked.is_none() {
+                let outcome = self.wait_outcome(&mut buf, None, deadline);
+                match outcome {
+                    Some(FrameOutcome::DhcpAck(ack)) => acked = Some(ack),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            if let Some(ack) = acked {
+                self.ip = if ack.yiaddr != UNSPECIFIED_IPV4 {
+                    ack.yiaddr
+                } else {
+                    offer.yiaddr
+                };
+                self.mask = ack.subnet_mask;
+                self.gateway = if ack.router != UNSPECIFIED_IPV4 {
+                    ack.router
+                } else {
+                    ack.server_ip
+                };
+                self.dhcp_xid = 0;
+                let _ = writeln!(
+                    serial,
+                    "M10: DHCP ack address={}.{}.{}.{} lease={}s",
+                    self.ip[0], self.ip[1], self.ip[2], self.ip[3], ack.lease_secs
+                );
+                return true;
+            }
+        }
+        self.dhcp_xid = 0;
+        false
+    }
+
+    /// One ICMP echo request/response round-trip.
+    fn icmp_ping_once(&mut self, dst: Ipv4Addr, seq: u16) -> bool {
+        self.pending_icmp_seq = seq;
+        let mut payload = [0u8; 64];
+        let n = match encode_icmp_echo(false, 0x5EED, seq, b"SuperOS-M10-ping", &mut payload) {
+            Ok(n) => n,
+            Err(_) => {
+                self.pending_icmp_seq = 0;
+                return false;
+            }
+        };
+        if !self.send_ip(dst, IP_PROTO_ICMP, &payload[..n]) {
+            self.pending_icmp_seq = 0;
+            return false;
+        }
+        let mut buf = [0u8; FRAME_MAX];
+        let deadline = tick_deadline(150);
+        let ok = loop {
+            match self.wait_outcome(&mut buf, None, deadline) {
+                Some(FrameOutcome::IcmpEchoReply(s)) if s == seq => break true,
+                Some(_) => {}
+                None => break false,
+            }
+        };
+        self.pending_icmp_seq = 0;
+        ok
+    }
+
+    /// TCP active-open to the host echo service: connect,
+    /// one data flight, byte-exact echo check, clean close.
+    fn tcp_echo_exchange(
+        &mut self,
+        serial: &mut SerialPort,
+        server_ip: Ipv4Addr,
+        server_port: u16,
+    ) -> bool {
+        const EXPECTED: &[u8] = b"HELLO from SuperOS M10\r\n";
+        let mut client = TcpClient::new(
+            self.ip,
+            TCP_CLIENT_PORT,
+            server_ip,
+            server_port,
+            0x5EED_0001,
+        );
+        if client.queue_data(EXPECTED).is_err() {
+            return false;
+        }
+        {
+            let mut emit = |segment: &[u8]| {
+                let _ = self.send_tcp_segment(segment, server_ip);
+            };
+            client.connect(&mut emit);
+        }
+        let _ = writeln!(
+            serial,
+            "M10: TCP SYN sent to {}.{}.{}.{}:{}",
+            server_ip[0], server_ip[1], server_ip[2], server_ip[3], server_port
+        );
+        let mut buf = [0u8; FRAME_MAX];
+        let mut close_sent = false;
+        let mut succeeded = false;
+        let mut last_retransmit = ticks_now();
+        let overall = tick_deadline(1500);
+        while !ticks_past(overall) {
+            if let Some(n) = self.nic.rx_poll_into(&mut buf) {
+                let _ = self.handle_frame(&buf[..n], Some(&mut client));
+            } else {
+                core::hint::spin_loop();
+            }
+            match client.state() {
+                TcpState::Established => {
+                    if client.received() == EXPECTED && !close_sent {
+                        let mut emit = |segment: &[u8]| {
+                            let _ = self.send_tcp_segment(segment, server_ip);
+                        };
+                        client.close(&mut emit);
+                        close_sent = true;
+                        last_retransmit = ticks_now();
+                        let _ = writeln!(
+                            serial,
+                            "M10: TCP echo received {} bytes (exact match), FIN sent",
+                            client.received().len()
+                        );
+                    } else if !close_sent
+                        && client.send_unacked() > 0
+                        && ticks_since(last_retransmit) >= 80
+                    {
+                        let mut emit = |segment: &[u8]| {
+                            let _ = self.send_tcp_segment(segment, server_ip);
+                        };
+                        client.retransmit(&mut emit);
+                        last_retransmit = ticks_now();
+                    }
+                }
+                TcpState::CloseWait => {
+                    if !close_sent {
+                        let mut emit = |segment: &[u8]| {
+                            let _ = self.send_tcp_segment(segment, server_ip);
+                        };
+                        client.close(&mut emit);
+                        close_sent = true;
+                        last_retransmit = ticks_now();
+                    }
+                }
+                TcpState::SynSent => {
+                    if ticks_since(last_retransmit) >= 60 {
+                        let mut emit = |segment: &[u8]| {
+                            let _ = self.send_tcp_segment(segment, server_ip);
+                        };
+                        client.retransmit(&mut emit);
+                        last_retransmit = ticks_now();
+                    }
+                }
+                TcpState::FinWait1 | TcpState::FinWait2 | TcpState::LastAck => {
+                    if ticks_since(last_retransmit) >= 80 {
+                        let mut emit = |segment: &[u8]| {
+                            let _ = self.send_tcp_segment(segment, server_ip);
+                        };
+                        client.retransmit(&mut emit);
+                        last_retransmit = ticks_now();
+                    }
+                }
+                TcpState::Closed => {
+                    if client.reset_seen() {
+                        let _ = writeln!(serial, "M10: TCP connection reset by peer");
+                    } else if close_sent {
+                        succeeded = client.received() == EXPECTED;
+                    }
+                    break;
+                }
+                TcpState::TimeWait => {}
+            }
+        }
+        succeeded && client.received() == EXPECTED && !client.reset_seen()
+    }
+}
+
+/// Boot-time networking bring-up: PCI -> e1000 -> DHCP (or the
+/// SLIRP-convention static address) -> ARP -> ICMP -> TCP
+/// echo round-trip. Returns true only when every leg verified
+/// (DHCP itself may fall back to static, which is logged).
+fn network_phase(serial: &mut SerialPort) -> bool {
+    let cfg = PciCf8;
+    let Some(info) = find_pci_device(&cfg, 0x8086, 0x100E) else {
+        let _ = writeln!(serial, "M10: no Intel e1000 (8086:100e) on PCI bus");
+        return false;
+    };
+    let Some(mmio) = pci_bar_mmio_base(info.bar0, info.bar1) else {
+        let _ = writeln!(serial, "M10: e1000 BAR0 is not an MMIO BAR");
+        return false;
+    };
+    let _ = writeln!(
+        serial,
+        "M10: PCI e1000 at {:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} bar0=0x{:08x} mmio=0x{:x}",
+        info.loc.bus,
+        info.loc.device,
+        info.loc.function,
+        info.vendor_id,
+        info.device_id,
+        info.bar0,
+        mmio
+    );
+    let raw_command = cfg.config_read_u32(info.loc, 0x04);
+    cfg.config_write_u32(
+        info.loc,
+        0x04,
+        (raw_command & 0xFFFF_0000) | u32::from(pci_enable_mmio_busmaster(info.command)),
+    );
+
+    let mut nic = E1000 {
+        mmio,
+        mac: [0; 6],
+        rx_head: 0,
+        tx_tail: 0,
+        rx_frames: 0,
+        tx_frames: 0,
+    };
+    let nic_ready = nic.init(serial);
+    let _ = register_device(DeviceInfo {
+        name: "e1000",
+        bus: "PCI",
+        irq: None,
+        vector: None,
+        driver: "e1000",
+        state: device_state(nic_ready),
+    });
+    if !nic_ready {
+        let _ = writeln!(
+            serial,
+            "M10: networking verified ok=false (NIC init failed)"
+        );
+        return false;
+    }
+    let _ = writeln!(
+        serial,
+        "M10: e1000 MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3], nic.mac[4], nic.mac[5]
+    );
+
+    let mut stack = NetStack::new(nic);
+    let dhcp_ok = stack.dhcp_exchange(serial);
+    let source = if dhcp_ok {
+        "dhcp"
+    } else {
+        stack.ip = STATIC_IPV4;
+        stack.mask = STATIC_MASK;
+        stack.gateway = STATIC_GATEWAY;
+        let _ = writeln!(
+            serial,
+            "M10: DHCP timed out - static fallback {}.{}.{}.{} (SLIRP convention)",
+            STATIC_IPV4[0], STATIC_IPV4[1], STATIC_IPV4[2], STATIC_IPV4[3]
+        );
+        "static fallback"
+    };
+    let _ = writeln!(
+        serial,
+        "M10: IPv4 {}.{}.{}.{} mask {}.{}.{}.{} gateway {}.{}.{}.{} source={}",
+        stack.ip[0],
+        stack.ip[1],
+        stack.ip[2],
+        stack.ip[3],
+        stack.mask[0],
+        stack.mask[1],
+        stack.mask[2],
+        stack.mask[3],
+        stack.gateway[0],
+        stack.gateway[1],
+        stack.gateway[2],
+        stack.gateway[3],
+        source
+    );
+
+    let arp_ok = stack.arp_exchange(stack.gateway);
+    if arp_ok {
+        let _ = writeln!(
+            serial,
+            "M10: ARP reply gateway at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            stack.arp_mac[0],
+            stack.arp_mac[1],
+            stack.arp_mac[2],
+            stack.arp_mac[3],
+            stack.arp_mac[4],
+            stack.arp_mac[5]
+        );
+    } else {
+        let _ = writeln!(serial, "M10: ARP reply from gateway timed out");
+    }
+
+    let mut replies = 0usize;
+    for seq in 1..=3u16 {
+        if stack.icmp_ping_once(stack.gateway, seq) {
+            replies += 1;
+        }
+    }
+    let _ = writeln!(serial, "M10: ICMP echo to gateway replies={}/3", replies);
+
+    let tcp_ok = stack.tcp_echo_exchange(serial, stack.gateway, TCP_ECHO_PORT);
+    let _ = writeln!(
+        serial,
+        "M10: TCP echo round-trip ok={} ({} bytes in, {} frames out, {} frames in)",
+        tcp_ok,
+        "HELLO from SuperOS M10\\r\\n".len(),
+        stack.nic.tx_frames,
+        stack.nic.rx_frames
+    );
+
+    let verified = arp_ok && replies >= 1 && tcp_ok;
+    let _ = writeln!(
+        serial,
+        "M10: networking verified ok={} (PCI e1000 link-up, ARP, IPv4, ICMP, DHCP-or-static, TCP echo)",
+        verified
+    );
+    verified
 }
 
 // ---------------------------------------------------------------------
