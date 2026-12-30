@@ -14,7 +14,7 @@ recorded in `docs/milestones/`).
 | M04       | Process and Thread Scheduler        | ✅ Complete (CI run 52703688629) |
 | M05       | System Calls and IPC                | ✅ Complete (CI run 52706156067) |
 | M06       | Kernel Heap and Memory Hardening    | ✅ Complete (CI run 52708103753) |
-| M07       | Driver Framework                    | ⬜ Planned |
+| M07       | Driver Framework                    | ✅ Complete (CI run 52710056461) |
 | M08       | Storage and VFS (FAT32 first)       | ⬜ Planned |
 | M09       | Process Isolation and Security      | ⬜ Planned |
 | M10       | Networking Stack                    | ⬜ Planned |
