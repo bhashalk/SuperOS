@@ -2891,26 +2891,78 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     // M02 self-test 2: the timer interrupt path. IRQ0 arrives via
     // the IOAPIC (vector 32, entry already unmasked, PIC fully
     // masked) when M07 routing verified, else via legacy PIC
-    // ExtINT exactly as in M02. Idle in hlt until 20 ticks.
+    // ExtINT exactly as in M02. The wait is bounded (hlt also
+    // wakes on the LAPIC timer): on an IOAPIC timeout we dump the
+    // entry/LAPIC state and fall back to the legacy PIC path so
+    // a routing problem degrades instead of hanging boot.
     if !ioapic_route_ok {
         let pic_mask: u8 = if ps2_ready { 0xFC } else { 0xFE };
         unsafe { outb(0x21, pic_mask) }; // master PIC: unmask IRQ0 (+IRQ1 if ps2)
     }
     enable_interrupts();
     let _ = writeln!(serial, "M02: waiting for timer ticks (IRQ0)...");
-    while TICKS.load(Ordering::Relaxed) < 20 {
+    let mut attempts = 0u32;
+    while TICKS.load(Ordering::Relaxed) < 20 && attempts < 200 {
         unsafe {
             asm!("hlt", options(nomem, nostack, preserves_flags));
         }
+        attempts += 1;
+    }
+    let mut used_pic_fallback = false;
+    if TICKS.load(Ordering::Relaxed) < 20 && ioapic_route_ok {
+        let (entry_lo, entry_hi) = Ioapic::new(IOAPIC_BASE_ADDR).read_entry(IRQ_PIT);
+        let lapic_base = LAPIC_BASE_ADDR.load(Ordering::Relaxed);
+        let (irr1, isr1, tpr, svr, lint0) = if lapic_base != 0 {
+            let lapic = Apic::new(lapic_base);
+            (
+                lapic.read(0x210),
+                lapic.read(0x110),
+                lapic.read(0x080),
+                lapic.read(LAPIC_SVR),
+                lapic.read(LAPIC_LINT0),
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let _ = writeln!(
+            serial,
+            "M07: IRQ0 IOAPIC timeout ticks={} entry0={:#x}/{:#x} irr1={:#x} isr1={:#x} tpr={:#x} svr={:#x} lint0={:#x} (falling back to legacy PIC)",
+            TICKS.load(Ordering::Relaxed),
+            entry_lo,
+            entry_hi,
+            irr1,
+            isr1,
+            tpr,
+            svr,
+            lint0
+        );
+        Ioapic::new(IOAPIC_BASE_ADDR).set_masked(IRQ_PIT, true);
+        IOAPIC_ACTIVE.store(false, Ordering::Release);
+        let pic_mask: u8 = if ps2_ready { 0xFC } else { 0xFE };
+        unsafe { outb(0x21, pic_mask) }; // legacy PIC: unmask IRQ0 (+IRQ1 if ps2)
+        used_pic_fallback = true;
+        attempts = 0;
+        while TICKS.load(Ordering::Relaxed) < 20 && attempts < 500 {
+            unsafe {
+                asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+            attempts += 1;
+        }
     }
     disable_interrupts();
-    if ioapic_route_ok {
+    if ioapic_route_ok && !used_pic_fallback {
         Ioapic::new(IOAPIC_BASE_ADDR).set_masked(IRQ_PIT, true);
     } else {
         let pic_mask: u8 = if ps2_ready { 0xFD } else { 0xFF };
         unsafe { outb(0x21, pic_mask) }; // re-mask IRQ0 (keep IRQ1 if ps2)
     }
-    let irq_source = if ioapic_route_ok { "IOAPIC" } else { "PIC" };
+    let irq_source = if used_pic_fallback {
+        "PIC-fallback"
+    } else if ioapic_route_ok {
+        "IOAPIC"
+    } else {
+        "PIC"
+    };
     let _ = writeln!(
         serial,
         "M02: timer IRQ0 fired {} ticks at ~100 Hz - IDT/{} verified",

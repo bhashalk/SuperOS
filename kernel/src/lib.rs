@@ -838,9 +838,34 @@ fn ps2_base_ascii(code: u8) -> u8 {
         0x39 => b' ',
         0x02..=0x0A => b'1' + (code - 0x02),
         0x0B => b'0',
-        0x10..=0x19 => b'q' + (code - 0x10),
-        0x1E..=0x26 => b'a' + (code - 0x1E),
-        0x2C..=0x32 => b'z' + (code - 0x2C),
+        // Letter rows follow QWERTY order, not the alphabet, so
+        // they cannot be arithmetic ranges from the first key.
+        0x10 => b'q',
+        0x11 => b'w',
+        0x12 => b'e',
+        0x13 => b'r',
+        0x14 => b't',
+        0x15 => b'y',
+        0x16 => b'u',
+        0x17 => b'i',
+        0x18 => b'o',
+        0x19 => b'p',
+        0x1E => b'a',
+        0x1F => b's',
+        0x20 => b'd',
+        0x21 => b'f',
+        0x22 => b'g',
+        0x23 => b'h',
+        0x24 => b'j',
+        0x25 => b'k',
+        0x26 => b'l',
+        0x2C => b'z',
+        0x2D => b'x',
+        0x2E => b'c',
+        0x2F => b'v',
+        0x30 => b'b',
+        0x31 => b'n',
+        0x32 => b'm',
         0x0C => b'-',
         0x0D => b'=',
         0x1A => b'[',
@@ -1570,6 +1595,42 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn ps2_decoder_qwerty_rows_not_alphabetical() {
+        // Regression: rows are QWERTY-ordered; range arithmetic
+        // from the row's first key mis-maps every later key
+        // (caught by the M07 boot self-test at 'b' = 0x30).
+        let mut d = Ps2Decoder::new();
+        for (code, want) in [
+            (0x11u8, b'w'),
+            (0x14, b't'),
+            (0x19, b'p'),
+            (0x1F, b's'),
+            (0x23, b'h'),
+            (0x26, b'l'),
+            (0x2D, b'x'),
+            (0x30, b'b'),
+            (0x32, b'm'),
+        ] {
+            assert_eq!(
+                d.feed(code),
+                Some(KeyEvent {
+                    ascii: want,
+                    pressed: true
+                }),
+                "code {code:#x}"
+            );
+            assert_eq!(
+                d.feed(code | 0x80),
+                Some(KeyEvent {
+                    ascii: want,
+                    pressed: false
+                }),
+                "code {code:#x} release"
+            );
+        }
+    }
+
     fn ps2_decoder_controls_extended_and_unknown() {
         let mut d = Ps2Decoder::new();
         assert_eq!(d.feed(0xE0), None);
