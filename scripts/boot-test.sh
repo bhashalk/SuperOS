@@ -42,7 +42,11 @@ M34HOST_LOG="${LOG}.m34host"
 rm -f "$M34HOST_LOG"
 python3 "$SCRIPT_DIR_MAIN/m34_host_client.py" "$M34HOST_LOG" &
 M34HOST_PID=$!
-trap 'kill "$M34HOST_PID" 2>/dev/null' EXIT
+M38HOST_LOG="${LOG}.m38host"
+rm -f "$M38HOST_LOG"
+python3 "$SCRIPT_DIR_MAIN/m38_http_client.py" "$M38HOST_LOG" &
+M38HOST_PID=$!
+trap 'kill "$M34HOST_PID" "$M38HOST_PID" 2>/dev/null' EXIT
 
 find_first() {
   for p in "$@"; do
@@ -99,7 +103,7 @@ run_qemu() {
     -d int,cpu_reset -D "$qlog" \
     -smp 4 \
     -m 256M \
-    -netdev user,id=net0,hostfwd=tcp::10009-:10009 \
+    -netdev user,id=net0,hostfwd=tcp::10009-:10009,hostfwd=tcp::10010-:10010 \
     -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -audio none \
     -device AC97 \
@@ -170,6 +174,7 @@ gate_log() {
   grep -q "M34: ring-3 tcp server app.*ok=true" "$log" || gate_fail "M34 ring-3 tcp server verification missing"
   grep -q "M35: ring-3 ping app.*ok=true" "$log" || gate_fail "M35 ring-3 ping verification missing"
   grep -q "M37: ring-3 dns app.*ok=true" "$log" || gate_fail "M37 ring-3 dns verification missing"
+  grep -q "M38: ring-3 http app.*ok=true" "$log" || gate_fail "M38 ring-3 http verification missing"
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   grep -q "M36: stable verified ok=true" "$log" || gate_fail "M36 stable verification missing"
@@ -199,7 +204,9 @@ if [ -n "$TARGET" ]; then
   gate_log "${LOG}.installed" "installed-boot" 0
   M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
   [ "${M34_ECHOES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m34-host]: expected 2 verified echoes, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
-  echo "BOOT TEST PASS: M08..M37 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  M38_RESPONSES=$(grep -c "M38HOST: http verified" "$M38HOST_LOG" 2>/dev/null || true)
+  [ "${M38_RESPONSES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m38-host]: expected 2 verified responses, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
+  echo "BOOT TEST PASS: M08..M38 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
@@ -207,4 +214,6 @@ run_qemu "$IMG" "$LOG"
 gate_log "$LOG" "boot" 0
 M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
 [ "${M34_ECHOES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m34-host]: expected 1 verified echo, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M37 verifications found in serial log (ACPI S5 power-off)"
+M38_RESPONSES=$(grep -c "M38HOST: http verified" "$M38HOST_LOG" 2>/dev/null || true)
+[ "${M38_RESPONSES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m38-host]: expected 1 verified response, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M38 verifications found in serial log (ACPI S5 power-off)"

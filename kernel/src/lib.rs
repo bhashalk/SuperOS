@@ -2935,12 +2935,14 @@ pub struct SystemReport {
     pub net_ping: bool,
     /// Ring-3 DNS resolution proven (M37).
     pub dns_resolve: bool,
+    /// Ring-3 TCP HTTP serve proven (M38).
+    pub http_serve: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        27
+        28
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2973,6 +2975,7 @@ impl SystemReport {
             self.tcp_server,
             self.net_ping,
             self.dns_resolve,
+            self.http_serve,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2987,7 +2990,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 27] = [
+        const NAMES: [&str; 28] = [
             "storage",
             "isolation",
             "networking",
@@ -3015,6 +3018,7 @@ impl SystemReport {
             "tcp_server",
             "net_ping",
             "dns_resolve",
+            "http_serve",
         ];
         let flags = [
             self.storage,
@@ -3044,6 +3048,7 @@ impl SystemReport {
             self.tcp_server,
             self.net_ping,
             self.dns_resolve,
+            self.http_serve,
         ];
         NAMES
             .iter()
@@ -3331,6 +3336,36 @@ pub fn m37_response_valid(frame: &[u8], pid: u32) -> bool {
         && ip[0] != 127
         && rd(8) == 0
         && rd(12) == pid
+}
+
+/// Frame magic for the M38 ring-3 HTTP report frame
+/// ("M38P"), same layout as the earlier app frames.
+pub const M38_FRAME_MAGIC: u32 = 0x4D33_3850;
+
+/// Byte length of the M38 report frame (magic, request
+/// length, checksum, pid).
+pub const M38_FRAME_LEN: usize = 16;
+
+/// Exact HTTP request the M38 host client sends the guest
+/// server (verified byte-for-byte by the app).
+pub const M38_REQUEST_TEXT: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+
+/// Wrapping byte-sum checksum shared by the M38 app and
+/// the kernel-side verification (M38).
+pub fn m38_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M38 report frame against the expected pid,
+/// request length, and checksum (M38).
+pub fn m38_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M38_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M38_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -11958,21 +11993,22 @@ mod tests {
             tcp_server: true,
             net_ping: true,
             dns_resolve: true,
+            http_serve: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 27);
-        assert_eq!(report.ok_count(), 27);
+        assert_eq!(report.total(), 28);
+        assert_eq!(report.ok_count(), 28);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 25);
+        assert_eq!(broken.ok_count(), 26);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12959,5 +12995,23 @@ mod tests {
         let mut rcode = frame;
         rcode[8..12].copy_from_slice(&3u32.to_le_bytes());
         assert!(!m37_response_valid(&rcode, 15));
+    }
+
+    #[test]
+    fn m38_frame_and_checksum() {
+        assert_eq!(M38_REQUEST_TEXT.len(), 18);
+        assert_eq!(m38_checksum(M38_REQUEST_TEXT), 891);
+        assert_eq!(m38_checksum(b""), 0);
+        let mut frame = [0u8; M38_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M38_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(M38_REQUEST_TEXT.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&m38_checksum(M38_REQUEST_TEXT).to_le_bytes());
+        frame[12..16].copy_from_slice(&16u32.to_le_bytes());
+        assert!(m38_response_valid(&frame, 16, 18, 891));
+        assert!(!m38_response_valid(&frame, 15, 18, 891));
+        assert!(!m38_response_valid(&frame[..8], 16, 18, 891));
+        let mut bad = frame;
+        bad[3] ^= 0xFF;
+        assert!(!m38_response_valid(&bad, 16, 18, 891));
     }
 }
