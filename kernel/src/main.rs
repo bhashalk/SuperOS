@@ -2060,7 +2060,6 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         let mut req = [0u8; M30_FRAME_LEN];
         req[0..4].copy_from_slice(&M30_FRAME_MAGIC.to_le_bytes());
         let sent = mailbox_send(M30_APP_TASK_ID, req.as_ptr(), req.len() as u64);
-        let _ = writeln!(serial, "M30DBG: request sent ok={}", sent);
         let mut frame = [0u8; M30_FRAME_LEN];
         let start = LAPIC_TICKS.load(Ordering::Relaxed);
         let mut got = u64::MAX;
@@ -4039,10 +4038,6 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
             }
             let len = a3 as usize;
             let sport: u16 = 39_130;
-            {
-                let mut serial = SerialPort;
-                let _ = writeln!(serial, "M30DBG: roundtrip enter len={}", len);
-            }
             let outcome = with_net_stack(|stack| {
                 // SAFETY: NET_STACK_LOCK held by with_net_stack
                 // serializes the static buffers; every access
@@ -4054,21 +4049,12 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                     // SAFETY: the buffer range was validated above.
                     *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
                 }
-                {
-                    let mut serial = SerialPort;
-                    let _ = writeln!(serial, "M30DBG: copied-in, encoding");
-                }
                 let ulen =
                     match encode_udp(stack.ip, dst_ip, sport, dst_port, &data[..len], &mut *udp) {
                         Ok(n) => n,
                         Err(_) => return None,
                     };
-                let sent_ok = stack.send_ip(dst_ip, IP_PROTO_UDP, &udp[..ulen]);
-                {
-                    let mut serial = SerialPort;
-                    let _ = writeln!(serial, "M30DBG: send_ip ok={}", sent_ok);
-                }
-                if !sent_ok {
+                if !stack.send_ip(dst_ip, IP_PROTO_UDP, &udp[..ulen]) {
                     return None;
                 }
                 // SAFETY: NET_STACK_LOCK (held by
@@ -4114,10 +4100,6 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                         }
                     }
                 }
-                {
-                    let mut serial = SerialPort;
-                    let _ = writeln!(serial, "M30DBG: reply timeout");
-                }
                 None
             });
             match outcome {
@@ -4145,6 +4127,11 @@ core::arch::global_asm!(
     "push rdi",
     "push rbp",
     "mov rbp, rsp",
+    // SFMASK clears IF on syscall entry; handlers may wait
+    // on LAPIC ticks (ARP/TX polls, recv bounds), which need
+    // the timer IRQ delivered while spinning. (M30 degraded
+    // boot wedged here: the ARP timeout could never expire.)
+    "sti",
     "mov r8, rsi",
     "mov r9, rdx",
     "mov r10, rdi",
@@ -4723,7 +4710,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             syscall_star_msr(KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR),
         );
         wrmsr(0xC000_0082, syscall_entry as *const () as u64); // LSTAR
-        wrmsr(0xC000_0084, 0x600); // SFMASK: clear IF + DF on entry
+        wrmsr(0xC000_0084, 0x600); // SFMASK: clear IF + DF on entry (stub sti's)
         wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
         wrmsr(0xC000_0102, 0); // KERNEL_GS_BASE (swapgs target; unused yet)
     }
