@@ -54,6 +54,7 @@ recorded in `docs/milestones/`).
 | M44       | SuperOS 1.6.0 Release             | ✅ Complete (CI run 52927852527) — **1.6.0 released** |
 | M45       | Ring-3 File Append Syscall        | ✅ Complete (CI run 52929973459) — SuperOS 1.7.0 Dev |
 | M46       | Ring-3 Directory List Syscall     | ✅ Complete (CI run 52931328294) — SuperOS 1.7.0 Dev |
+| M47       | Desktop Task Monitor              | ✅ Complete (CI run 52932474075) — SuperOS 1.7.0 Dev |
 
 ## Notes
 
