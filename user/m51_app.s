@@ -93,7 +93,7 @@ _start:
     mov $512, %rdx
     syscall                         # rax = bytes read, -1 error
     cmp $PROBE_LEN, %rax
-    jne .Lfail
+    jne .Lfail_read
     mov %rax, %r12                  # content length
     # verify DATA_BUF equals the seeded probe exactly
     lea probe(%rip), %rsi
@@ -102,7 +102,7 @@ _start:
 .Lverify:
     movzbq (%rsi), %rax
     cmp %al, (%rdi)
-    jne .Lfail
+    jne .Lfail_read
     inc %rsi
     inc %rdi
     dec %rcx
@@ -133,7 +133,7 @@ _start:
     xor %rdx, %rdx
     syscall                         # rax = 0 ok, -1 error
     cmp $0, %rax
-    jne .Lfail
+    jne .Lfail_rmdir
     movl $M51_MAGIC, RESP_BUF
     movl $5, RESP_BUF+4             # ops: + rmdir
     mov %r13d, RESP_BUF+8           # checksum
@@ -160,6 +160,24 @@ _start:
     mov $0, %rax                    # exit(1)
     mov $1, %rdi
     syscall
+.Lfail_read:
+    mov $1, %rax
+    mov $1, %rdi
+    lea failread(%rip), %rsi
+    mov $(failread_end - failread), %rdx
+    syscall
+    mov $0, %rax
+    mov $1, %rdi
+    syscall
+.Lfail_rmdir:
+    mov $1, %rax
+    mov $1, %rdi
+    lea failrmdir(%rip), %rsi
+    mov $(failrmdir_end - failrmdir), %rdx
+    syscall
+    mov $0, %rax
+    mov $1, %rdi
+    syscall
 .Lhang:
     jmp .Lhang
 
@@ -168,3 +186,7 @@ okmsg:       .ascii "M51APP: mkdir rmdir ok\n"
 okmsg_end:
 failmsg:     .ascii "M51APP: mkdir failed\n"
 failmsg_end:
+failread:    .ascii "M51APP: read failed\n"
+failread_end:
+failrmdir:   .ascii "M51APP: rmdir failed\n"
+failrmdir_end:
