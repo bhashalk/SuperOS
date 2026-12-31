@@ -137,5 +137,7 @@ the Terminal `ip` command shows which source was used.
 - No package system yet; user profiles are switchable
   names only (no per-user home directory or isolation).
 - Audio is PC speaker + AC'97 only; networking is
-  kernel-side (no user socket API). Ring-3 apps may read
-  and write ESP files (SYS_READ_FILE / SYS_WRITE_FILE).
+  kernel-side (no general socket API; ring-3 apps can
+  round-trip a single UDP datagram via
+  SYS_UDP_ROUNDTRIP). Ring-3 apps may read and write ESP
+  files (SYS_READ_FILE / SYS_WRITE_FILE).

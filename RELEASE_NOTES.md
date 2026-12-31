@@ -21,6 +21,22 @@ the file back byte-exact, and deletes it again so the ESP
 keeps its shipped shape. The boot report grows to 22
 subsystems.
 
+**M30 — Ring-3 networking.** `SYS_UDP_ROUNDTRIP` (nr 8)
+sends one UDP datagram from ring 3 through the retained
+kernel stack (`NET_STACK`, stored by the M10 phase) and
+waits, bounded, for the reply, writing it back over the
+user buffer. A twelfth task runs the echo app: it
+round-trips a 22-byte probe to the host UDP echo service
+(10.0.2.2:10008 via SLIRP; CI's echo server gained a UDP
+thread), verifies the echoed bytes in its own buffer, and
+reports over the usual parked-app IPC protocol. The hunt
+for a degraded-boot wedge exposed a latent kernel bug
+with real reach: `SYSCALL` entry clears IF via SFMASK and
+the stub never re-enabled it, so tick-bounded waits
+inside handlers could never time out (earlier handlers
+survived on instant successes); the stub now `sti`s
+before dispatch. Report grows to 23 subsystems.
+
 # SuperOS 1.1.0 — Release Notes
 
 **M27 — SuperOS 1.1.0 Stable.** The post-1.0 feature

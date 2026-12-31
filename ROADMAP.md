@@ -37,6 +37,7 @@ recorded in `docs/milestones/`).
 | M27       | SuperOS 1.1.0 Release               | ✅ Complete (CI run 52795234658) — **1.1.0 released** |
 | M28       | Interactive Session                 | ✅ Complete (CI run 52879455223) — SuperOS 1.2.0 Dev |
 | M29       | Ring-3 File Write Syscall           | ✅ Complete (CI run 52880879103) — SuperOS 1.2.0 Dev |
+| M30       | Ring-3 Networking Syscall           | ✅ Complete (CI run 52884409031) — SuperOS 1.2.0 Dev |
 
 ## Notes
 
