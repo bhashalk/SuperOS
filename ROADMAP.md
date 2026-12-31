@@ -45,6 +45,7 @@ recorded in `docs/milestones/`).
 | M35       | Ring-3 ICMP Ping Syscall          | ✅ Complete (CI run 52907348221) — SuperOS 1.4.0 Dev |
 | M36       | SuperOS 1.4.0 Release             | ✅ Complete (CI run 52908071216) — **1.4.0 released** |
 | M37       | Ring-3 DNS Resolve Syscall        | ✅ Complete (CI run 52913549018) — SuperOS 1.5.0 Dev |
+| M38       | Ring-3 TCP HTTP Server Syscall    | ✅ Complete (CI run 52916195686) — SuperOS 1.5.0 Dev |
 
 ## Notes
 
