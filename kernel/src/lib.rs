@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.7.0 Stable): the canonical version
+/// SuperOS version (1.8.0 Dev): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -21,11 +21,11 @@ pub const SUPEROS_VERSION_MAJOR: u32 = 1;
 pub const SUPEROS_VERSION_MINOR: u32 = 6;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.7.0";
+pub const SUPEROS_VERSION_STR: &str = "1.8.0";
 /// Release codename (Dev for development builds, Stable for releases).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.7.0 (M48 Stable)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.8.0 (M49 Dev)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -2976,12 +2976,14 @@ pub struct SystemReport {
     pub dir_list: bool,
     /// Desktop task monitor sampled + painted (M47).
     pub task_monitor: bool,
+    /// Ring-3 file stat proven (M49).
+    pub file_stat: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        35
+        36
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3022,6 +3024,7 @@ impl SystemReport {
             self.file_append,
             self.dir_list,
             self.task_monitor,
+            self.file_stat,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3036,7 +3039,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 35] = [
+        const NAMES: [&str; 36] = [
             "storage",
             "isolation",
             "networking",
@@ -3072,6 +3075,7 @@ impl SystemReport {
             "file_append",
             "dir_list",
             "task_monitor",
+            "file_stat",
         ];
         let flags = [
             self.storage,
@@ -3109,6 +3113,7 @@ impl SystemReport {
             self.file_append,
             self.dir_list,
             self.task_monitor,
+            self.file_stat,
         ];
         NAMES
             .iter()
@@ -3524,6 +3529,40 @@ pub fn m46_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M46_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M49 ring-3 file-stat report frame
+/// ("M49P"), following the M29 frame layout.
+pub const M49_FRAME_MAGIC: u32 = 0x4D34_3950;
+
+/// Byte length of the M49 report frame (magic, file size,
+/// checksum, pid).
+pub const M49_FRAME_LEN: usize = 16;
+
+/// ESP path the M49 proof seeds, stats from ring 3, and
+/// deletes after read-back.
+pub const M49_PATH: &str = "/M49OUT.TXT";
+
+/// Exact seeded content whose size/checksum the M49 app
+/// reports through SYS_FILE_STAT.
+pub const M49_PROBE_TEXT: &[u8] = b"SuperOS M49 stat probe\n";
+
+/// Wrapping byte-sum checksum shared by the M49 app and
+/// the kernel-side verification (M49).
+pub fn m49_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M49 report frame against the expected pid,
+/// file size, and checksum (M49).
+pub fn m49_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M49_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M49_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -8399,7 +8438,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.7.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.8.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -12028,7 +12067,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.7.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.8.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -12045,7 +12084,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.7.0 (M48 Stable)"));
+        assert!(term_has(&desk, "SuperOS 1.8.0 (M49 Dev)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -12071,7 +12110,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.7.0"));
+        assert!(term_has(&desk, "SuperOS 1.8.0"));
     }
 
     #[test]
@@ -12088,7 +12127,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.7.0"));
+        assert!(term_has(&desk, "SuperOS 1.8.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -12117,7 +12156,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.7.0"));
+        assert!(term_has(&desk, "SuperOS 1.8.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -12193,7 +12232,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.7.0");
+        assert_eq!(about_line(0), "SuperOS 1.8.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -12779,21 +12818,22 @@ mod tests {
             file_append: true,
             dir_list: true,
             task_monitor: true,
+            file_stat: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 35);
-        assert_eq!(report.ok_count(), 35);
+        assert_eq!(report.total(), 36);
+        assert_eq!(report.ok_count(), 36);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 33);
+        assert_eq!(broken.ok_count(), 34);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12883,7 +12923,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.7.0"));
+        assert!(term_has(&desk, "SuperOS 1.8.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -13924,6 +13964,22 @@ mod tests {
             sample.len() as u32,
             1095
         ));
+    }
+
+    #[test]
+    fn m49_frame_and_checksum() {
+        assert_eq!(M49_PROBE_TEXT.len(), 23);
+        assert_eq!(m49_checksum(M49_PROBE_TEXT), 1961);
+        assert_eq!(m49_checksum(b""), 0);
+        let pid: u32 = 21;
+        let mut frame = [0u8; M49_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M49_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&23u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&1961u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m49_response_valid(&frame, pid, 23, 1961));
+        assert!(!m49_response_valid(&frame, pid + 1, 23, 1961));
+        assert!(!m49_response_valid(&frame[..12], pid, 23, 1961));
     }
 
     #[test]
