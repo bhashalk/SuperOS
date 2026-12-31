@@ -59,7 +59,7 @@ use superos_kernel::{
     AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32,
     Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo,
     Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind,
-    InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, NetIndicator,
+    InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MonitorInfo, MousePacket, MouseState, NetIndicator,
     PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo,
     SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
     AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH,
@@ -2276,7 +2276,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     //    degraded boot (static fallback, gateway unresolved).
     {
         let (state, ip) = with_net_stack(|stack| {
-            stack.publish_net_indicator();
+            stack.publish_net_status();
             stack.net_indicator()
         })
         .unwrap_or_else(desktop_net_snapshot);
@@ -2330,9 +2330,39 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M42 desktop system monitor: sample the retained
+    //    stack + live frame counters, publishing the
+    //    snapshot the monitor window consumes. The main
+    //    boot must show traffic both ways; the degraded
+    //    boot must show no received frames (its socket
+    //    peer never answers).
+    {
+        let info = with_net_stack(|stack| {
+            stack.publish_net_status();
+            system_monitor_snapshot(stack)
+        })
+        .unwrap_or_else(desktop_monitor_snapshot);
+        report.sysmon = if report.networking {
+            info.tx_packets > 0 && info.rx_packets > 0 && info.tx_bytes > 0 && info.rx_bytes > 0
+        } else {
+            info.rx_packets == 0
+        };
+        let _ = writeln!(
+            serial,
+            "M42: desktop system monitor ip={}.{}.{}.{} tx={} rx={} ok={}",
+            info.ip[0],
+            info.ip[1],
+            info.ip[2],
+            info.ip[3],
+            info.tx_packets,
+            info.rx_packets,
+            report.sysmon
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2364,7 +2394,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.dns_resolve,
         report.http_serve,
         report.net_indicator,
-        report.net_http_client
+        report.net_http_client,
+        report.sysmon
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -4768,7 +4799,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     // SAFETY: the range was validated above.
                     *slot = unsafe { core::ptr::read_volatile((a1 as *const u8).add(i)) };
                 }
-                const DNS_SERVER: Ipv4Addr = [10, 0, 2, 3];
+                let dns_server = stack.dns;
                 const SPORT: u16 = 39_132;
                 const QID: u16 = 0xD053;
                 // Query wire at frame[8..] (header space is
@@ -4779,7 +4810,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 };
                 let ulen = match encode_udp(
                     stack.ip,
-                    DNS_SERVER,
+                    dns_server,
                     SPORT,
                     53,
                     &frame[8..8 + qlen],
@@ -4789,7 +4820,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     Err(_) => return None,
                 };
                 for _attempt in 0..2 {
-                    if !stack.send_ip(DNS_SERVER, IP_PROTO_UDP, &tx[..ulen]) {
+                    if !stack.send_ip(dns_server, IP_PROTO_UDP, &tx[..ulen]) {
                         return None;
                     }
                     let deadline = tick_deadline(150);
@@ -4807,7 +4838,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         let Ok((hdr, ip_payload)) = parse_ipv4(payload) else {
                             continue;
                         };
-                        if hdr.protocol != IP_PROTO_UDP || hdr.src != DNS_SERVER {
+                        if hdr.protocol != IP_PROTO_UDP || hdr.src != dns_server {
                             continue;
                         }
                         let Ok((sport, dport, udp_payload)) =
@@ -6002,6 +6033,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             http_serve: false,
             net_indicator: false,
             net_http_client: false,
+            sysmon: false,
         },
     );
 
@@ -6670,6 +6702,16 @@ fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
 /// read lock-free by the shell loop.
 static NET_IND_STATE: AtomicU8 = AtomicU8::new(0);
 static NET_IND_IP: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+/// Monitor snapshots (M42): mask/gateway/DNS octets
+/// published alongside the indicator.
+static NET_IND_MASK: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+static NET_IND_GATEWAY: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+static NET_IND_DNS: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+/// Live frame counters (M42), bumped on the RX/TX paths.
+static NET_TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static NET_TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static NET_RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static NET_RX_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Read the current indicator snapshot for the painter.
 fn desktop_net_snapshot() -> (NetIndicator, Ipv4Addr) {
@@ -6685,6 +6727,47 @@ fn desktop_net_snapshot() -> (NetIndicator, Ipv4Addr) {
     (state, ip)
 }
 
+/// Full monitor snapshot from the retained stack (M42).
+fn system_monitor_snapshot(stack: &NetStack) -> MonitorInfo {
+    let (indicator, ip) = stack.net_indicator();
+    MonitorInfo {
+        ip,
+        mask: stack.mask,
+        gateway: stack.gateway,
+        dns: stack.dns,
+        indicator,
+        tx_packets: NET_TX_PACKETS.load(Ordering::Relaxed),
+        tx_bytes: NET_TX_BYTES.load(Ordering::Relaxed),
+        rx_packets: NET_RX_PACKETS.load(Ordering::Relaxed),
+        rx_bytes: NET_RX_BYTES.load(Ordering::Relaxed),
+        uptime_secs: (TICKS.load(Ordering::Relaxed) / 100) as u32,
+    }
+}
+
+/// Monitor snapshot from the published statics (shell loop).
+fn desktop_monitor_snapshot() -> MonitorInfo {
+    fn load4(slots: &[AtomicU8; 4]) -> Ipv4Addr {
+        let mut ip = [0u8; 4];
+        for (i, slot) in slots.iter().enumerate() {
+            ip[i] = slot.load(Ordering::Relaxed);
+        }
+        ip
+    }
+    let (indicator, ip) = desktop_net_snapshot();
+    MonitorInfo {
+        ip,
+        mask: load4(&NET_IND_MASK),
+        gateway: load4(&NET_IND_GATEWAY),
+        dns: load4(&NET_IND_DNS),
+        indicator,
+        tx_packets: NET_TX_PACKETS.load(Ordering::Relaxed),
+        tx_bytes: NET_TX_BYTES.load(Ordering::Relaxed),
+        rx_packets: NET_RX_PACKETS.load(Ordering::Relaxed),
+        rx_bytes: NET_RX_BYTES.load(Ordering::Relaxed),
+        uptime_secs: (TICKS.load(Ordering::Relaxed) / 100) as u32,
+    }
+}
+
 struct NetStack {
     nic: E1000,
     ip: Ipv4Addr,
@@ -6698,6 +6781,8 @@ struct NetStack {
     pending_icmp_seq: u16,
     /// Gateway ARP resolved at least once (M39).
     gw_seen: bool,
+    /// DNS server the stack queries (M37; SLIRP convention).
+    dns: Ipv4Addr,
 }
 
 impl NetStack {
@@ -6714,6 +6799,7 @@ impl NetStack {
             dhcp_xid: 0,
             pending_icmp_seq: 0,
             gw_seen: false,
+            dns: [10, 0, 2, 3],
         }
     }
 
@@ -6731,11 +6817,20 @@ impl NetStack {
         (NetIndicator::from_parts(configured, self.gw_seen), self.ip)
     }
 
-    /// Publish the indicator snapshot for the shell loop.
-    fn publish_net_indicator(&self) {
+    /// Publish the indicator + monitor snapshot statics.
+    fn publish_net_status(&self) {
         let (state, ip) = self.net_indicator();
         NET_IND_STATE.store(state as u8, Ordering::Relaxed);
         for (slot, octet) in NET_IND_IP.iter().zip(ip.iter()) {
+            slot.store(*octet, Ordering::Relaxed);
+        }
+        for (slot, octet) in NET_IND_MASK.iter().zip(self.mask.iter()) {
+            slot.store(*octet, Ordering::Relaxed);
+        }
+        for (slot, octet) in NET_IND_GATEWAY.iter().zip(self.gateway.iter()) {
+            slot.store(*octet, Ordering::Relaxed);
+        }
+        for (slot, octet) in NET_IND_DNS.iter().zip(self.dns.iter()) {
             slot.store(*octet, Ordering::Relaxed);
         }
     }
@@ -6753,7 +6848,11 @@ impl NetStack {
     fn send_eth(&mut self, dst_mac: MacAddr, ethertype: u16, payload: &[u8]) -> bool {
         let mut frame = [0u8; 1600];
         match encode_ethernet(dst_mac, self.nic.mac, ethertype, payload, &mut frame) {
-            Ok(n) => self.nic.tx_frame(&frame[..n]),
+            Ok(n) => {
+                NET_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+                NET_TX_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                self.nic.tx_frame(&frame[..n])
+            }
             Err(_) => false,
         }
     }
@@ -6873,6 +6972,8 @@ impl NetStack {
 
     /// Dispatch one received Ethernet frame.
     fn handle_frame(&mut self, frame: &[u8], tcp: Option<&mut TcpClient>) -> FrameOutcome {
+        NET_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        NET_RX_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
         let Ok((eth, payload)) = parse_ethernet(frame) else {
             return FrameOutcome::Ignored;
         };
@@ -6903,7 +7004,7 @@ impl NetStack {
                     self.arp_valid = true;
                     if arp.sender_ip == self.gateway {
                         self.gw_seen = true;
-                        self.publish_net_indicator();
+                        self.publish_net_status();
                     }
                     return FrameOutcome::ArpReply;
                 }
@@ -7376,7 +7477,7 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         );
         "static fallback"
     };
-    stack.publish_net_indicator();
+    stack.publish_net_status();
     let _ = writeln!(
         serial,
         "M10: IPv4 {}.{}.{}.{} mask {}.{}.{}.{} gateway {}.{}.{}.{} source={}",
@@ -8776,6 +8877,7 @@ fn app_default_rect(app: AppKind) -> Rect {
         AppKind::About => Rect::new(150, 330, 380, 210),
         AppKind::Install => Rect::new(120, 110, 360, 220),
         AppKind::Settings => Rect::new(170, 150, 360, 220),
+        AppKind::Monitor => Rect::new(560, 120, 380, 240),
     }
 }
 
@@ -9002,6 +9104,7 @@ fn desktop_phase(
     desk.set_clock_secs(secs);
     let (ind_state, ind_ip) = desktop_net_snapshot();
     desk.set_net_status(ind_state, ind_ip);
+    desk.set_system_monitor(desktop_monitor_snapshot());
     desk.set_terminal_lines(&term_lines);
     desk.set_files_listing("/", &cur_entries);
 
@@ -9968,6 +10071,8 @@ fn desktop_phase(
         let mut mouse_ev = 0usize;
         let mut powered = false;
         let mut last_ind: Option<(NetIndicator, Ipv4Addr)> = None;
+        let mut last_mon: Option<MonitorInfo> = None;
+        let mut last_clock: Option<u32> = None;
         let _ = writeln!(
             serial,
             "M28: interactive session ready (type poweroff in the Terminal to shut down)"
@@ -9978,6 +10083,18 @@ fn desktop_phase(
             if last_ind != Some(ind) {
                 last_ind = Some(ind);
                 desk.set_net_status(ind.0, ind.1);
+                any = true;
+            }
+            let mon = desktop_monitor_snapshot();
+            if last_mon != Some(mon) {
+                last_mon = Some(mon);
+                desk.set_system_monitor(mon);
+                any = true;
+            }
+            let now_secs = (TICKS.load(Ordering::Relaxed) / 100) as u32;
+            if last_clock != Some(now_secs) {
+                last_clock = Some(now_secs);
+                desk.set_clock_secs(now_secs);
                 any = true;
             }
             while let Some(pkt) = mouse_ring_pop() {

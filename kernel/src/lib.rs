@@ -2941,12 +2941,14 @@ pub struct SystemReport {
     pub net_indicator: bool,
     /// Ring-3 HTTP client fetch proven (M41).
     pub net_http_client: bool,
+    /// Desktop system monitor sampled + painted (M42).
+    pub sysmon: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        30
+        31
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2982,6 +2984,7 @@ impl SystemReport {
             self.http_serve,
             self.net_indicator,
             self.net_http_client,
+            self.sysmon,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2996,7 +2999,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 30] = [
+        const NAMES: [&str; 31] = [
             "storage",
             "isolation",
             "networking",
@@ -3027,6 +3030,7 @@ impl SystemReport {
             "http_serve",
             "net_indicator",
             "net_http_client",
+            "sysmon",
         ];
         let flags = [
             self.storage,
@@ -3059,6 +3063,7 @@ impl SystemReport {
             self.http_serve,
             self.net_indicator,
             self.net_http_client,
+            self.sysmon,
         ];
         NAMES
             .iter()
@@ -6754,6 +6759,7 @@ pub enum AppKind {
     About,
     Install,
     Settings,
+    Monitor,
 }
 
 impl AppKind {
@@ -6765,6 +6771,7 @@ impl AppKind {
             AppKind::About => "About SuperOS",
             AppKind::Install => "SuperOS Installer",
             AppKind::Settings => "Settings",
+            AppKind::Monitor => "System Monitor",
         }
     }
 
@@ -6776,6 +6783,7 @@ impl AppKind {
             AppKind::About => rgb(59, 40, 78),
             AppKind::Install => rgb(20, 184, 166),
             AppKind::Settings => rgb(76, 29, 149),
+            AppKind::Monitor => rgb(8, 47, 73),
         }
     }
 }
@@ -6881,17 +6889,16 @@ pub enum MenuEntry {
     Shutdown,
 }
 
-/// The five start-menu entries, top to bottom.
-pub const START_MENU: [MenuEntry; 5] = [
+/// The six start-menu entries, top to bottom.
+pub const START_MENU: [MenuEntry; 6] = [
     MenuEntry::App(AppKind::Terminal),
     MenuEntry::App(AppKind::Files),
     MenuEntry::App(AppKind::About),
     MenuEntry::App(AppKind::Settings),
+    MenuEntry::App(AppKind::Monitor),
     MenuEntry::Shutdown,
 ];
 
-/// Format seconds as `HH:MM:SS` (hours wrap at 24) into `buf`;
-/// returns the byte count written (8 when buf is large enough).
 /// Format a dotted-quad IPv4 address into `out`
 /// (at most "255.255.255.255"); returns the byte length.
 pub fn format_ipv4(ip: Ipv4Addr, out: &mut [u8; 16]) -> usize {
@@ -6921,6 +6928,8 @@ pub fn format_ipv4(ip: Ipv4Addr, out: &mut [u8; 16]) -> usize {
     n
 }
 
+/// Format seconds as `HH:MM:SS` (hours wrap at 24) into `buf`;
+/// returns the byte count written (8 when buf is large enough).
 pub fn format_hms(secs: u32, buf: &mut [u8]) -> usize {
     if buf.len() < 8 {
         return 0;
@@ -7457,6 +7466,36 @@ impl SystemInfo {
     }
 }
 
+/// Append a decimal `u64` to a fixed content line at `pos`.
+fn line_put_dec64(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    while n > 0 {
+        n -= 1;
+        if *pos < dst.len() {
+            dst[*pos] = tmp[n];
+            *pos += 1;
+        }
+    }
+}
+
+fn line_put_ipv4(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, ip: Ipv4Addr) {
+    let mut buf = [0u8; 16];
+    let n = format_ipv4(ip, &mut buf);
+    if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+        line_put(dst, pos, s);
+    }
+}
+
 /// Append `s` to a fixed content line at `pos` (clamped).
 fn line_put(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, s: &str) {
     for &b in s.as_bytes() {
@@ -7495,6 +7534,50 @@ fn line_put_dec(dst: &mut [u8; CONTENT_LINE_MAX], pos: &mut usize, mut v: u32) {
 /// `paint_windows` (12×12 at `right-16, y+8`).
 pub fn window_close_rect(win: &Window) -> Rect {
     Rect::new(win.rect.right() - 16, win.rect.y + 8, 12, 12)
+}
+
+/// Live system-monitor snapshot (M42): network identity,
+/// indicator state, frame counters, and uptime. The shell
+/// loop rebuilds it from kernel statics and hands it to
+/// `Desktop::set_system_monitor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// Configured IPv4 address.
+    pub ip: Ipv4Addr,
+    /// Subnet mask.
+    pub mask: Ipv4Addr,
+    /// Default gateway.
+    pub gateway: Ipv4Addr,
+    /// DNS server the stack uses (M37).
+    pub dns: Ipv4Addr,
+    /// Taskbar indicator state.
+    pub indicator: NetIndicator,
+    /// Frames transmitted since boot.
+    pub tx_packets: u64,
+    /// Bytes transmitted since boot (Ethernet frames).
+    pub tx_bytes: u64,
+    /// Frames received since boot.
+    pub rx_packets: u64,
+    /// Bytes received since boot (Ethernet frames).
+    pub rx_bytes: u64,
+    /// Seconds since boot (PIT).
+    pub uptime_secs: u32,
+}
+
+impl MonitorInfo {
+    /// All-zero snapshot (offline, no traffic).
+    pub const EMPTY: MonitorInfo = MonitorInfo {
+        ip: [0, 0, 0, 0],
+        mask: [0, 0, 0, 0],
+        gateway: [0, 0, 0, 0],
+        dns: [0, 0, 0, 0],
+        indicator: NetIndicator::Offline,
+        tx_packets: 0,
+        tx_bytes: 0,
+        rx_packets: 0,
+        rx_bytes: 0,
+        uptime_secs: 0,
+    };
 }
 
 /// Taskbar network indicator state (M39): whether the
@@ -7553,6 +7636,9 @@ pub struct Desktop {
     view_count: usize,
     about_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
     about_count: usize,
+    monitor_info: MonitorInfo,
+    monitor_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    monitor_count: usize,
     drag_id: Option<u32>,
     drag_last_x: i32,
     drag_last_y: i32,
@@ -7614,6 +7700,9 @@ impl Desktop {
             view_count: 0,
             about_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
             about_count: 0,
+            monitor_info: MonitorInfo::EMPTY,
+            monitor_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            monitor_count: 0,
             drag_id: None,
             drag_last_x: 0,
             drag_last_y: 0,
@@ -7702,6 +7791,58 @@ impl Desktop {
     pub fn set_net_status(&mut self, state: NetIndicator, ip: Ipv4Addr) {
         self.net_indicator = state;
         self.net_ip = ip;
+    }
+
+    /// Install a fresh system-monitor snapshot (M42) and
+    /// regenerate the monitor window body lines from it.
+    pub fn set_system_monitor(&mut self, info: MonitorInfo) {
+        self.monitor_info = info;
+        self.monitor_count = 8;
+        let mut line = [0u8; CONTENT_LINE_MAX];
+        let mut pos = 0usize;
+        line_put(&mut line, &mut pos, "State: ");
+        line_put(
+            &mut line,
+            &mut pos,
+            match info.indicator {
+                NetIndicator::Offline => "offline",
+                NetIndicator::Local => "local",
+                NetIndicator::Online => "online",
+            },
+        );
+        self.monitor_lines[0] = line;
+        let mut put_ip_line = |slot: usize, label: &str, ip: Ipv4Addr| {
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, label);
+            line_put_ipv4(&mut line, &mut pos, ip);
+            self.monitor_lines[slot] = line;
+        };
+        put_ip_line(1, "IPv4 ", info.ip);
+        put_ip_line(2, "Netmask ", info.mask);
+        put_ip_line(3, "Gateway ", info.gateway);
+        put_ip_line(4, "DNS ", info.dns);
+        let mut put_counters = |slot: usize, label: &str, packets: u64, bytes: u64| {
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, label);
+            line_put_dec64(&mut line, &mut pos, packets);
+            line_put(&mut line, &mut pos, " pkts ");
+            line_put_dec64(&mut line, &mut pos, bytes);
+            line_put(&mut line, &mut pos, " B");
+            self.monitor_lines[slot] = line;
+        };
+        put_counters(5, "TX ", info.tx_packets, info.tx_bytes);
+        put_counters(6, "RX ", info.rx_packets, info.rx_bytes);
+        let mut line = [0u8; CONTENT_LINE_MAX];
+        let mut pos = 0usize;
+        let mut hm = [0u8; 8];
+        let n = format_hms(info.uptime_secs, &mut hm);
+        line_put(&mut line, &mut pos, "Uptime ");
+        if let Ok(s) = core::str::from_utf8(&hm[..n]) {
+            line_put(&mut line, &mut pos, s);
+        }
+        self.monitor_lines[7] = line;
     }
 
     /// Terminal window text lines (truncated to fit).
@@ -8521,6 +8662,7 @@ impl Desktop {
             AppKind::About => (&self.about_lines, self.about_count, rgb(252, 211, 77)),
             AppKind::Install => (&self.about_lines[..0], 0, rgb(45, 212, 191)),
             AppKind::Settings => (&self.about_lines[..0], 0, rgb(196, 181, 253)),
+            AppKind::Monitor => (&self.monitor_lines, self.monitor_count, rgb(125, 211, 252)),
         }
     }
 
@@ -8554,7 +8696,7 @@ impl Desktop {
                 }
                 AppKind::Install => self.draw_install(fb, &win, &font, clip),
                 AppKind::Settings => self.draw_settings(fb, &win, &font, clip),
-                AppKind::About => {
+                AppKind::About | AppKind::Monitor => {
                     let (lines, count, color) = self.lines_for(app);
                     for (i, line) in lines.iter().enumerate().take(count) {
                         fb.draw_text_clipped(
@@ -8602,6 +8744,7 @@ impl Desktop {
                     AppKind::About => "A",
                     AppKind::Install => "I",
                     AppKind::Settings => "S",
+                    AppKind::Monitor => "M",
                 };
                 fb.draw_text(x + 16, y + 14, letter, &builtin_font(), rgb(240, 244, 248));
             }
@@ -11067,13 +11210,13 @@ mod tests {
             DesktopAction::OpenApp(AppKind::Terminal)
         );
         assert!(!desk.start_open());
-        // Reopen, choose Shutdown (item 4).
+        // Reopen, choose Shutdown (item 5; Monitor is item 4).
         assert_eq!(
             desk.click(sb.x + 10, sb.y + 10, sw, sh),
             DesktopAction::ToggleStart
         );
         assert_eq!(
-            desk.click(menu.x + 20, menu.y + 4 * MENU_ITEM_H + 20, sw, sh),
+            desk.click(menu.x + 20, menu.y + 5 * MENU_ITEM_H + 20, sw, sh),
             DesktopAction::Shutdown
         );
         // Click with menu open on empty desktop closes it.
@@ -11205,6 +11348,45 @@ mod tests {
         let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         assert_eq!(fb.get_pixel(776, y0 + 16), Some(rgb(100, 116, 139)));
+    }
+
+    #[test]
+    fn system_monitor_lines_and_render() {
+        let mut desk = Desktop::new();
+        desk.set_system_monitor(MonitorInfo {
+            ip: [10, 0, 2, 15],
+            mask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+            dns: [10, 0, 2, 3],
+            indicator: NetIndicator::Online,
+            tx_packets: 1234,
+            tx_bytes: 56789,
+            rx_packets: 987,
+            rx_bytes: 45600,
+            uptime_secs: 3723,
+        });
+        assert_eq!(desk.monitor_count, 8);
+        let l = |i: usize| line_str(&desk.monitor_lines[i]);
+        assert_eq!(l(0), "State: online");
+        assert_eq!(l(1), "IPv4 10.0.2.15");
+        assert_eq!(l(2), "Netmask 255.255.255.0");
+        assert_eq!(l(3), "Gateway 10.0.2.2");
+        assert_eq!(l(4), "DNS 10.0.2.3");
+        assert_eq!(l(5), "TX 1234 pkts 56789 B");
+        assert_eq!(l(6), "RX 987 pkts 45600 B");
+        assert_eq!(l(7), "Uptime 01:02:03");
+        assert_eq!(AppKind::Monitor.title(), "System Monitor");
+        assert_eq!(AppKind::Monitor.body_color(), rgb(8, 47, 73));
+        assert!(START_MENU
+            .iter()
+            .any(|e| matches!(e, MenuEntry::App(AppKind::Monitor))));
+        let _id = desk
+            .open_app(AppKind::Monitor, Rect::new(100, 100, 380, 240))
+            .unwrap();
+        let mut px = vec![0u32; 1024 * 768];
+        let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+        assert!(count_color(&fb, rgb(8, 47, 73), 100, 100, 480, 340) > 100);
     }
 
     #[test]
@@ -12170,21 +12352,22 @@ mod tests {
             http_serve: true,
             net_indicator: true,
             net_http_client: true,
+            sysmon: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 30);
-        assert_eq!(report.ok_count(), 30);
+        assert_eq!(report.total(), 31);
+        assert_eq!(report.ok_count(), 31);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 28);
+        assert_eq!(broken.ok_count(), 29);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
