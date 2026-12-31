@@ -1860,6 +1860,26 @@ impl<D: BlockDevice> Fat32Volume<D> {
         self.list_directory(cluster, callback)
     }
 
+    /// Encode a directory listing as newline-joined display
+    /// names into `out` (M46): each live entry contributes
+    /// `name\n`; stops when the buffer fills. Returns the
+    /// byte count written (listing truncated at `out.len()`).
+    pub fn list_names(&mut self, path: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        let mut written = 0usize;
+        self.list_path(path, &mut |entry| {
+            let name = &entry.name[..entry.name_len];
+            if written + name.len() + 1 > out.len() {
+                return false;
+            }
+            out[written..written + name.len()].copy_from_slice(name);
+            written += name.len();
+            out[written] = b'\n';
+            written += 1;
+            true
+        })?;
+        Ok(written)
+    }
+
     /// Copy bytes from one sector of the file's cluster chain
     /// into `buf[done..done+take]`, where `file_offset` gives
     /// the absolute file position of the sector copy start.
@@ -2044,6 +2064,11 @@ impl<D: BlockDevice> VfsMount<D> {
         callback: &mut dyn FnMut(&DirEntryInfo) -> bool,
     ) -> Result<usize, StorageError> {
         self.volume.list_path(path, callback)
+    }
+
+    /// Newline-joined directory listing of a path (M46).
+    pub fn list_names(&mut self, path: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        self.volume.list_names(path, out)
     }
 
     /// Convenience: open `path` and random-access-read at once.
@@ -2947,12 +2972,14 @@ pub struct SystemReport {
     pub udp_server: bool,
     /// Ring-3 file append proven (M45).
     pub file_append: bool,
+    /// Ring-3 directory listing proven (M46).
+    pub dir_list: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        33
+        34
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2991,6 +3018,7 @@ impl SystemReport {
             self.sysmon,
             self.udp_server,
             self.file_append,
+            self.dir_list,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3005,7 +3033,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 33] = [
+        const NAMES: [&str; 34] = [
             "storage",
             "isolation",
             "networking",
@@ -3039,6 +3067,7 @@ impl SystemReport {
             "sysmon",
             "udp_server",
             "file_append",
+            "dir_list",
         ];
         let flags = [
             self.storage,
@@ -3074,6 +3103,7 @@ impl SystemReport {
             self.sysmon,
             self.udp_server,
             self.file_append,
+            self.dir_list,
         ];
         NAMES
             .iter()
@@ -3463,6 +3493,32 @@ pub fn m45_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M45_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M46 ring-3 directory-list report
+/// frame ("M46P"): layout {magic, listing_bytes, checksum,
+/// pid}.
+pub const M46_FRAME_MAGIC: u32 = 0x4D34_3650;
+
+/// Byte length of the M46 report frame.
+pub const M46_FRAME_LEN: usize = 16;
+
+/// Wrapping byte-sum checksum over a directory listing,
+/// shared by the M46 app and the kernel (M46).
+pub fn m46_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M46 report frame against the expected pid,
+/// listing byte count, and checksum (M46).
+pub fn m46_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M46_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M46_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -12569,21 +12625,22 @@ mod tests {
             sysmon: true,
             udp_server: true,
             file_append: true,
+            dir_list: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 33);
-        assert_eq!(report.ok_count(), 33);
+        assert_eq!(report.total(), 34);
+        assert_eq!(report.ok_count(), 34);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 31);
+        assert_eq!(broken.ok_count(), 32);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12828,6 +12885,24 @@ mod tests {
             vfs.append_file("/EFI", b"x"),
             Err(StorageError::IsDirectory)
         ));
+        // Newline-joined listing (M46).
+        let mut listing = [0u8; 512];
+        let n = vfs.list_names("/", &mut listing).unwrap();
+        let text = core::str::from_utf8(&listing[..n]).unwrap();
+        assert!(text.contains("LOG.TXT\n"));
+        assert!(text.contains("BIG.BIN\n"));
+        assert!(text.contains("EFI\n"));
+        let n = vfs.list_names("/EFI", &mut listing).unwrap();
+        let text = core::str::from_utf8(&listing[..n]).unwrap();
+        assert!(text.contains("BOOT\n"));
+        // Listing a regular file is rejected; tiny buffers truncate.
+        assert!(matches!(
+            vfs.list_names("/LOG.TXT", &mut listing),
+            Err(StorageError::NotDirectory)
+        ));
+        let mut tiny = [0u8; 4];
+        let n = vfs.list_names("/", &mut tiny).unwrap();
+        assert!(n <= 4);
     }
 
     #[test]
@@ -13670,6 +13745,32 @@ mod tests {
         assert!(m45_response_valid(&frame, pid, 40, 4576));
         assert!(!m45_response_valid(&frame, pid + 1, 40, 4576));
         assert!(!m45_response_valid(&frame[..12], pid, 40, 4576));
+    }
+
+    #[test]
+    fn m46_frame_and_checksum() {
+        let sample = b"EFI\nSUPEROS.TXT\n";
+        assert_eq!(m46_checksum(sample), 1095);
+        assert_eq!(m46_checksum(b""), 0);
+        let pid: u32 = 20;
+        let mut frame = [0u8; M46_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M46_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(sample.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&1095u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m46_response_valid(&frame, pid, sample.len() as u32, 1095));
+        assert!(!m46_response_valid(
+            &frame,
+            pid + 1,
+            sample.len() as u32,
+            1095
+        ));
+        assert!(!m46_response_valid(
+            &frame[..12],
+            pid,
+            sample.len() as u32,
+            1095
+        ));
     }
 
     #[test]
