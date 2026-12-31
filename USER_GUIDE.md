@@ -28,9 +28,11 @@ qemu-system-x86_64 \
 
 Adding a second, blank disk (`if=ide,index=1`, 64 MiB) lets
 the installer write a fresh SuperOS installation onto it —
-see *Installing* below. The boot ends with a real ACPI
-power-off; on a bare machine the system simply powers down
-when it finishes.
+see *Installing* below. After the boot verification the
+desktop stays live on real keyboard/mouse input; type
+`poweroff` in the Terminal to shut the machine down (a
+real ACPI power-off — on a bare machine the system waits
+for you, then powers down).
 
 ## The desktop
 
@@ -66,6 +68,7 @@ Apps (double-click an icon, or use the Start menu):
 | `rmdir <dir>` | Remove an empty directory |
 | `install` | Run the installer (same as the Install app) |
 | `switch <user>` | Switch current user profile |
+| `poweroff` | Shut down the machine (ACPI S5) |
 
 `note`/`del` are real file operations: the file persists on
 the ESP and can be inspected in Files or from the host with

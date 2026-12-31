@@ -1,3 +1,15 @@
+# SuperOS 1.2.0 — Development Notes
+
+**M28 — Interactive session.** Boot no longer ends with an
+immediate power-off: after verification the desktop stays
+live, driven by real PS/2 keyboard/mouse interrupts, and
+the Terminal gains a `poweroff` command whose submission
+shuts the machine down through ACPI S5. The headless CI
+boots prove the whole path by typing `poweroff` through
+the QEMU monitor (`scripts/sendkeys.py`) — the same code
+path a user's keystrokes take. Version identity flips to
+**1.2.0 / Dev** for this cycle.
+
 # SuperOS 1.1.0 — Release Notes
 
 **M27 — SuperOS 1.1.0 Stable.** The post-1.0 feature
