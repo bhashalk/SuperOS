@@ -2980,12 +2980,14 @@ pub struct SystemReport {
     pub file_stat: bool,
     /// Ring-3 file rename proven (M50).
     pub file_rename: bool,
+    /// Ring-3 mkdir/rmdir proven (M51).
+    pub vfs_mkdir: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        37
+        38
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3028,6 +3030,7 @@ impl SystemReport {
             self.task_monitor,
             self.file_stat,
             self.file_rename,
+            self.vfs_mkdir,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3042,7 +3045,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 37] = [
+        const NAMES: [&str; 38] = [
             "storage",
             "isolation",
             "networking",
@@ -3080,6 +3083,7 @@ impl SystemReport {
             "task_monitor",
             "file_stat",
             "file_rename",
+            "vfs_mkdir",
         ];
         let flags = [
             self.storage,
@@ -3119,6 +3123,7 @@ impl SystemReport {
             self.task_monitor,
             self.file_stat,
             self.file_rename,
+            self.vfs_mkdir,
         ];
         NAMES
             .iter()
@@ -3602,6 +3607,41 @@ pub fn m50_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M50_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M51 ring-3 mkdir/rmdir report frame
+/// ("M51P"): layout {magic, ops, checksum, pid}.
+pub const M51_FRAME_MAGIC: u32 = 0x4D35_3150;
+
+/// Byte length of the M51 report frame.
+pub const M51_FRAME_LEN: usize = 16;
+
+/// Directory path the M51 proof creates from ring 3.
+pub const M51_DIR_PATH: &str = "/M51DIR";
+
+/// File seeded inside the M51 directory by the kernel.
+pub const M51_PROBE_PATH: &str = "/M51DIR/PROBE.TXT";
+
+/// Exact seeded content read back from the ring-3-created
+/// directory during the M51 proof.
+pub const M51_PROBE_TEXT: &[u8] = b"SuperOS M51 delete probe\n";
+
+/// Wrapping byte-sum checksum shared by the M51 app and
+/// the kernel-side verification (M51).
+pub fn m51_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M51 report frame against the expected pid,
+/// operation count, and checksum (M51).
+pub fn m51_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M51_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M51_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -12859,21 +12899,22 @@ mod tests {
             task_monitor: true,
             file_stat: true,
             file_rename: true,
+            vfs_mkdir: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 37);
-        assert_eq!(report.ok_count(), 37);
+        assert_eq!(report.total(), 38);
+        assert_eq!(report.ok_count(), 38);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 35);
+        assert_eq!(broken.ok_count(), 36);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -14036,6 +14077,22 @@ mod tests {
         assert!(m50_response_valid(&frame, pid, 1, 2141));
         assert!(!m50_response_valid(&frame, pid + 1, 1, 2141));
         assert!(!m50_response_valid(&frame[..12], pid, 1, 2141));
+    }
+
+    #[test]
+    fn m51_frame_and_checksum() {
+        assert_eq!(M51_PROBE_TEXT.len(), 25);
+        assert_eq!(m51_checksum(M51_PROBE_TEXT), 2137);
+        assert_eq!(m51_checksum(b""), 0);
+        let pid: u32 = 23;
+        let mut frame = [0u8; M51_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M51_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&3u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&2137u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m51_response_valid(&frame, pid, 3, 2137));
+        assert!(!m51_response_valid(&frame, pid + 1, 3, 2137));
+        assert!(!m51_response_valid(&frame[..12], pid, 3, 2137));
     }
 
     #[test]
