@@ -63,6 +63,7 @@ recorded in `docs/milestones/`).
 | M53       | Ring-3 File Delete Syscall        | ✅ Complete (CI run 52946909860) — SuperOS 1.9.0 Dev |
 | M54       | Detailed Directory Listing        | ✅ Complete (CI run 52948100498) |
 | M55       | Per-Task Working Directory        | ✅ Complete (CI run 52950694502) |
+| M56       | SuperOS 1.9.0 Release             | ✅ Complete (CI run 52951803214) — **1.9.0 released** |
 
 ## Notes
 
