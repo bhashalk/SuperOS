@@ -31,3 +31,4 @@ build_one user/m35_app.s user/m35_app.bin
 build_one user/m37_app.s user/m37_app.bin
 build_one user/m38_app.s user/m38_app.bin
 build_one user/m41_app.s user/m41_app.bin
+build_one user/m43_app.s user/m43_app.bin

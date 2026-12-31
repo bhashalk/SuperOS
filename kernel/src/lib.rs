@@ -2943,12 +2943,14 @@ pub struct SystemReport {
     pub net_http_client: bool,
     /// Desktop system monitor sampled + painted (M42).
     pub sysmon: bool,
+    /// Ring-3 UDP server echo proven (M43).
+    pub udp_server: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        31
+        32
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2985,6 +2987,7 @@ impl SystemReport {
             self.net_indicator,
             self.net_http_client,
             self.sysmon,
+            self.udp_server,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2999,7 +3002,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 31] = [
+        const NAMES: [&str; 32] = [
             "storage",
             "isolation",
             "networking",
@@ -3031,6 +3034,7 @@ impl SystemReport {
             "net_indicator",
             "net_http_client",
             "sysmon",
+            "udp_server",
         ];
         let flags = [
             self.storage,
@@ -3064,6 +3068,7 @@ impl SystemReport {
             self.net_indicator,
             self.net_http_client,
             self.sysmon,
+            self.udp_server,
         ];
         NAMES
             .iter()
@@ -3379,6 +3384,35 @@ pub fn m41_response_valid(frame: &[u8], pid: u32, len: u32, checksum: u32) -> bo
     frame.len() == M41_FRAME_LEN
         && u32::from_le_bytes(frame[0..4].try_into().unwrap()) == M41_FRAME_MAGIC
         && u32::from_le_bytes(frame[4..8].try_into().unwrap()) == len
+        && u32::from_le_bytes(frame[8..12].try_into().unwrap()) == checksum
+        && u32::from_le_bytes(frame[12..16].try_into().unwrap()) == pid
+}
+
+/// Frame magic for the M43 ring-3 UDP server report frame
+/// ("M43P"): layout {magic, echoed, checksum, pid}.
+pub const M43_FRAME_MAGIC: u32 = 0x4D34_3350;
+
+/// Byte length of the M43 report frame.
+pub const M43_FRAME_LEN: usize = 16;
+
+/// The exact probe the M43 host client sends the guest UDP
+/// server and expects echoed back byte-for-byte.
+pub const M43_PROBE_TEXT: &[u8] = b"SuperOS M43 UDP server!\n";
+
+/// Wrapping byte-sum checksum shared by the M43 app and
+/// the kernel-side verification (M43).
+pub fn m43_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M43 report frame (magic, echoed count,
+/// checksum, pid).
+pub fn m43_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    frame.len() == M43_FRAME_LEN
+        && u32::from_le_bytes(frame[0..4].try_into().unwrap()) == M43_FRAME_MAGIC
+        && u32::from_le_bytes(frame[4..8].try_into().unwrap()) == count
         && u32::from_le_bytes(frame[8..12].try_into().unwrap()) == checksum
         && u32::from_le_bytes(frame[12..16].try_into().unwrap()) == pid
 }
@@ -12353,21 +12387,22 @@ mod tests {
             net_indicator: true,
             net_http_client: true,
             sysmon: true,
+            udp_server: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 31);
-        assert_eq!(report.ok_count(), 31);
+        assert_eq!(report.total(), 32);
+        assert_eq!(report.ok_count(), 32);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 29);
+        assert_eq!(broken.ok_count(), 30);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -13369,6 +13404,22 @@ mod tests {
         assert!(m41_response_valid(&frame, pid, 90, 6826));
         assert!(!m41_response_valid(&frame, pid + 1, 90, 6826));
         assert!(!m41_response_valid(&frame[..12], pid, 90, 6826));
+    }
+
+    #[test]
+    fn m43_frame_and_checksum() {
+        assert_eq!(M43_PROBE_TEXT.len(), 24);
+        assert_eq!(m43_checksum(M43_PROBE_TEXT), 1904);
+        assert_eq!(m43_checksum(b""), 0);
+        let pid: u32 = 18;
+        let mut frame = [0u8; M43_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M43_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&24u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&1904u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m43_response_valid(&frame, pid, 24, 1904));
+        assert!(!m43_response_valid(&frame, pid + 1, 24, 1904));
+        assert!(!m43_response_valid(&frame[..12], pid, 24, 1904));
     }
 
     #[test]
