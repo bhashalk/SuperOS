@@ -4763,6 +4763,12 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
             // Returns the request length or MAX.
             let port32 = a1 as u32;
             let resp_len = (a1 >> 32) as usize;
+            use core::fmt::Write as _;
+            let _ = write!(
+                SerialPort,
+                "M38DBG args a1={:#x} a2={:#x} a3={} a4={:#x}\n",
+                a1, a2, a3, a4
+            );
             if port32 == 0
                 || port32 > 65535
                 || resp_len == 0
@@ -4792,6 +4798,12 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 let mut last_retransmit = ticks_now();
                 loop {
                     if ticks_past(deadline) || listener.reset_seen() {
+                        let _ = write!(
+                            SerialPort,
+                            "M38DBG accept timeout state={:?} rst={}\n",
+                            listener.state(),
+                            listener.reset_seen()
+                        );
                         return None;
                     }
                     if let Some(n) = stack.nic.rx_poll_into(&mut *frame) {
@@ -4829,6 +4841,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     }
                     let rx_len = listener.received().len();
                     if rx_len > cap {
+                        let _ = write!(SerialPort, "M38DBG req too big {}\n", rx_len);
                         return None;
                     }
                     if rx_len > 0
@@ -4847,8 +4860,19 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 // and deliver the request once the flight
                 // is fully ACKed.
                 if listener.queue_data(&data[..resp_len]).is_err() {
+                    let _ = write!(
+                        SerialPort,
+                        "M38DBG queue failed state={:?}\n",
+                        listener.state()
+                    );
                     return None;
                 }
+                let _ = write!(
+                    SerialPort,
+                    "M38DBG phase2 done req_len={} state={:?}\n",
+                    req_len,
+                    listener.state()
+                );
                 {
                     let peer_ip = listener.remote_ip();
                     let mut emit = |segment: &[u8]| {
