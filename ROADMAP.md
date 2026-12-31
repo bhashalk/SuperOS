@@ -60,6 +60,7 @@ recorded in `docs/milestones/`).
 | M50       | Ring-3 File Rename Syscall        | ✅ Complete (CI run 52937762447) |
 | M51       | Ring-3 Mkdir/Rmdir Syscalls       | ✅ Complete (CI run 52941590036) |
 | M52       | SuperOS 1.8.0 Release             | ✅ Complete (CI run 52942630517) — **1.8.0 released** |
+| M53       | Ring-3 File Delete Syscall        | ✅ Complete (CI run 52946909860) — SuperOS 1.9.0 Dev |
 
 ## Notes
 
