@@ -2418,6 +2418,14 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.ok_count(),
         report.total()
     );
+    let _ = writeln!(
+        serial,
+        "M40: stable verified ok={} (version {}, subsystems {}/{})",
+        all_ok && rounds_ok == 8,
+        SUPEROS_VERSION_STR,
+        report.ok_count(),
+        report.total()
+    );
     all_ok
 }
 

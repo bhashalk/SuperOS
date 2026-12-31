@@ -179,6 +179,7 @@ gate_log() {
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   grep -q "M36: stable verified ok=true" "$log" || gate_fail "M36 stable verification missing"
+  grep -q "M40: stable verified ok=true" "$log" || gate_fail "M40 stable verification missing"
   [ "$QEMU_RC" -eq 0 ] || gate_fail "ACPI S5 did not power off QEMU (rc=$QEMU_RC, expected 0)"
   if [ "$require_m17" = "1" ]; then
     grep -q "M17: installer ok=true" "$log" || gate_fail "M17 installer verification missing"

@@ -1,3 +1,21 @@
+# SuperOS 1.5.0 — Release Notes
+
+**M40 — SuperOS 1.5.0 Stable.** The ring-3 services and live
+desktop release, built on the 1.4.0 base:
+
+- **M37** adds `SYS_DNS_RESOLVE`: ring-3 apps resolve names
+  through the SLIRP DNS service via the retained stack,
+  proven by resolving `example.com` from a parked app.
+- **M38** adds `SYS_TCP_SERVE_HTTP`: the first four-argument
+  syscall; ring-3 apps accept TCP connections and serve
+  real HTTP/1.0 responses, proven against a host client
+  over SLIRP hostfwd.
+- **M39** adds the desktop network indicator: a live
+  taskbar status dot + IPv4 address driven by the stack's
+  gateway-resolution state, repainted in the session loop.
+
+`artifacts/super-os-1.5.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.4.0 — Release Notes
 
 **M36 — SuperOS 1.4.0 Stable.** The ring-3 TCP server release,
