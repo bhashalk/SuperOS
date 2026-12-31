@@ -3348,8 +3348,6 @@ pub fn m37_response_valid(frame: &[u8], pid: u32) -> bool {
         && rd(12) == pid
 }
 
-/// Frame magic for the M38 ring-3 HTTP report frame
-
 /// M41 frame magic ("M41P"): ring-3 HTTP client report.
 pub const M41_FRAME_MAGIC: u32 = 0x4D34_3150;
 
@@ -3380,6 +3378,7 @@ pub fn m41_response_valid(frame: &[u8], pid: u32, len: u32, checksum: u32) -> bo
         && u32::from_le_bytes(frame[12..16].try_into().unwrap()) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
+/// Frame magic for the M38 ring-3 HTTP report frame
 pub const M38_FRAME_MAGIC: u32 = 0x4D33_3850;
 
 /// Byte length of the M38 report frame (magic, request
@@ -13178,7 +13177,7 @@ mod tests {
     fn m41_frame_and_checksum() {
         assert_eq!(M41_EXPECTED_RESPONSE.len(), 90);
         assert_eq!(m41_checksum(M41_EXPECTED_RESPONSE), 6826);
-        let pid = 17;
+        let pid: u32 = 17;
         let mut frame = [0u8; M41_FRAME_LEN];
         frame[0..4].copy_from_slice(&M41_FRAME_MAGIC.to_le_bytes());
         frame[4..8].copy_from_slice(&90u32.to_le_bytes());
