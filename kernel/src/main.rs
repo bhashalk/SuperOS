@@ -46,29 +46,30 @@ use superos_kernel::{
     find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
     gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
     ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid, m29_checksum,
-    m29_response_valid, m30_checksum, m30_response_valid, make_idt_entry, memory_map_summary,
-    pack_m18_request, pack_pixel, page_entry, page_fault_action, page_table_pointer,
-    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
-    parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
-    parse_logical_processors, parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base,
-    pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample,
-    speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response, user_pt_index,
-    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
-    BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo,
-    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry,
-    Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr,
-    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig,
-    SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager,
-    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER,
-    CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN,
-    M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT,
-    M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
-    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE,
-    SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
-    USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    m29_response_valid, m30_checksum, m30_response_valid, m32_checksum, m32_response_valid,
+    make_idt_entry, memory_map_summary, pack_m18_request, pack_pixel, page_entry,
+    page_fault_action, page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify,
+    parse_dhcp, parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4,
+    parse_leaf1, parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_udp,
+    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
+    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response,
+    user_pt_index, user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify,
+    BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction,
+    DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction,
+    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent,
+    MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
+    SuperOsConfig, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
+    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
+    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
+    M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH,
+    M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC,
+    M32_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
+    SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TITLE_BAR_H,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2087,9 +2088,46 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M32 ring-3 TCP: the tcp app connected to the host
+    //    echo service via SYS_TCP_ROUNDTRIP, verified the
+    //    echoed bytes in its buffer, and reported
+    //    {magic, sent, checksum, pid}. In the degraded boot
+    //    the peer never answers and the app exits without
+    //    reporting (bounded wait below).
+    {
+        let mut req = [0u8; M32_FRAME_LEN];
+        req[0..4].copy_from_slice(&M32_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M32_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let mut frame = [0u8; M32_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 900 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        report.net_tcp = sent
+            && got == M32_FRAME_LEN as u64
+            && m32_response_valid(
+                &frame,
+                M32_APP_TASK_ID as u32,
+                M32_PROBE_TEXT.len() as u32,
+                m32_checksum(M32_PROBE_TEXT),
+            );
+        let _ = writeln!(
+            serial,
+            "M32: ring-3 tcp app pid={} bytes={} ok={}",
+            M32_APP_TASK_ID,
+            M32_PROBE_TEXT.len(),
+            report.net_tcp
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2114,7 +2152,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.live_session,
         report.user_app,
         report.file_write,
-        report.net_syscall
+        report.net_syscall,
+        report.net_tcp
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -3228,11 +3267,11 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 12;
+const MAX_TASKS: usize = 13;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
-/// and the seven ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
-/// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app).
-const BSP_TASK_COUNT: usize = 12;
+/// and the eight ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
+/// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app, 12 M32 app).
+const BSP_TASK_COUNT: usize = 13;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3570,8 +3609,10 @@ const M29_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 5;
 const M29_APP_SLOT: usize = 5;
 const M30_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 6;
 const M30_APP_SLOT: usize = 6;
+const M32_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 7;
+const M32_APP_SLOT: usize = 7;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 7;
+const USER_TASK_COUNT: usize = 8;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3592,6 +3633,10 @@ static M29_APP_PROGRAM: &[u8] = include_bytes!("../../user/m29_app.bin");
 /// in ipc_recv, round-trips a UDP probe to the host echo
 /// service via SYS_UDP_ROUNDTRIP, reports, then exits.
 static M30_APP_PROGRAM: &[u8] = include_bytes!("../../user/m30_app.bin");
+/// M32 ring-3 TCP application (`user/m32_app.s`): parks in
+/// ipc_recv, round-trips a TCP probe to the host echo
+/// service via SYS_TCP_ROUNDTRIP, reports, then exits.
+static M32_APP_PROGRAM: &[u8] = include_bytes!("../../user/m32_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -3605,6 +3650,7 @@ const SYS_IPC_RECV: u64 = 5;
 const SYS_READ_FILE: u64 = 6;
 const SYS_WRITE_FILE: u64 = 7;
 const SYS_UDP_ROUNDTRIP: u64 = 8;
+const SYS_TCP_ROUNDTRIP: u64 = 9;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -4109,6 +4155,129 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                     }
                 }
                 None
+            });
+            match outcome {
+                Some(Some(rlen)) => rlen as u64,
+                _ => u64::MAX,
+            }
+        }
+        SYS_TCP_ROUNDTRIP => {
+            // a1 = (dst_port << 32) | dst_ip (LE bytes),
+            // a2 = buffer (payload in, echo back over it),
+            // a3 = payload length (<= 512). Opens a TCP
+            // connection through the retained stack, sends
+            // the payload, waits (bounded) for the echo,
+            // writes it back over the user buffer, and
+            // closes. Returns the echoed length or MAX.
+            if a3 == 0 || a3 > 512 || !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let dst_ip: Ipv4Addr = (a1 as u32).to_le_bytes();
+            let dst_port = (a1 >> 32) as u16;
+            if dst_port == 0 {
+                return u64::MAX;
+            }
+            let len = a3 as usize;
+            let outcome = with_net_stack(|stack| {
+                // SAFETY: NET_STACK_LOCK held by with_net_stack
+                // serializes the static buffers; every access
+                // happens inside this closure.
+                let data = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_DATA) };
+                let frame = unsafe { &mut *core::ptr::addr_of_mut!(UDP_RX_FRAME) };
+                for (i, slot) in data.iter_mut().take(len).enumerate() {
+                    // SAFETY: the buffer range was validated above.
+                    *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
+                }
+                let mut client = TcpClient::new(stack.ip, 39_131, dst_ip, dst_port, 0x5EED_0032);
+                if client.queue_data(&data[..len]).is_err() {
+                    return None;
+                }
+                {
+                    let mut emit = |segment: &[u8]| {
+                        let _ = stack.send_tcp_segment(segment, dst_ip);
+                    };
+                    client.connect(&mut emit);
+                }
+                let deadline = tick_deadline(600);
+                let mut last_retransmit = ticks_now();
+                let mut close_sent = false;
+                loop {
+                    if ticks_past(deadline) || client.reset_seen() {
+                        return None;
+                    }
+                    if let Some(n) = stack.nic.rx_poll_into(&mut *frame) {
+                        let _ = stack.handle_frame(&frame[..n], Some(&mut client));
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                    match client.state() {
+                        TcpState::Established => {
+                            if client.received().len() >= len {
+                                let take = core::cmp::min(client.received().len(), data.len());
+                                data[..take].copy_from_slice(&client.received()[..take]);
+                                let rlen = client.received().len();
+                                for (i, &b) in data.iter().take(take).enumerate() {
+                                    // SAFETY: the range was validated above.
+                                    unsafe {
+                                        core::ptr::write_volatile((a2 as *mut u8).add(i), b);
+                                    }
+                                }
+                                let mut emit = |segment: &[u8]| {
+                                    let _ = stack.send_tcp_segment(segment, dst_ip);
+                                };
+                                client.close(&mut emit);
+                                return Some(rlen);
+                            }
+                            if !close_sent
+                                && client.send_unacked() > 0
+                                && ticks_since(last_retransmit) >= 80
+                            {
+                                let mut emit = |segment: &[u8]| {
+                                    let _ = stack.send_tcp_segment(segment, dst_ip);
+                                };
+                                client.retransmit(&mut emit);
+                                last_retransmit = ticks_now();
+                            }
+                        }
+                        TcpState::SynSent => {
+                            if ticks_since(last_retransmit) >= 60 {
+                                let mut emit = |segment: &[u8]| {
+                                    let _ = stack.send_tcp_segment(segment, dst_ip);
+                                };
+                                client.retransmit(&mut emit);
+                                last_retransmit = ticks_now();
+                            }
+                        }
+                        TcpState::CloseWait => {
+                            if !close_sent {
+                                let mut emit = |segment: &[u8]| {
+                                    let _ = stack.send_tcp_segment(segment, dst_ip);
+                                };
+                                client.close(&mut emit);
+                                close_sent = true;
+                                last_retransmit = ticks_now();
+                            }
+                        }
+                        TcpState::Closed | TcpState::TimeWait => {
+                            if client.received().len() >= len {
+                                let take = core::cmp::min(client.received().len(), data.len());
+                                data[..take].copy_from_slice(&client.received()[..take]);
+                                let rlen = client.received().len();
+                                for (i, &b) in data.iter().take(take).enumerate() {
+                                    // SAFETY: the range was validated above.
+                                    unsafe {
+                                        core::ptr::write_volatile((a2 as *mut u8).add(i), b);
+                                    }
+                                }
+                                return Some(rlen);
+                            }
+                            if client.state() == TcpState::Closed {
+                                return None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             });
             match outcome {
                 Some(Some(rlen)) => rlen as u64,
@@ -4735,6 +4904,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(M26_APP_TASK_ID, M26_APP_SLOT, M26_APP_PROGRAM, b"");
     create_user_task(M29_APP_TASK_ID, M29_APP_SLOT, M29_APP_PROGRAM, b"");
     create_user_task(M30_APP_TASK_ID, M30_APP_SLOT, M30_APP_PROGRAM, b"");
+    create_user_task(M32_APP_TASK_ID, M32_APP_SLOT, M32_APP_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M26: ring-3 file app task {} created (slot {})",
@@ -4749,6 +4919,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M30: ring-3 net app task {} created (slot {})",
         M30_APP_TASK_ID, M30_APP_SLOT
+    );
+    let _ = writeln!(
+        serial,
+        "M32: ring-3 tcp app task {} created (slot {})",
+        M32_APP_TASK_ID, M32_APP_SLOT
     );
     let _ = writeln!(
         serial,
@@ -4917,6 +5092,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             user_app: false,
             file_write: false,
             net_syscall: false,
+            net_tcp: false,
         },
     );
 
@@ -7792,7 +7968,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 1.2.0 kernel",
+        "SuperOS 1.3.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7927,7 +8103,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.2.0 (M31 Stable Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.3.0 (M32 Dev)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -8184,7 +8360,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("1.2.0") {
+                if line.contains("1.3.0") {
                     saw_version = true;
                 }
             }
