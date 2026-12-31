@@ -2922,12 +2922,15 @@ pub struct SystemReport {
     /// Ring-3 service application answered both IPC rounds
     /// with valid checksums (M18).
     pub user_app: bool,
+    /// Ring-3 file-write syscall proven (write + read-back +
+    /// cleanup delete) (M29).
+    pub file_write: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        21
+        22
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2954,6 +2957,7 @@ impl SystemReport {
             self.file_syscall,
             self.live_session,
             self.user_app,
+            self.file_write,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2968,7 +2972,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 21] = [
+        const NAMES: [&str; 22] = [
             "storage",
             "isolation",
             "networking",
@@ -2990,6 +2994,7 @@ impl SystemReport {
             "file_syscall",
             "live_session",
             "user_app",
+            "file_write",
         ];
         let flags = [
             self.storage,
@@ -3013,6 +3018,7 @@ impl SystemReport {
             self.file_syscall,
             self.live_session,
             self.user_app,
+            self.file_write,
         ];
         NAMES
             .iter()
@@ -3132,6 +3138,38 @@ pub fn m26_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M26_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M29 ring-3 file-write report frame
+/// ("M29P"), following the M26 frame layout.
+pub const M29_FRAME_MAGIC: u32 = 0x4D32_3950;
+
+/// Byte length of the M29 report frame (magic, written,
+/// checksum, pid).
+pub const M29_FRAME_LEN: usize = 16;
+
+/// ESP path the M29 app creates through SYS_WRITE_FILE.
+pub const M29_PATH: &str = "/M29OUT.TXT";
+
+/// Exact payload the M29 app writes to `/M29OUT.TXT`.
+pub const M29_PROBE_TEXT: &[u8] = b"SuperOS M29 ring-3 file write probe\n";
+
+/// Wrapping byte-sum checksum shared by the M29 app and the
+/// kernel-side verification (M29).
+pub fn m29_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M29 report frame against the expected pid,
+/// written count, and checksum (M29).
+pub fn m29_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M29_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M29_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -11569,21 +11607,22 @@ mod tests {
             file_syscall: true,
             live_session: true,
             user_app: true,
+            file_write: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 21);
-        assert_eq!(report.ok_count(), 21);
+        assert_eq!(report.total(), 22);
+        assert_eq!(report.ok_count(), 22);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 19);
+        assert_eq!(broken.ok_count(), 20);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12181,5 +12220,23 @@ mod tests {
             DesktopAction::PoweroffRequest
         );
         assert!(term_has(&desk, "poweroff: shutting down"));
+    }
+
+    #[test]
+    fn m29_frame_and_checksum() {
+        assert_eq!(M29_PROBE_TEXT.len(), 36);
+        assert_eq!(m29_checksum(M29_PROBE_TEXT), 3078);
+        assert_eq!(m29_checksum(b""), 0);
+        let mut frame = [0u8; M29_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M29_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(M29_PROBE_TEXT.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&m29_checksum(M29_PROBE_TEXT).to_le_bytes());
+        frame[12..16].copy_from_slice(&10u32.to_le_bytes());
+        assert!(m29_response_valid(&frame, 10, 36, 3078));
+        assert!(!m29_response_valid(&frame, 9, 36, 3078));
+        assert!(!m29_response_valid(&frame[..8], 10, 36, 3078));
+        let mut bad = frame;
+        bad[0] ^= 0xFF;
+        assert!(!m29_response_valid(&bad, 10, 36, 3078));
     }
 }

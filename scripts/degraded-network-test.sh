@@ -79,5 +79,6 @@ grep -q "DHCP timed out - static fallback" "$LOG" || fail "DHCP-fail static fall
 grep -q "M21: degraded networking (continuing boot)" "$LOG" || fail "degraded networking marker missing"
 grep -q "SUPEROS_BOOT_OK" "$LOG" || fail "boot-ok marker missing"
 grep -q "M28: live session.*ok=true" "$LOG" || fail "M28 live session missing"
+grep -q "M29: ring-3 write app.*ok=true" "$LOG" || fail "M29 ring-3 file write missing"
 [ "$rc" -eq 0 ] || fail "QEMU did not power off via S5 (rc=$rc)"
 echo "DEGRADED-NET PASS: DHCP timeout -> static fallback -> degraded boot -> S5 power-off"
