@@ -52,6 +52,7 @@ recorded in `docs/milestones/`).
 | M42       | Desktop System Monitor            | ✅ Complete (CI run 52925083809) — SuperOS 1.6.0 Dev |
 | M43       | Ring-3 UDP Server Echo Syscall    | ✅ Complete (CI run 52926898425) — SuperOS 1.6.0 Dev |
 | M44       | SuperOS 1.6.0 Release             | ✅ Complete (CI run 52927852527) — **1.6.0 released** |
+| M45       | Ring-3 File Append Syscall        | ✅ Complete (CI run 52929973459) — SuperOS 1.7.0 Dev |
 
 ## Notes
 
