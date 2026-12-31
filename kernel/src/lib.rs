@@ -2978,12 +2978,14 @@ pub struct SystemReport {
     pub task_monitor: bool,
     /// Ring-3 file stat proven (M49).
     pub file_stat: bool,
+    /// Ring-3 file rename proven (M50).
+    pub file_rename: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        36
+        37
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3025,6 +3027,7 @@ impl SystemReport {
             self.dir_list,
             self.task_monitor,
             self.file_stat,
+            self.file_rename,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3039,7 +3042,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 36] = [
+        const NAMES: [&str; 37] = [
             "storage",
             "isolation",
             "networking",
@@ -3076,6 +3079,7 @@ impl SystemReport {
             "dir_list",
             "task_monitor",
             "file_stat",
+            "file_rename",
         ];
         let flags = [
             self.storage,
@@ -3114,6 +3118,7 @@ impl SystemReport {
             self.dir_list,
             self.task_monitor,
             self.file_stat,
+            self.file_rename,
         ];
         NAMES
             .iter()
@@ -3563,6 +3568,40 @@ pub fn m49_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M49_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M50 ring-3 file-rename report frame
+/// ("M50P"): layout {magic, renamed, checksum, pid}.
+pub const M50_FRAME_MAGIC: u32 = 0x4D35_3050;
+
+/// Byte length of the M50 report frame.
+pub const M50_FRAME_LEN: usize = 16;
+
+/// Seeded source path for the M50 rename proof.
+pub const M50_OLD_PATH: &str = "/M50OLD.TXT";
+
+/// Destination path the M50 app renames the seed to.
+pub const M50_NEW_PATH: &str = "/M50NEW.TXT";
+
+/// Exact seeded content preserved across the rename.
+pub const M50_PROBE_TEXT: &[u8] = b"SuperOS M50 rename probe\n";
+
+/// Wrapping byte-sum checksum shared by the M50 app and
+/// the kernel-side verification (M50).
+pub fn m50_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M50 report frame against the expected pid,
+/// renamed count, and checksum (M50).
+pub fn m50_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M50_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M50_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -12819,21 +12858,22 @@ mod tests {
             dir_list: true,
             task_monitor: true,
             file_stat: true,
+            file_rename: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 36);
-        assert_eq!(report.ok_count(), 36);
+        assert_eq!(report.total(), 37);
+        assert_eq!(report.ok_count(), 37);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 34);
+        assert_eq!(broken.ok_count(), 35);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -13980,6 +14020,22 @@ mod tests {
         assert!(m49_response_valid(&frame, pid, 23, 1961));
         assert!(!m49_response_valid(&frame, pid + 1, 23, 1961));
         assert!(!m49_response_valid(&frame[..12], pid, 23, 1961));
+    }
+
+    #[test]
+    fn m50_frame_and_checksum() {
+        assert_eq!(M50_PROBE_TEXT.len(), 25);
+        assert_eq!(m50_checksum(M50_PROBE_TEXT), 2141);
+        assert_eq!(m50_checksum(b""), 0);
+        let pid: u32 = 22;
+        let mut frame = [0u8; M50_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M50_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&2141u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m50_response_valid(&frame, pid, 1, 2141));
+        assert!(!m50_response_valid(&frame, pid + 1, 1, 2141));
+        assert!(!m50_response_valid(&frame[..12], pid, 1, 2141));
     }
 
     #[test]
