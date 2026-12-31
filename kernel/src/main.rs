@@ -2306,7 +2306,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         let mut frame = [0u8; M41_FRAME_LEN];
         let start = LAPIC_TICKS.load(Ordering::Relaxed);
         let mut got = u64::MAX;
-        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 8000 {
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 3600 {
             got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
             if got != u64::MAX {
                 break;
@@ -5060,7 +5060,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     };
                     client.connect(&mut emit);
                 }
-                let deadline = tick_deadline(1500);
+                let deadline = tick_deadline(600);
                 let mut last_retransmit = ticks_now();
                 let mut last_rx_change = ticks_now();
                 let mut last_rx_len = 0usize;
