@@ -1,3 +1,19 @@
+# SuperOS 1.8.0 — Release Notes
+
+**M52 — SuperOS 1.8.0 Stable.** The ring-3 file-management
+release, built on the 1.7.0 base:
+
+- **M49** adds `SYS_FILE_STAT`: ring-3 apps inspect ESP
+  entries (size, first cluster, attribute) without opening
+  them, proven by a seed/stat/read-back parked app.
+- **M50** adds `SYS_RENAME_FILE`: ring-3 apps rename/move
+  ESP entries, proven byte-exact across the rename.
+- **M51** adds `SYS_MKDIR`/`SYS_RMDIR`: ring-3 apps create
+  and remove empty directories, proven by a three-stage
+  mkdir/seed/read/rmdir protocol.
+
+`artifacts/super-os-1.8.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.7.0 — Release Notes
 
 **M48 — SuperOS 1.7.0 Stable.** The ring-3 file-services
