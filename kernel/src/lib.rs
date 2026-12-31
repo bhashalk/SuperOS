@@ -2937,12 +2937,14 @@ pub struct SystemReport {
     pub dns_resolve: bool,
     /// Ring-3 TCP HTTP serve proven (M38).
     pub http_serve: bool,
+    /// Desktop network indicator sampled + painted (M39).
+    pub net_indicator: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        28
+        29
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2976,6 +2978,7 @@ impl SystemReport {
             self.net_ping,
             self.dns_resolve,
             self.http_serve,
+            self.net_indicator,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2990,7 +2993,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 28] = [
+        const NAMES: [&str; 29] = [
             "storage",
             "isolation",
             "networking",
@@ -3019,6 +3022,7 @@ impl SystemReport {
             "net_ping",
             "dns_resolve",
             "http_serve",
+            "net_indicator",
         ];
         let flags = [
             self.storage,
@@ -3049,6 +3053,7 @@ impl SystemReport {
             self.net_ping,
             self.dns_resolve,
             self.http_serve,
+            self.net_indicator,
         ];
         NAMES
             .iter()
@@ -6853,6 +6858,35 @@ pub const START_MENU: [MenuEntry; 5] = [
 
 /// Format seconds as `HH:MM:SS` (hours wrap at 24) into `buf`;
 /// returns the byte count written (8 when buf is large enough).
+/// Format a dotted-quad IPv4 address into `out`
+/// (at most "255.255.255.255"); returns the byte length.
+pub fn format_ipv4(ip: Ipv4Addr, out: &mut [u8; 16]) -> usize {
+    let mut n = 0;
+    for (i, octet) in ip.iter().enumerate() {
+        if i > 0 {
+            out[n] = b'.';
+            n += 1;
+        }
+        let mut v = u32::from(*octet);
+        let mut digits = [0u8; 3];
+        let mut d = 0;
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            out[n] = digits[d];
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn format_hms(secs: u32, buf: &mut [u8]) -> usize {
     if buf.len() < 8 {
         return 0;
@@ -7429,6 +7463,32 @@ pub fn window_close_rect(win: &Window) -> Rect {
     Rect::new(win.rect.right() - 16, win.rect.y + 8, 12, 12)
 }
 
+/// Taskbar network indicator state (M39): whether the
+/// stack has an IPv4 address and has resolved its gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NetIndicator {
+    /// No IPv4 configured (no link, DHCP, or fallback).
+    Offline = 0,
+    /// IPv4 configured, gateway not yet ARP-resolved.
+    Local = 1,
+    /// IPv4 configured and gateway resolved (reachable).
+    Online = 2,
+}
+
+impl NetIndicator {
+    /// Derive the indicator from stack facts.
+    pub fn from_parts(ip_configured: bool, gateway_resolved: bool) -> Self {
+        if !ip_configured {
+            NetIndicator::Offline
+        } else if gateway_resolved {
+            NetIndicator::Online
+        } else {
+            NetIndicator::Local
+        }
+    }
+}
+
 /// The desktop shell: window manager + icons + taskbar +
 /// start menu + per-app window contents.
 #[derive(Clone, Debug)]
@@ -7440,6 +7500,8 @@ pub struct Desktop {
     selected_icon: Option<u32>,
     start_open: bool,
     clock_secs: u32,
+    net_indicator: NetIndicator,
+    net_ip: Ipv4Addr,
     window_apps: [Option<(u32, AppKind)>; MAX_WINDOWS],
     sys: SystemInfo,
     terminal_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
@@ -7499,6 +7561,8 @@ impl Desktop {
             selected_icon: None,
             start_open: false,
             clock_secs: 0,
+            net_indicator: NetIndicator::Offline,
+            net_ip: [0, 0, 0, 0],
             window_apps: [None; MAX_WINDOWS],
             sys: SystemInfo::EMPTY,
             terminal_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
@@ -7598,6 +7662,12 @@ impl Desktop {
     /// Set the taskbar clock (seconds since boot).
     pub fn set_clock_secs(&mut self, secs: u32) {
         self.clock_secs = secs;
+    }
+
+    /// Set the taskbar network indicator (M39).
+    pub fn set_net_status(&mut self, state: NetIndicator, ip: Ipv4Addr) {
+        self.net_indicator = state;
+        self.net_ip = ip;
     }
 
     /// Terminal window text lines (truncated to fit).
@@ -8572,6 +8642,33 @@ impl Desktop {
         let n = format_hms(self.clock_secs, &mut clock);
         if let Ok(text) = core::str::from_utf8(&clock[..n]) {
             fb.draw_text(w - 118, y0 + 8, text, &font, rgb(240, 244, 248));
+        }
+        // M39 network indicator: status dot + address (or
+        // "NO NET") left of the clock, right-aligned to a
+        // fixed gutter so the clock never shifts position.
+        let dot_color = match self.net_indicator {
+            NetIndicator::Online => rgb(34, 197, 94),
+            NetIndicator::Local => rgb(245, 158, 11),
+            NetIndicator::Offline => rgb(100, 116, 139),
+        };
+        let mut net_buf = [0u8; 16];
+        let net_len = match self.net_indicator {
+            NetIndicator::Offline => {
+                net_buf[..6].copy_from_slice(b"NO NET");
+                6
+            }
+            _ => format_ipv4(self.net_ip, &mut net_buf),
+        };
+        let text_w = net_len as i32 * font.width as i32;
+        let text_x = w - 118 - 16 - text_w;
+        fb.fill_rect(text_x - 24, y0 + 10, 12, 12, dot_color);
+        if let Ok(text) = core::str::from_utf8(&net_buf[..net_len]) {
+            let text_color = if self.net_indicator == NetIndicator::Offline {
+                rgb(148, 163, 184)
+            } else {
+                rgb(240, 244, 248)
+            };
+            fb.draw_text(text_x, y0 + 8, text, &font, text_color);
         }
     }
 
@@ -11034,6 +11131,49 @@ mod tests {
     }
 
     #[test]
+    fn net_indicator_derivation_and_render() {
+        assert_eq!(
+            NetIndicator::from_parts(false, false),
+            NetIndicator::Offline
+        );
+        assert_eq!(NetIndicator::from_parts(false, true), NetIndicator::Offline);
+        assert_eq!(NetIndicator::from_parts(true, false), NetIndicator::Local);
+        assert_eq!(NetIndicator::from_parts(true, true), NetIndicator::Online);
+
+        let mut buf = [0u8; 16];
+        let n = format_ipv4([10, 0, 2, 15], &mut buf);
+        assert_eq!(&buf[..n], b"10.0.2.15");
+        let n = format_ipv4([0, 0, 0, 0], &mut buf);
+        assert_eq!(&buf[..n], b"0.0.0.0");
+        let n = format_ipv4([255, 255, 255, 255], &mut buf);
+        assert_eq!(&buf[..n], b"255.255.255.255");
+
+        // Render probes at 1024x768: the dot sits left of the
+        // right-aligned indicator text (font cell 16 px). For
+        // "10.0.2.15" (9 chars) text_x = 1024-118-16-144 = 746,
+        // dot_x = 722. For "NO NET" (6 chars) dot_x = 770.
+        let (mut desk, _c, _f, _t) = demo_desktop();
+        let y0 = 768 - TASKBAR_H;
+        let render = |desk: &mut Desktop| {
+            let mut px = vec![0u32; 1024 * 768];
+            let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+            desk.render(&mut fb, &DEFAULT_THEME);
+            fb.get_pixel(728, y0 + 16)
+        };
+        desk.set_net_status(NetIndicator::Online, [10, 0, 2, 15]);
+        assert_eq!(render(&mut desk), Some(rgb(34, 197, 94)));
+        desk.set_net_status(NetIndicator::Local, [10, 0, 2, 15]);
+        assert_eq!(render(&mut desk), Some(rgb(245, 158, 11)));
+        desk.set_net_status(NetIndicator::Offline, [0, 0, 0, 0]);
+        assert_eq!(render(&mut desk), Some(rgb(15, 23, 42))); // dot moved
+                                                              // Offline dot at its own position is grey.
+        let mut px = vec![0u32; 1024 * 768];
+        let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+        assert_eq!(fb.get_pixel(776, y0 + 16), Some(rgb(100, 116, 139)));
+    }
+
+    #[test]
     fn desktop_render_scene_probes() {
         let (mut desk, _computer, _folder, _txt) = demo_desktop();
         desk.set_clock_secs(3723); // 01:02:03
@@ -11994,21 +12134,22 @@ mod tests {
             net_ping: true,
             dns_resolve: true,
             http_serve: true,
+            net_indicator: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 28);
-        assert_eq!(report.ok_count(), 28);
+        assert_eq!(report.total(), 29);
+        assert_eq!(report.ok_count(), 29);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 26);
+        assert_eq!(broken.ok_count(), 27);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 

@@ -59,18 +59,18 @@ use superos_kernel::{
     BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo,
     DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry,
     Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr,
-    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig,
-    SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager,
-    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER,
-    CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN,
-    M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT,
-    M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT,
-    M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, M35_FRAME_LEN, M35_FRAME_MAGIC, M37_FRAME_LEN,
-    M37_FRAME_MAGIC, M38_FRAME_LEN, M38_FRAME_MAGIC, M38_REQUEST_TEXT, MAX_CPUS, PAGE_PRESENT,
-    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME,
+    MousePacket, MouseState, NetIndicator, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
+    SuperOsConfig, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
+    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
+    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
+    M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH,
+    M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC,
+    M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, M35_FRAME_LEN, M35_FRAME_MAGIC,
+    M37_FRAME_LEN, M37_FRAME_MAGIC, M38_FRAME_LEN, M38_FRAME_MAGIC, M38_REQUEST_TEXT, MAX_CPUS,
+    PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME,
     SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H,
     USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
     USER_VADDR_LIMIT,
@@ -2268,9 +2268,34 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M39 desktop network indicator: sample the retained
+    //    stack (publishing the snapshot the taskbar painter
+    //    consumes live) and check it against the environment:
+    //    online when networking verified; never online in the
+    //    degraded boot (static fallback, gateway unresolved).
+    {
+        let (state, ip) = with_net_stack(|stack| {
+            stack.publish_net_indicator();
+            stack.net_indicator()
+        })
+        .unwrap_or_else(desktop_net_snapshot);
+        let online = state == NetIndicator::Online;
+        report.net_indicator = if report.networking { online } else { !online };
+        let label = match state {
+            NetIndicator::Offline => "offline",
+            NetIndicator::Local => "local",
+            NetIndicator::Online => "online",
+        };
+        let _ = writeln!(
+            serial,
+            "M39: desktop net indicator ip={}.{}.{}.{} state={} ok={}",
+            ip[0], ip[1], ip[2], ip[3], label, report.net_indicator
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2300,7 +2325,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.tcp_server,
         report.net_ping,
         report.dns_resolve,
-        report.http_serve
+        report.http_serve,
+        report.net_indicator
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -5772,6 +5798,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             net_ping: false,
             dns_resolve: false,
             http_serve: false,
+            net_indicator: false,
         },
     );
 
@@ -6433,6 +6460,28 @@ fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
 }
 
 /// Wired stack state for the boot-time exchanges.
+/// Latest network-indicator snapshot for the desktop
+/// taskbar (M39): state discriminant plus configured IPv4
+/// octets. Published at stack configuration, on gateway
+/// ARP resolution, and by the M39 integration sample;
+/// read lock-free by the shell loop.
+static NET_IND_STATE: AtomicU8 = AtomicU8::new(0);
+static NET_IND_IP: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+
+/// Read the current indicator snapshot for the painter.
+fn desktop_net_snapshot() -> (NetIndicator, Ipv4Addr) {
+    let state = match NET_IND_STATE.load(Ordering::Relaxed) {
+        1 => NetIndicator::Local,
+        2 => NetIndicator::Online,
+        _ => NetIndicator::Offline,
+    };
+    let mut ip = [0u8; 4];
+    for (i, slot) in NET_IND_IP.iter().enumerate() {
+        ip[i] = slot.load(Ordering::Relaxed);
+    }
+    (state, ip)
+}
+
 struct NetStack {
     nic: E1000,
     ip: Ipv4Addr,
@@ -6444,6 +6493,8 @@ struct NetStack {
     ip_id: u16,
     dhcp_xid: u32,
     pending_icmp_seq: u16,
+    /// Gateway ARP resolved at least once (M39).
+    gw_seen: bool,
 }
 
 impl NetStack {
@@ -6459,6 +6510,7 @@ impl NetStack {
             ip_id: 1,
             dhcp_xid: 0,
             pending_icmp_seq: 0,
+            gw_seen: false,
         }
     }
 
@@ -6467,6 +6519,21 @@ impl NetStack {
             dst
         } else {
             self.gateway
+        }
+    }
+
+    /// Current taskbar indicator facts (M39).
+    fn net_indicator(&self) -> (NetIndicator, Ipv4Addr) {
+        let configured = self.ip != UNSPECIFIED_IPV4;
+        (NetIndicator::from_parts(configured, self.gw_seen), self.ip)
+    }
+
+    /// Publish the indicator snapshot for the shell loop.
+    fn publish_net_indicator(&self) {
+        let (state, ip) = self.net_indicator();
+        NET_IND_STATE.store(state as u8, Ordering::Relaxed);
+        for (slot, octet) in NET_IND_IP.iter().zip(ip.iter()) {
+            slot.store(*octet, Ordering::Relaxed);
         }
     }
 
@@ -6631,6 +6698,10 @@ impl NetStack {
                     self.arp_ip = arp.sender_ip;
                     self.arp_mac = arp.sender_mac;
                     self.arp_valid = true;
+                    if arp.sender_ip == self.gateway {
+                        self.gw_seen = true;
+                        self.publish_net_indicator();
+                    }
                     return FrameOutcome::ArpReply;
                 }
                 FrameOutcome::Ignored
@@ -7102,6 +7173,7 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         );
         "static fallback"
     };
+    stack.publish_net_indicator();
     let _ = writeln!(
         serial,
         "M10: IPv4 {}.{}.{}.{} mask {}.{}.{}.{} gateway {}.{}.{}.{} source={}",
@@ -8725,6 +8797,8 @@ fn desktop_phase(
 
     let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32; // PIT ~100 Hz
     desk.set_clock_secs(secs);
+    let (ind_state, ind_ip) = desktop_net_snapshot();
+    desk.set_net_status(ind_state, ind_ip);
     desk.set_terminal_lines(&term_lines);
     desk.set_files_listing("/", &cur_entries);
 
@@ -9690,12 +9764,19 @@ fn desktop_phase(
         let mut keys = 0usize;
         let mut mouse_ev = 0usize;
         let mut powered = false;
+        let mut last_ind: Option<(NetIndicator, Ipv4Addr)> = None;
         let _ = writeln!(
             serial,
             "M28: interactive session ready (type poweroff in the Terminal to shut down)"
         );
         while !powered {
             let mut any = false;
+            let ind = desktop_net_snapshot();
+            if last_ind != Some(ind) {
+                last_ind = Some(ind);
+                desk.set_net_status(ind.0, ind.1);
+                any = true;
+            }
             while let Some(pkt) = mouse_ring_pop() {
                 mouse_ev += 1;
                 mouse.update(&pkt, sw, sh);
