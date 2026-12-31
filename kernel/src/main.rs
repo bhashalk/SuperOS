@@ -62,7 +62,7 @@ use superos_kernel::{
     DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
     IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MonitorInfo, MousePacket, MouseState,
     NetIndicator, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig,
-    SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager,
+    SystemInfo, SystemReport, TablePointer, TaskStat, TcpClient, TcpState, VfsMount, WindowManager,
     AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER,
     CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
     IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
@@ -75,9 +75,9 @@ use superos_kernel::{
     M41_FRAME_LEN, M41_FRAME_MAGIC, M43_FRAME_LEN, M43_FRAME_MAGIC, M43_PROBE_TEXT, M45_BASE_TEXT,
     M45_EXPECTED_TEXT, M45_FRAME_LEN, M45_FRAME_MAGIC, M45_PATH, M45_PAYLOAD_TEXT, M46_FRAME_LEN,
     M46_FRAME_MAGIC, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
-    SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TCP_ACK, TCP_RST,
-    TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
-    USER_STACK_VADDR, USER_VADDR_LIMIT,
+    SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TASK_STAT_MAX,
+    TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
+    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2491,6 +2491,24 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M47 desktop task monitor: sample the BSP task
+    //    table; every slot must be accounted for with ticks
+    //    consumed and at least one finished user app.
+    {
+        let (stats, n) = task_monitor_snapshot();
+        let ticks_sum: u64 = stats[..n].iter().map(|st| u64::from(st.ticks)).sum();
+        let finished = stats[..n]
+            .iter()
+            .filter(|st| st.state == TASK_FINISHED)
+            .count();
+        report.task_monitor = n == BSP_TASK_COUNT && ticks_sum > 0 && finished > 0;
+        let _ = writeln!(
+            serial,
+            "M47: desktop task monitor tasks={} ticks={} finished={} ok={}",
+            n, ticks_sum, finished, report.task_monitor
+        );
+    }
+
     // -- M42 desktop system monitor: sample the retained
     //    stack + live frame counters, publishing the
     //    snapshot the monitor window consumes. The main
@@ -2523,7 +2541,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
 
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={} file_append={} dir_list={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={} file_append={} dir_list={} task_monitor={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2559,7 +2577,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.sysmon,
         report.udp_server,
         report.file_append,
-        report.dir_list
+        report.dir_list,
+        report.task_monitor
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -6421,6 +6440,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             udp_server: false,
             file_append: false,
             dir_list: false,
+            task_monitor: false,
         },
     );
 
@@ -7153,6 +7173,23 @@ fn desktop_monitor_snapshot() -> MonitorInfo {
         rx_bytes: NET_RX_BYTES.load(Ordering::Relaxed),
         uptime_secs: (TICKS.load(Ordering::Relaxed) / 100) as u32,
     }
+}
+
+/// Task-statistics snapshot for the Task Monitor (M47):
+/// up to TASK_STAT_MAX entries from the BSP task table.
+fn task_monitor_snapshot() -> ([TaskStat; TASK_STAT_MAX], usize) {
+    let mut stats = [TaskStat::EMPTY; TASK_STAT_MAX];
+    let n = BSP_TASK_COUNT.min(TASK_STAT_MAX);
+    for (slot, stat) in stats.iter_mut().take(n).enumerate() {
+        let task = &TASKS[slot];
+        *stat = TaskStat {
+            id: slot as u8,
+            state: task.state.load(Ordering::Relaxed),
+            ticks: task.ticks.load(Ordering::Relaxed) as u32,
+            switches: task.switches_in.load(Ordering::Relaxed) as u32,
+        };
+    }
+    (stats, n)
 }
 
 struct NetStack {
@@ -9265,6 +9302,7 @@ fn app_default_rect(app: AppKind) -> Rect {
         AppKind::Install => Rect::new(120, 110, 360, 220),
         AppKind::Settings => Rect::new(170, 150, 360, 220),
         AppKind::Monitor => Rect::new(560, 120, 380, 240),
+        AppKind::Tasks => Rect::new(620, 300, 380, 240),
     }
 }
 
@@ -9492,6 +9530,8 @@ fn desktop_phase(
     let (ind_state, ind_ip) = desktop_net_snapshot();
     desk.set_net_status(ind_state, ind_ip);
     desk.set_system_monitor(desktop_monitor_snapshot());
+    let (task_stats, task_n) = task_monitor_snapshot();
+    desk.set_task_monitor(&task_stats[..task_n]);
     desk.set_terminal_lines(&term_lines);
     desk.set_files_listing("/", &cur_entries);
 
@@ -10482,6 +10522,8 @@ fn desktop_phase(
             if last_clock != Some(now_secs) {
                 last_clock = Some(now_secs);
                 desk.set_clock_secs(now_secs);
+                let (task_stats, task_n) = task_monitor_snapshot();
+                desk.set_task_monitor(&task_stats[..task_n]);
                 any = true;
             }
             while let Some(pkt) = mouse_ring_pop() {

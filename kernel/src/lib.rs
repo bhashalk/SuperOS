@@ -2974,12 +2974,14 @@ pub struct SystemReport {
     pub file_append: bool,
     /// Ring-3 directory listing proven (M46).
     pub dir_list: bool,
+    /// Desktop task monitor sampled + painted (M47).
+    pub task_monitor: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        34
+        35
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3019,6 +3021,7 @@ impl SystemReport {
             self.udp_server,
             self.file_append,
             self.dir_list,
+            self.task_monitor,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3033,7 +3036,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 34] = [
+        const NAMES: [&str; 35] = [
             "storage",
             "isolation",
             "networking",
@@ -3068,6 +3071,7 @@ impl SystemReport {
             "udp_server",
             "file_append",
             "dir_list",
+            "task_monitor",
         ];
         let flags = [
             self.storage,
@@ -3104,6 +3108,7 @@ impl SystemReport {
             self.udp_server,
             self.file_append,
             self.dir_list,
+            self.task_monitor,
         ];
         NAMES
             .iter()
@@ -7030,6 +7035,7 @@ pub enum AppKind {
     Install,
     Settings,
     Monitor,
+    Tasks,
 }
 
 impl AppKind {
@@ -7042,6 +7048,7 @@ impl AppKind {
             AppKind::Install => "SuperOS Installer",
             AppKind::Settings => "Settings",
             AppKind::Monitor => "System Monitor",
+            AppKind::Tasks => "Task Monitor",
         }
     }
 
@@ -7054,6 +7061,7 @@ impl AppKind {
             AppKind::Install => rgb(20, 184, 166),
             AppKind::Settings => rgb(76, 29, 149),
             AppKind::Monitor => rgb(8, 47, 73),
+            AppKind::Tasks => rgb(6, 78, 59),
         }
     }
 }
@@ -7159,13 +7167,14 @@ pub enum MenuEntry {
     Shutdown,
 }
 
-/// The six start-menu entries, top to bottom.
-pub const START_MENU: [MenuEntry; 6] = [
+/// The seven start-menu entries, top to bottom.
+pub const START_MENU: [MenuEntry; 7] = [
     MenuEntry::App(AppKind::Terminal),
     MenuEntry::App(AppKind::Files),
     MenuEntry::App(AppKind::About),
     MenuEntry::App(AppKind::Settings),
     MenuEntry::App(AppKind::Monitor),
+    MenuEntry::App(AppKind::Tasks),
     MenuEntry::Shutdown,
 ];
 
@@ -7806,6 +7815,34 @@ pub fn window_close_rect(win: &Window) -> Rect {
     Rect::new(win.rect.right() - 16, win.rect.y + 8, 12, 12)
 }
 
+/// One task's scheduler statistics for the Task Monitor
+/// app (M47); `state` uses the kernel's TASK_* codes
+/// (0 free, 1 ready, 2 running, 3 finished, 4 faulted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskStat {
+    /// Task id.
+    pub id: u8,
+    /// Scheduler state code.
+    pub state: u8,
+    /// LAPIC ticks consumed.
+    pub ticks: u32,
+    /// Times switched in.
+    pub switches: u32,
+}
+
+impl TaskStat {
+    /// Zero statistic (free-slot placeholder).
+    pub const EMPTY: TaskStat = TaskStat {
+        id: 0,
+        state: 0,
+        ticks: 0,
+        switches: 0,
+    };
+}
+
+/// Maximum task statistics one monitor snapshot carries.
+pub const TASK_STAT_MAX: usize = 24;
+
 /// Live system-monitor snapshot (M42): network identity,
 /// indicator state, frame counters, and uptime. The shell
 /// loop rebuilds it from kernel statics and hands it to
@@ -7909,6 +7946,8 @@ pub struct Desktop {
     monitor_info: MonitorInfo,
     monitor_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
     monitor_count: usize,
+    task_lines: [[u8; CONTENT_LINE_MAX]; CONTENT_LINES],
+    task_count: usize,
     drag_id: Option<u32>,
     drag_last_x: i32,
     drag_last_y: i32,
@@ -7973,6 +8012,8 @@ impl Desktop {
             monitor_info: MonitorInfo::EMPTY,
             monitor_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
             monitor_count: 0,
+            task_lines: [[0; CONTENT_LINE_MAX]; CONTENT_LINES],
+            task_count: 0,
             drag_id: None,
             drag_last_x: 0,
             drag_last_y: 0,
@@ -8113,6 +8154,55 @@ impl Desktop {
             line_put(&mut line, &mut pos, s);
         }
         self.monitor_lines[7] = line;
+    }
+
+    /// Install a task-statistics snapshot (M47) and
+    /// regenerate the eight Task Monitor summary lines.
+    pub fn set_task_monitor(&mut self, stats: &[TaskStat]) {
+        let mut running = 0u64;
+        let mut ready = 0u64;
+        let mut finished = 0u64;
+        let mut faulted = 0u64;
+        let mut ticks = 0u64;
+        let mut switches = 0u64;
+        let mut top = TaskStat::EMPTY;
+        for st in stats {
+            match st.state {
+                1 => ready += 1,
+                2 => running += 1,
+                3 => finished += 1,
+                4 => faulted += 1,
+                _ => {}
+            }
+            ticks += u64::from(st.ticks);
+            switches += u64::from(st.switches);
+            if st.ticks > top.ticks {
+                top = *st;
+            }
+        }
+        self.task_count = 8;
+        let mut put = |slot: usize, label: &str, v: u64| {
+            let mut line = [0u8; CONTENT_LINE_MAX];
+            let mut pos = 0usize;
+            line_put(&mut line, &mut pos, label);
+            line_put_dec64(&mut line, &mut pos, v);
+            self.task_lines[slot] = line;
+        };
+        put(0, "Tasks ", stats.len() as u64);
+        put(1, "Running ", running);
+        put(2, "Ready ", ready);
+        put(3, "Finished ", finished);
+        put(4, "Faulted ", faulted);
+        put(5, "Ticks ", ticks);
+        put(6, "Switches ", switches);
+        let mut line = [0u8; CONTENT_LINE_MAX];
+        let mut pos = 0usize;
+        line_put(&mut line, &mut pos, "Top T");
+        line_put_dec64(&mut line, &mut pos, u64::from(top.id));
+        line_put(&mut line, &mut pos, " ");
+        line_put_dec64(&mut line, &mut pos, u64::from(top.ticks));
+        line_put(&mut line, &mut pos, "t");
+        self.task_lines[7] = line;
     }
 
     /// Terminal window text lines (truncated to fit).
@@ -8933,6 +9023,7 @@ impl Desktop {
             AppKind::Install => (&self.about_lines[..0], 0, rgb(45, 212, 191)),
             AppKind::Settings => (&self.about_lines[..0], 0, rgb(196, 181, 253)),
             AppKind::Monitor => (&self.monitor_lines, self.monitor_count, rgb(125, 211, 252)),
+            AppKind::Tasks => (&self.task_lines, self.task_count, rgb(167, 243, 208)),
         }
     }
 
@@ -8966,7 +9057,7 @@ impl Desktop {
                 }
                 AppKind::Install => self.draw_install(fb, &win, &font, clip),
                 AppKind::Settings => self.draw_settings(fb, &win, &font, clip),
-                AppKind::About | AppKind::Monitor => {
+                AppKind::About | AppKind::Monitor | AppKind::Tasks => {
                     let (lines, count, color) = self.lines_for(app);
                     for (i, line) in lines.iter().enumerate().take(count) {
                         fb.draw_text_clipped(
@@ -9015,6 +9106,7 @@ impl Desktop {
                     AppKind::Install => "I",
                     AppKind::Settings => "S",
                     AppKind::Monitor => "M",
+                    AppKind::Tasks => "T",
                 };
                 fb.draw_text(x + 16, y + 14, letter, &builtin_font(), rgb(240, 244, 248));
             }
@@ -11480,13 +11572,13 @@ mod tests {
             DesktopAction::OpenApp(AppKind::Terminal)
         );
         assert!(!desk.start_open());
-        // Reopen, choose Shutdown (item 5; Monitor is item 4).
+        // Reopen, choose Shutdown (item 6; Monitor is item 4, Tasks item 5).
         assert_eq!(
             desk.click(sb.x + 10, sb.y + 10, sw, sh),
             DesktopAction::ToggleStart
         );
         assert_eq!(
-            desk.click(menu.x + 20, menu.y + 5 * MENU_ITEM_H + 20, sw, sh),
+            desk.click(menu.x + 20, menu.y + 6 * MENU_ITEM_H + 20, sw, sh),
             DesktopAction::Shutdown
         );
         // Click with menu open on empty desktop closes it.
@@ -11657,6 +11749,66 @@ mod tests {
         let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         assert!(count_color(&fb, rgb(8, 47, 73), 100, 100, 480, 340) > 100);
+    }
+
+    #[test]
+    fn task_monitor_lines_and_render() {
+        let mut desk = Desktop::new();
+        let stats = [
+            TaskStat {
+                id: 0,
+                state: 2,
+                ticks: 100,
+                switches: 10,
+            },
+            TaskStat {
+                id: 1,
+                state: 1,
+                ticks: 50,
+                switches: 5,
+            },
+            TaskStat {
+                id: 2,
+                state: 3,
+                ticks: 0,
+                switches: 2,
+            },
+            TaskStat {
+                id: 3,
+                state: 4,
+                ticks: 7,
+                switches: 1,
+            },
+            TaskStat {
+                id: 4,
+                state: 2,
+                ticks: 100,
+                switches: 3,
+            },
+        ];
+        desk.set_task_monitor(&stats);
+        assert_eq!(desk.task_count, 8);
+        let l = |i: usize| line_str(&desk.task_lines[i]);
+        assert_eq!(l(0), "Tasks 5");
+        assert_eq!(l(1), "Running 2");
+        assert_eq!(l(2), "Ready 1");
+        assert_eq!(l(3), "Finished 1");
+        assert_eq!(l(4), "Faulted 1");
+        assert_eq!(l(5), "Ticks 257");
+        assert_eq!(l(6), "Switches 21");
+        assert_eq!(l(7), "Top T0 100t");
+        assert_eq!(AppKind::Tasks.title(), "Task Monitor");
+        assert_eq!(AppKind::Tasks.body_color(), rgb(6, 78, 59));
+        assert!(START_MENU
+            .iter()
+            .any(|e| matches!(e, MenuEntry::App(AppKind::Tasks))));
+        let _id = desk
+            .open_app(AppKind::Tasks, Rect::new(100, 100, 380, 240))
+            .unwrap();
+        let mut px = vec![0u32; 1024 * 768];
+        let mut fb = Framebuffer::new(1024, 768, 1024, &mut px).unwrap();
+        desk.render(&mut fb, &DEFAULT_THEME);
+        assert!(count_color(&fb, rgb(6, 78, 59), 100, 100, 480, 340) > 100);
     }
 
     #[test]
@@ -12626,21 +12778,22 @@ mod tests {
             udp_server: true,
             file_append: true,
             dir_list: true,
+            task_monitor: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 34);
-        assert_eq!(report.ok_count(), 34);
+        assert_eq!(report.total(), 35);
+        assert_eq!(report.ok_count(), 35);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 32);
+        assert_eq!(broken.ok_count(), 33);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
