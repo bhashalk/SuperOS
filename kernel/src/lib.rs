@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.6.0 Stable): the canonical version
+/// SuperOS version (1.7.0 Dev): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -21,11 +21,11 @@ pub const SUPEROS_VERSION_MAJOR: u32 = 1;
 pub const SUPEROS_VERSION_MINOR: u32 = 6;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.6.0";
+pub const SUPEROS_VERSION_STR: &str = "1.7.0";
 /// Release codename (Dev for development builds, Stable for releases).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.6.0 (M44 Stable)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.7.0 (M45 Dev)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -2945,12 +2945,14 @@ pub struct SystemReport {
     pub sysmon: bool,
     /// Ring-3 UDP server echo proven (M43).
     pub udp_server: bool,
+    /// Ring-3 file append proven (M45).
+    pub file_append: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        32
+        33
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2988,6 +2990,7 @@ impl SystemReport {
             self.net_http_client,
             self.sysmon,
             self.udp_server,
+            self.file_append,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3002,7 +3005,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 32] = [
+        const NAMES: [&str; 33] = [
             "storage",
             "isolation",
             "networking",
@@ -3035,6 +3038,7 @@ impl SystemReport {
             "net_http_client",
             "sysmon",
             "udp_server",
+            "file_append",
         ];
         let flags = [
             self.storage,
@@ -3069,6 +3073,7 @@ impl SystemReport {
             self.net_http_client,
             self.sysmon,
             self.udp_server,
+            self.file_append,
         ];
         NAMES
             .iter()
@@ -3415,6 +3420,49 @@ pub fn m43_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
         && u32::from_le_bytes(frame[4..8].try_into().unwrap()) == count
         && u32::from_le_bytes(frame[8..12].try_into().unwrap()) == checksum
         && u32::from_le_bytes(frame[12..16].try_into().unwrap()) == pid
+}
+
+/// Frame magic for the M45 ring-3 file-append report frame
+/// ("M45P"), following the M29 frame layout.
+pub const M45_FRAME_MAGIC: u32 = 0x4D34_3550;
+
+/// Byte length of the M45 report frame (magic, appended
+/// count, checksum, pid).
+pub const M45_FRAME_LEN: usize = 16;
+
+/// ESP path the M45 proof uses (pre-created by the kernel,
+/// appended to by the ring-3 app, read back and deleted).
+pub const M45_PATH: &str = "/M45OUT.TXT";
+
+/// Exact seed content the kernel writes before asking the
+/// M45 app to append.
+pub const M45_BASE_TEXT: &[u8] = b"SuperOS M45 base\n";
+
+/// Exact payload the M45 app appends (twice) through
+/// SYS_APPEND_FILE.
+pub const M45_PAYLOAD_TEXT: &[u8] = b"SuperOS M45 append!\n";
+
+/// Exact final file content after both appends; the kernel
+/// read-back-verifies this byte-for-byte.
+pub const M45_EXPECTED_TEXT: &[u8] =
+    b"SuperOS M45 base\nSuperOS M45 append!\nSuperOS M45 append!\n";
+
+/// Wrapping byte-sum checksum shared by the M45 app and
+/// the kernel-side verification (M45).
+pub fn m45_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M45 report frame against the expected pid,
+/// appended count, and checksum (M45).
+pub fn m45_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M45_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M45_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -3947,6 +3995,133 @@ impl<D: BlockDevice + BlockDeviceWrite> Fat32Volume<D> {
         result
     }
 
+    /// Append `data` to a regular file, creating it when it
+    /// does not exist (M45): fills the tail of the last
+    /// cluster read-modify-write, then extends the chain
+    /// with fresh clusters. The directory entry is published
+    /// only on success; on error the new clusters are
+    /// unlinked and freed, leaving the original file intact
+    /// (its size field is unchanged, so any tail bytes past
+    /// the old size stay invisible).
+    pub fn append_file(&mut self, path: &str, data: &[u8]) -> Result<(), StorageError> {
+        let (dir_cluster, name11) = self.resolve_parent(path)?;
+        let Some(slot) = self.find_slot(dir_cluster, &name11)? else {
+            return self.write_file_create(path, data);
+        };
+        if slot.attr & FAT_ATTR_DIRECTORY != 0 {
+            return Err(StorageError::IsDirectory);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if slot.size == 0 {
+            // Empty files carry no chain to extend; creating
+            // afresh also frees any stale first cluster.
+            return self.write_file_create(path, data);
+        }
+        let cluster_bytes = u64::from(self.sectors_per_cluster) * SECTOR_SIZE as u64;
+        if cluster_bytes == 0 {
+            return Err(StorageError::OutOfRange);
+        }
+        let old_size = u64::from(slot.size);
+        let new_size =
+            u32::try_from(old_size + data.len() as u64).map_err(|_| StorageError::OutOfRange)?;
+        // Walk to the last cluster of the existing chain.
+        let mut last = slot.first;
+        let mut guard = 0u32;
+        while (2..FAT32_EOC_MIN).contains(&last) {
+            guard += 1;
+            if guard > self.cluster_count {
+                return Err(StorageError::BadClusterChain);
+            }
+            let next = self.read_fat_entry(last)?;
+            if next >= FAT32_EOC_MIN {
+                break;
+            }
+            last = next;
+        }
+        if !(2..FAT32_EOC_MIN).contains(&last) {
+            return Err(StorageError::BadClusterChain);
+        }
+        let mut delta: i64 = 0;
+        let mut written = 0usize;
+        // Phase 1: fill the tail cluster read-modify-write.
+        let rem = (old_size % cluster_bytes) as usize;
+        if rem > 0 {
+            let mut pos = rem;
+            while pos < cluster_bytes as usize && written < data.len() {
+                let sec_idx = (pos / SECTOR_SIZE) as u32;
+                let within = pos % SECTOR_SIZE;
+                let lb = self.cluster_lba(last)? + u64::from(sec_idx);
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.dev.read_sector(lb, &mut sec)?;
+                let take = core::cmp::min(SECTOR_SIZE - within, data.len() - written);
+                sec[within..within + take].copy_from_slice(&data[written..written + take]);
+                self.dev.write_sectors(lb, &sec)?;
+                written += take;
+                pos += take;
+            }
+        }
+        // Phase 2: extend with fresh clusters.
+        let mut result: Result<(), StorageError> = Ok(());
+        let mut first_new = 0u32;
+        let mut link_from = 0u32;
+        let mut prev = last;
+        while result.is_ok() && written < data.len() {
+            let cl = match self.alloc_cluster() {
+                Ok(c) => c,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            delta -= 1;
+            if first_new == 0 {
+                first_new = cl;
+                link_from = prev;
+            }
+            if let Err(e) = self.set_fat_entry(prev, cl) {
+                result = Err(e);
+                break;
+            }
+            prev = cl;
+            let take_total = core::cmp::min(data.len() - written, cluster_bytes as usize);
+            let mut done = 0usize;
+            let mut sec_idx = 0u32;
+            while done < take_total {
+                let mut sec = [0u8; SECTOR_SIZE];
+                let take = core::cmp::min(SECTOR_SIZE, take_total - done);
+                sec[..take].copy_from_slice(&data[written + done..written + done + take]);
+                match self
+                    .dev
+                    .write_sectors(self.cluster_lba(cl)? + u64::from(sec_idx), &sec)
+                {
+                    Ok(()) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                done += take;
+                sec_idx += 1;
+            }
+            written += take_total;
+        }
+        if result.is_ok() {
+            result = self.write_entry(slot.lba, slot.off, &name11, slot.first, new_size, 0x20);
+        }
+        if result.is_err() && first_new != 0 {
+            if link_from != 0 {
+                let _ = self.set_fat_entry(link_from, FAT_EOC);
+            }
+            if let Ok(freed) = self.free_chain(first_new) {
+                delta += i64::from(freed);
+            }
+        }
+        let _ = self.adjust_fsinfo(delta);
+        result
+    }
+
     /// Delete a regular file: frees its chain and marks the
     /// directory slot deleted (0xE5).
     pub fn delete_file(&mut self, path: &str) -> Result<(), StorageError> {
@@ -3968,6 +4143,11 @@ impl<D: BlockDevice + BlockDeviceWrite> VfsMount<D> {
     /// Create or overwrite a file on the mounted ESP (M20).
     pub fn write_file_create(&mut self, path: &str, data: &[u8]) -> Result<(), StorageError> {
         self.volume.write_file_create(path, data)
+    }
+
+    /// Append to a file on the mounted ESP (M45).
+    pub fn append_file(&mut self, path: &str, data: &[u8]) -> Result<(), StorageError> {
+        self.volume.append_file(path, data)
     }
 
     /// Delete a regular file from the mounted ESP (M20).
@@ -8073,7 +8253,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.6.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.7.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -11640,7 +11820,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.6.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.7.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -11657,7 +11837,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.6.0 (M44 Stable)"));
+        assert!(term_has(&desk, "SuperOS 1.7.0 (M45 Dev)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -11683,7 +11863,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.6.0"));
+        assert!(term_has(&desk, "SuperOS 1.7.0"));
     }
 
     #[test]
@@ -11700,7 +11880,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.6.0"));
+        assert!(term_has(&desk, "SuperOS 1.7.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -11729,7 +11909,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.6.0"));
+        assert!(term_has(&desk, "SuperOS 1.7.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -11805,7 +11985,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.6.0");
+        assert_eq!(about_line(0), "SuperOS 1.7.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -12388,21 +12568,22 @@ mod tests {
             net_http_client: true,
             sysmon: true,
             udp_server: true,
+            file_append: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 32);
-        assert_eq!(report.ok_count(), 32);
+        assert_eq!(report.total(), 33);
+        assert_eq!(report.ok_count(), 33);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 30);
+        assert_eq!(broken.ok_count(), 31);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12492,7 +12673,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.6.0"));
+        assert!(term_has(&desk, "SuperOS 1.7.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -12596,6 +12777,57 @@ mod tests {
         // Empty file.
         vfs.write_file_create("/EMPTY.TXT", b"").unwrap();
         assert_eq!(vfs.lookup("/EMPTY.TXT").unwrap().size, 0);
+        // Append (M45): creates when missing, extends in place.
+        vfs.append_file("/LOG.TXT", b"one\n").unwrap();
+        vfs.append_file("/LOG.TXT", b"two\n").unwrap();
+        assert_eq!(vfs.lookup("/LOG.TXT").unwrap().size, 8);
+        let mut f = vfs.open("/LOG.TXT").unwrap();
+        let mut buf = [0u8; 16];
+        let n = vfs.read(&mut f, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"one\ntwo\n");
+        // Append across cluster boundaries (multi-cluster).
+        let base: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let extra: Vec<u8> = (3000..7000u32).map(|i| (i % 251) as u8).collect();
+        vfs.write_file_create("/BIG.BIN", &base).unwrap();
+        vfs.append_file("/BIG.BIN", &extra).unwrap();
+        assert_eq!(vfs.lookup("/BIG.BIN").unwrap().size, 7000);
+        let mut f = vfs.open("/BIG.BIN").unwrap();
+        let mut got = vec![0u8; 7000];
+        let mut filled = 0usize;
+        loop {
+            let n = vfs.read(&mut f, &mut got[filled..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        assert_eq!(filled, 7000);
+        let mut expect = base.clone();
+        expect.extend_from_slice(&extra);
+        assert_eq!(got, expect);
+        // Append at an exact cluster boundary allocates fresh.
+        let cluster_bytes = (vfs.volume.sectors_per_cluster as usize) * SECTOR_SIZE;
+        vfs.write_file_create("/EDGE.BIN", &vec![0xABu8; cluster_bytes])
+            .unwrap();
+        vfs.append_file("/EDGE.BIN", b"tail").unwrap();
+        assert_eq!(
+            vfs.lookup("/EDGE.BIN").unwrap().size as usize,
+            cluster_bytes + 4
+        );
+        // Exact seam proof: random-access read across the boundary.
+        let mut seam = [0u8; 8];
+        let n = vfs
+            .read_at_path("/EDGE.BIN", (cluster_bytes - 4) as u64, &mut seam)
+            .unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(&seam, &[0xAB, 0xAB, 0xAB, 0xAB, b't', b'a', b'i', b'l']);
+        // Empty append is a no-op; directories reject appends.
+        vfs.append_file("/LOG.TXT", b"").unwrap();
+        assert_eq!(vfs.lookup("/LOG.TXT").unwrap().size, 8);
+        assert!(matches!(
+            vfs.append_file("/EFI", b"x"),
+            Err(StorageError::IsDirectory)
+        ));
     }
 
     #[test]
@@ -13420,6 +13652,24 @@ mod tests {
         assert!(m43_response_valid(&frame, pid, 24, 1904));
         assert!(!m43_response_valid(&frame, pid + 1, 24, 1904));
         assert!(!m43_response_valid(&frame[..12], pid, 24, 1904));
+    }
+
+    #[test]
+    fn m45_frame_and_checksum() {
+        assert_eq!(M45_BASE_TEXT.len(), 17);
+        assert_eq!(M45_PAYLOAD_TEXT.len(), 20);
+        assert_eq!(M45_EXPECTED_TEXT.len(), 57);
+        assert_eq!(m45_checksum(M45_EXPECTED_TEXT), 4576);
+        assert_eq!(m45_checksum(b""), 0);
+        let pid: u32 = 19;
+        let mut frame = [0u8; M45_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M45_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&40u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&4576u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m45_response_valid(&frame, pid, 40, 4576));
+        assert!(!m45_response_valid(&frame, pid + 1, 40, 4576));
+        assert!(!m45_response_valid(&frame[..12], pid, 40, 4576));
     }
 
     #[test]

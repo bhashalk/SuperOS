@@ -49,22 +49,22 @@ use superos_kernel::{
     m29_checksum, m29_response_valid, m30_checksum, m30_response_valid, m32_checksum,
     m32_response_valid, m34_checksum, m34_response_valid, m35_response_valid, m37_response_valid,
     m38_checksum, m38_response_valid, m41_checksum, m41_response_valid, m43_checksum,
-    m43_response_valid, make_idt_entry, memory_map_summary, pack_m18_request, pack_pixel,
-    page_entry, page_fault_action, page_table_pointer, parse_address_sizes, parse_arp,
-    parse_ata_identify, parse_dhcp, parse_dns_response, parse_ethernet, parse_extended_leaf,
-    parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
-    parse_logical_processors, parse_psf2, parse_rsdp, parse_tcp, parse_udp, pci_bar_mmio_base,
-    pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample,
-    speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response, user_pt_index,
-    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
-    BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo,
-    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry,
-    Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr,
-    MonitorInfo, MousePacket, MouseState, NetIndicator, PciConfigSpace, PciLoc, Ps2Decoder, Rect,
-    StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState,
-    VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE,
-    BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    m43_response_valid, m45_checksum, m45_response_valid, make_idt_entry, memory_map_summary,
+    pack_m18_request, pack_pixel, page_entry, page_fault_action, page_table_pointer,
+    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_dns_response,
+    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
+    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_tcp, parse_udp,
+    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
+    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response,
+    user_pt_index, user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify,
+    BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction,
+    DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction,
+    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent,
+    MacAddr, MonitorInfo, MousePacket, MouseState, NetIndicator, PciConfigSpace, PciLoc,
+    Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
+    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
+    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
     IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
     KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
     M18_APP_OP_XOR, M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN,
@@ -72,10 +72,11 @@ use superos_kernel::{
     M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT,
     M35_FRAME_LEN, M35_FRAME_MAGIC, M37_FRAME_LEN, M37_FRAME_MAGIC, M38_FRAME_LEN, M38_FRAME_MAGIC,
     M38_REQUEST_TEXT, M41_EXPECTED_RESPONSE, M41_FRAME_LEN, M41_FRAME_MAGIC, M43_FRAME_LEN,
-    M43_FRAME_MAGIC, M43_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR,
-    PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR,
-    TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
-    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    M43_FRAME_MAGIC, M43_PROBE_TEXT, M45_BASE_TEXT, M45_EXPECTED_TEXT, M45_FRAME_LEN,
+    M45_FRAME_MAGIC, M45_PATH, M45_PAYLOAD_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE,
+    SUPEROS_VERSION_STR, TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR,
+    USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2368,6 +2369,72 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M45 ring-3 file append: the kernel seeds
+    //    /M45OUT.TXT, the app appends the payload twice via
+    //    SYS_APPEND_FILE and reports {magic, appended,
+    //    checksum, pid}; the kernel reads the file back
+    //    byte-exact and deletes it (ESP root shape restored).
+    {
+        let mut serial2 = SerialPort;
+        let seeded = (|| -> bool {
+            let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
+                Some(pair) => pair,
+                None => return false,
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            vol.write_file_create(M45_PATH, M45_BASE_TEXT).is_ok()
+        })();
+        let mut req = [0u8; M45_FRAME_LEN];
+        req[0..4].copy_from_slice(&M45_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M45_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let mut frame = [0u8; M45_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 600 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        let (readback_ok, deleted_ok) = (|| -> (bool, bool) {
+            let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
+                Some(pair) => pair,
+                None => return (false, false),
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return (false, false),
+            };
+            let bytes_ok = match esp_read_all(&mut vol, M45_PATH) {
+                Some(bytes) => bytes.as_slice() == M45_EXPECTED_TEXT,
+                None => false,
+            };
+            let deleted = vol.delete_file(M45_PATH).is_ok();
+            (bytes_ok, deleted)
+        })();
+        let appended = (2 * M45_PAYLOAD_TEXT.len()) as u32;
+        report.file_append = seeded
+            && sent
+            && got == M45_FRAME_LEN as u64
+            && readback_ok
+            && deleted_ok
+            && m45_response_valid(
+                &frame,
+                M45_APP_TASK_ID as u32,
+                appended,
+                m45_checksum(M45_EXPECTED_TEXT),
+            );
+        let _ = writeln!(
+            serial,
+            "M45: ring-3 file append app pid={} bytes={} ok={}",
+            M45_APP_TASK_ID, appended, report.file_append
+        );
+    }
+
     // -- M42 desktop system monitor: sample the retained
     //    stack + live frame counters, publishing the
     //    snapshot the monitor window consumes. The main
@@ -2400,7 +2467,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
 
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={} file_append={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2434,7 +2501,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.net_indicator,
         report.net_http_client,
         report.sysmon,
-        report.udp_server
+        report.udp_server,
+        report.file_append
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -3580,13 +3648,13 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 19;
+const MAX_TASKS: usize = 20;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
-/// and the fourteen ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
+/// and the fifteen ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
 /// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app, 12 M32 app,
 /// 13 M34 app, 14 M35 app, 15 M37 app, 16 M38 app, 17 M41 app,
-/// 18 M43 app).
-const BSP_TASK_COUNT: usize = 19;
+/// 18 M43 app, 19 M45 app).
+const BSP_TASK_COUNT: usize = 20;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3938,8 +4006,10 @@ const M41_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 12;
 const M41_APP_SLOT: usize = 12;
 const M43_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 13;
 const M43_APP_SLOT: usize = 13;
+const M45_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 14;
+const M45_APP_SLOT: usize = 14;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 14;
+const USER_TASK_COUNT: usize = 15;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3986,6 +4056,10 @@ static M41_APP_PROGRAM: &[u8] = include_bytes!("../../user/m41_app.bin");
 /// in ipc_recv, serves one datagram on port 10012 via
 /// SYS_UDP_SERVER_ECHO, reports, then exits.
 static M43_APP_PROGRAM: &[u8] = include_bytes!("../../user/m43_app.bin");
+/// M45 ring-3 file-append application (`user/m45_app.s`):
+/// parks in ipc_recv, appends twice to /M45OUT.TXT via
+/// SYS_APPEND_FILE, reports, then exits.
+static M45_APP_PROGRAM: &[u8] = include_bytes!("../../user/m45_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -4006,6 +4080,7 @@ const SYS_DNS_RESOLVE: u64 = 12;
 const SYS_TCP_SERVE_HTTP: u64 = 13;
 const SYS_HTTP_GET: u64 = 14;
 const SYS_UDP_SERVER_ECHO: u64 = 15;
+const SYS_APPEND_FILE: u64 = 16;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -4426,6 +4501,55 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 Err(_) => return u64::MAX,
             };
             match vol.write_file_create(path_str, &data[..len]) {
+                Ok(()) => a3,
+                Err(_) => u64::MAX,
+            }
+        }
+        SYS_APPEND_FILE => {
+            // a1 = NUL-terminated path (96-byte window),
+            // a2 = data buffer, a3 = length (<= 2048).
+            // The payload is copied into a kernel buffer
+            // first; the volume is mounted fresh per call
+            // (M29 pattern) and the data is appended to the
+            // ESP file (created when missing). Returns the
+            // length appended, or u64::MAX on error.
+            if a3 == 0 || a3 > 2048 || !user_range_ok(a1, 96) || !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let mut path = [0u8; 96];
+            let mut plen = 0usize;
+            let mut terminated = false;
+            for i in 0..96 {
+                // SAFETY: the 96-byte window was validated.
+                let b = unsafe { core::ptr::read_volatile((a1 as *const u8).add(i)) };
+                if b == 0 {
+                    terminated = true;
+                    break;
+                }
+                path[plen] = b;
+                plen += 1;
+            }
+            if !terminated {
+                return u64::MAX;
+            }
+            let Ok(path_str) = core::str::from_utf8(&path[..plen]) else {
+                return u64::MAX;
+            };
+            let len = a3 as usize;
+            let mut data = [0u8; 2048];
+            for (i, slot) in data.iter_mut().take(len).enumerate() {
+                // SAFETY: the data range was validated above.
+                *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
+            }
+            let mut serial = SerialPort;
+            let Some((dev, _identify)) = ata_probe(&mut serial, false, true) else {
+                return u64::MAX;
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return u64::MAX,
+            };
+            match vol.append_file(path_str, &data[..len]) {
                 Ok(()) => a3,
                 Err(_) => u64::MAX,
             }
@@ -5941,6 +6065,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(M38_APP_TASK_ID, M38_APP_SLOT, M38_APP_PROGRAM, b"");
     create_user_task(M41_APP_TASK_ID, M41_APP_SLOT, M41_APP_PROGRAM, b"");
     create_user_task(M43_APP_TASK_ID, M43_APP_SLOT, M43_APP_PROGRAM, b"");
+    create_user_task(M45_APP_TASK_ID, M45_APP_SLOT, M45_APP_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M26: ring-3 file app task {} created (slot {})",
@@ -5990,6 +6115,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M43: ring-3 udp server app task {} created (slot {})",
         M43_APP_TASK_ID, M43_APP_SLOT
+    );
+    let _ = writeln!(
+        serial,
+        "M45: ring-3 file append app task {} created (slot {})",
+        M45_APP_TASK_ID, M45_APP_SLOT
     );
     let _ = writeln!(
         serial,
@@ -6167,6 +6297,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             net_http_client: false,
             sysmon: false,
             udp_server: false,
+            file_append: false,
         },
     );
 
@@ -9205,7 +9336,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 1.6.0 kernel",
+        "SuperOS 1.7.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
