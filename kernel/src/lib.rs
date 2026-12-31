@@ -2925,12 +2925,14 @@ pub struct SystemReport {
     /// Ring-3 file-write syscall proven (write + read-back +
     /// cleanup delete) (M29).
     pub file_write: bool,
+    /// Ring-3 UDP round-trip syscall proven (M30).
+    pub net_syscall: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        22
+        23
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2958,6 +2960,7 @@ impl SystemReport {
             self.live_session,
             self.user_app,
             self.file_write,
+            self.net_syscall,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2972,7 +2975,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 22] = [
+        const NAMES: [&str; 23] = [
             "storage",
             "isolation",
             "networking",
@@ -2995,6 +2998,7 @@ impl SystemReport {
             "live_session",
             "user_app",
             "file_write",
+            "net_syscall",
         ];
         let flags = [
             self.storage,
@@ -3019,6 +3023,7 @@ impl SystemReport {
             self.live_session,
             self.user_app,
             self.file_write,
+            self.net_syscall,
         ];
         NAMES
             .iter()
@@ -3170,6 +3175,36 @@ pub fn m29_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M29_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M30 ring-3 networking report frame
+/// ("M30P"), following the M26/M29 frame layout.
+pub const M30_FRAME_MAGIC: u32 = 0x4D33_3050;
+
+/// Byte length of the M30 report frame (magic, sent,
+/// checksum, pid).
+pub const M30_FRAME_LEN: usize = 16;
+
+/// Exact payload the M30 app round-trips through the host
+/// UDP echo service.
+pub const M30_PROBE_TEXT: &[u8] = b"SuperOS M30 UDP echo!\n";
+
+/// Wrapping byte-sum checksum shared by the M30 app and the
+/// kernel-side verification (M30).
+pub fn m30_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M30 report frame against the expected pid,
+/// sent count, and checksum (M30).
+pub fn m30_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M30_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M30_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -11608,21 +11643,22 @@ mod tests {
             live_session: true,
             user_app: true,
             file_write: true,
+            net_syscall: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 22);
-        assert_eq!(report.ok_count(), 22);
+        assert_eq!(report.total(), 23);
+        assert_eq!(report.ok_count(), 23);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 20);
+        assert_eq!(broken.ok_count(), 21);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12238,5 +12274,23 @@ mod tests {
         let mut bad = frame;
         bad[0] ^= 0xFF;
         assert!(!m29_response_valid(&bad, 10, 36, 3078));
+    }
+
+    #[test]
+    fn m30_frame_and_checksum() {
+        assert_eq!(M30_PROBE_TEXT.len(), 22);
+        assert_eq!(m30_checksum(M30_PROBE_TEXT), 1652);
+        assert_eq!(m30_checksum(b""), 0);
+        let mut frame = [0u8; M30_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M30_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(M30_PROBE_TEXT.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&m30_checksum(M30_PROBE_TEXT).to_le_bytes());
+        frame[12..16].copy_from_slice(&11u32.to_le_bytes());
+        assert!(m30_response_valid(&frame, 11, 22, 1652));
+        assert!(!m30_response_valid(&frame, 10, 22, 1652));
+        assert!(!m30_response_valid(&frame[..8], 11, 22, 1652));
+        let mut bad = frame;
+        bad[3] ^= 0xFF;
+        assert!(!m30_response_valid(&bad, 11, 22, 1652));
     }
 }

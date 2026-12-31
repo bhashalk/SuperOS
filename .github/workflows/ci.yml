@@ -55,6 +55,15 @@ jobs:
           srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
           srv.bind(("127.0.0.1", 10007))
           srv.listen(5)
+          udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          udp.bind(("127.0.0.1", 10008))
+          def udp_loop():
+              while True:
+                  data, addr = udp.recvfrom(65535)
+                  udp.sendto(data, addr)
+          threading.Thread(target=udp_loop, daemon=True).start()
+          print("udp echo server listening on 127.0.0.1:10008", flush=True)
           open("/tmp/superos_echo_ready", "w").write("ready")
           print("echo server listening on 127.0.0.1:10007", flush=True)
           def handle(conn, addr):

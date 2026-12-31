@@ -46,25 +46,26 @@ use superos_kernel::{
     find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
     gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
     ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid, m29_checksum,
-    m29_response_valid, make_idt_entry, memory_map_summary, pack_m18_request, pack_pixel,
-    page_entry, page_fault_action, page_table_pointer, parse_address_sizes, parse_arp,
-    parse_ata_identify, parse_dhcp, parse_ethernet, parse_extended_leaf, parse_fadt,
-    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
-    parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
-    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
-    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
-    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
-    DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
-    IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
-    PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
-    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
-    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
-    M18_APP_OP_XOR, M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN,
-    M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    m29_response_valid, m30_checksum, m30_response_valid, make_idt_entry, memory_map_summary,
+    pack_m18_request, pack_pixel, page_entry, page_fault_action, page_table_pointer,
+    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
+    parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    parse_logical_processors, parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base,
+    pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample,
+    speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response, user_pt_index,
+    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
+    BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo,
+    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry,
+    Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr,
+    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig,
+    SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager,
+    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER,
+    CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN,
+    M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT,
+    M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
     PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE,
     SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR,
     USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
@@ -2048,9 +2049,47 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M30 ring-3 networking: the net app round-tripped
+    //    the probe to the host UDP echo service via
+    //    SYS_UDP_ROUNDTRIP and reported {magic, sent,
+    //    checksum, pid} computed over its echoed buffer.
+    //    In the degraded boot the peer never answers, the
+    //    syscall times out inside the app, and this stays
+    //    false (bounded wait below).
+    {
+        let mut req = [0u8; M30_FRAME_LEN];
+        req[0..4].copy_from_slice(&M30_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M30_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let mut frame = [0u8; M30_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 600 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        report.net_syscall = sent
+            && got == M30_FRAME_LEN as u64
+            && m30_response_valid(
+                &frame,
+                M30_APP_TASK_ID as u32,
+                M30_PROBE_TEXT.len() as u32,
+                m30_checksum(M30_PROBE_TEXT),
+            );
+        let _ = writeln!(
+            serial,
+            "M30: ring-3 net app pid={} bytes={} ok={}",
+            M30_APP_TASK_ID,
+            M30_PROBE_TEXT.len(),
+            report.net_syscall
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2074,7 +2113,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.file_syscall,
         report.live_session,
         report.user_app,
-        report.file_write
+        report.file_write,
+        report.net_syscall
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -3180,11 +3220,11 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 11;
+const MAX_TASKS: usize = 12;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
-/// and the six ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
-/// 8 M18 app, 9 M26 app, 10 M29 app).
-const BSP_TASK_COUNT: usize = 11;
+/// and the seven ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
+/// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app).
+const BSP_TASK_COUNT: usize = 12;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3520,8 +3560,10 @@ const M26_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 4;
 const M26_APP_SLOT: usize = 4;
 const M29_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 5;
 const M29_APP_SLOT: usize = 5;
+const M30_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 6;
+const M30_APP_SLOT: usize = 6;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 6;
+const USER_TASK_COUNT: usize = 7;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3538,6 +3580,10 @@ static M26_APP_PROGRAM: &[u8] = include_bytes!("../../user/m26_app.bin");
 /// in ipc_recv, creates /M29OUT.TXT via SYS_WRITE_FILE when
 /// integration asks, reports, then exits.
 static M29_APP_PROGRAM: &[u8] = include_bytes!("../../user/m29_app.bin");
+/// M30 ring-3 networking application (`user/m30_app.s`): parks
+/// in ipc_recv, round-trips a UDP probe to the host echo
+/// service via SYS_UDP_ROUNDTRIP, reports, then exits.
+static M30_APP_PROGRAM: &[u8] = include_bytes!("../../user/m30_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -3550,6 +3596,7 @@ const SYS_IPC_SEND: u64 = 4;
 const SYS_IPC_RECV: u64 = 5;
 const SYS_READ_FILE: u64 = 6;
 const SYS_WRITE_FILE: u64 = 7;
+const SYS_UDP_ROUNDTRIP: u64 = 8;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -3971,6 +4018,89 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
             match vol.write_file_create(path_str, &data[..len]) {
                 Ok(()) => a3,
                 Err(_) => u64::MAX,
+            }
+        }
+        SYS_UDP_ROUNDTRIP => {
+            // a1 = (dst_port << 32) | dst_ip (LE bytes),
+            // a2 = buffer (payload in, reply back over it),
+            // a3 = payload length (<= 512). Sends one UDP
+            // datagram through the retained kernel stack
+            // and waits (bounded) for the reply datagram
+            // from the same peer. Returns the reply length
+            // (reply truncated to the buffer), or u64::MAX.
+            if a3 == 0 || a3 > 512 || !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let dst_ip: Ipv4Addr = (a1 as u32).to_le_bytes();
+            let dst_port = (a1 >> 32) as u16;
+            if dst_port == 0 {
+                return u64::MAX;
+            }
+            let len = a3 as usize;
+            let mut data = [0u8; 512];
+            for (i, slot) in data.iter_mut().take(len).enumerate() {
+                // SAFETY: the buffer range was validated above.
+                *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
+            }
+            let sport: u16 = 39_130;
+            let outcome = with_net_stack(|stack| {
+                let mut udp = [0u8; 520];
+                let ulen =
+                    match encode_udp(stack.ip, dst_ip, sport, dst_port, &data[..len], &mut udp) {
+                        Ok(n) => n,
+                        Err(_) => return None,
+                    };
+                if !stack.send_ip(dst_ip, IP_PROTO_UDP, &udp[..ulen]) {
+                    return None;
+                }
+                // SAFETY: NET_STACK_LOCK (held by
+                // with_net_stack) serializes syscall callers.
+                let frame = unsafe { &mut *core::ptr::addr_of_mut!(UDP_RX_FRAME) };
+                let deadline = tick_deadline(300);
+                while !ticks_past(deadline) {
+                    let Some(n) = stack.nic.rx_poll_into(&mut *frame) else {
+                        core::hint::spin_loop();
+                        continue;
+                    };
+                    let matched = (|| -> Option<usize> {
+                        let (eth, ip_bytes) = parse_ethernet(&frame[..n]).ok()?;
+                        if eth.ethertype != ETHERTYPE_IPV4 {
+                            return None;
+                        }
+                        let (iph, payload) = parse_ipv4(ip_bytes).ok()?;
+                        if iph.protocol != IP_PROTO_UDP || iph.src != dst_ip || iph.dst != stack.ip
+                        {
+                            return None;
+                        }
+                        let (sp, dp, udp_payload) = parse_udp(payload, iph.src, iph.dst).ok()?;
+                        if sp != dst_port || dp != sport {
+                            return None;
+                        }
+                        let take = core::cmp::min(udp_payload.len(), data.len());
+                        data[..take].copy_from_slice(&udp_payload[..take]);
+                        Some(udp_payload.len())
+                    })();
+                    match matched {
+                        Some(rlen) => return Some(rlen),
+                        None => {
+                            let _ = stack.handle_frame(&frame[..n], None);
+                        }
+                    }
+                }
+                None
+            });
+            match outcome {
+                Some(Some(rlen)) => {
+                    let take = core::cmp::min(rlen, len);
+                    for (i, &b) in data.iter().take(take).enumerate() {
+                        // SAFETY: the buffer range was validated above.
+                        unsafe {
+                            core::ptr::write_volatile((a2 as *mut u8).add(i), b);
+                        }
+                    }
+                    rlen as u64
+                }
+                _ => u64::MAX,
             }
         }
         _ => u64::MAX,
@@ -4587,6 +4717,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(M18_APP_TASK_ID, M18_APP_SLOT, M18_APP_PROGRAM, b"");
     create_user_task(M26_APP_TASK_ID, M26_APP_SLOT, M26_APP_PROGRAM, b"");
     create_user_task(M29_APP_TASK_ID, M29_APP_SLOT, M29_APP_PROGRAM, b"");
+    create_user_task(M30_APP_TASK_ID, M30_APP_SLOT, M30_APP_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M26: ring-3 file app task {} created (slot {})",
@@ -4596,6 +4727,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M29: ring-3 write app task {} created (slot {})",
         M29_APP_TASK_ID, M29_APP_SLOT
+    );
+    let _ = writeln!(
+        serial,
+        "M30: ring-3 net app task {} created (slot {})",
+        M30_APP_TASK_ID, M30_APP_SLOT
     );
     let _ = writeln!(
         serial,
@@ -4763,6 +4899,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             live_session: session_ok,
             user_app: false,
             file_write: false,
+            net_syscall: false,
         },
     );
 
@@ -5384,6 +5521,31 @@ const UNSPECIFIED_IPV4: Ipv4Addr = [0, 0, 0, 0];
 /// (CI runs an echo server on the host; SLIRP forwards
 /// guest connections to 10.0.2.2:<port> there).
 const TCP_ECHO_PORT: u16 = 10007;
+
+/// Configured network stack retained after `network_phase`
+/// for the M30 ring-3 UDP round-trip syscall. Single-owner:
+/// only the syscall handler touches it, under
+/// `NET_STACK_LOCK` (and `network_phase` has finished long
+/// before integration asks any app to run).
+static mut NET_STACK: Option<NetStack> = None;
+static NET_STACK_LOCK: AtomicBool = AtomicBool::new(false);
+/// RX scratch frame for the syscall receive loop (the lock
+/// above serializes callers; keeps the 8 KiB task stacks
+/// free of a 2 KiB frame buffer).
+static mut UDP_RX_FRAME: [u8; FRAME_MAX] = [0; FRAME_MAX];
+
+/// Run `f` with exclusive access to the retained stack;
+/// `None` when networking never configured one.
+fn with_net_stack<R>(f: impl FnOnce(&mut NetStack) -> R) -> Option<R> {
+    while NET_STACK_LOCK.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    // SAFETY: the lock serializes access; the stack is
+    // stored once by network_phase before any caller runs.
+    let result = unsafe { (*core::ptr::addr_of_mut!(NET_STACK)).as_mut().map(f) };
+    NET_STACK_LOCK.store(false, Ordering::Release);
+    result
+}
 const TCP_CLIENT_PORT: u16 = 12345;
 
 fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
@@ -6064,6 +6226,13 @@ fn network_phase(serial: &mut SerialPort) -> bool {
         "M10: TCP echo round-trip ok={} ({} bytes in, {} frames out, {} frames in)",
         tcp_ok, 24, stack.nic.tx_frames, stack.nic.rx_frames
     );
+
+    // M30: retain the configured stack so the ring-3 UDP
+    // round-trip syscall can drive it after boot (see
+    // NET_STACK). No further phase code uses it.
+    unsafe {
+        *core::ptr::addr_of_mut!(NET_STACK) = Some(stack);
+    }
 
     let verified = arp_ok && replies >= 1 && tcp_ok;
     let _ = writeln!(

@@ -24,3 +24,4 @@ build_one user/m09_attacker.s user/m09_attacker.bin
 build_one user/m18_app.s user/m18_app.bin
 build_one user/m26_app.s user/m26_app.bin
 build_one user/m29_app.s user/m29_app.bin
+build_one user/m30_app.s user/m30_app.bin
