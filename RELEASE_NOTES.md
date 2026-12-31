@@ -1,3 +1,16 @@
+# SuperOS 1.3.0 — Release Notes
+
+**M33 — SuperOS 1.3.0 Stable.** The ring-3 networking release,
+built on the 1.2.0 base:
+
+- **M32** adds `SYS_TCP_ROUNDTRIP`: ring-3 apps open real TCP
+  connections through the retained kernel stack — connect,
+  send, bounded echo wait, close — proven by a parked TCP app
+  that verifies the echoed bytes byte-for-byte and reports
+  back over IPC. User processes now have full TCP/IP.
+
+`artifacts/super-os-1.3.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.2.0 — Release Notes
 
 **M31 — SuperOS 1.2.0 Stable.** The interactive-session

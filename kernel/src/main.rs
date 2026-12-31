@@ -2229,6 +2229,14 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.ok_count(),
         report.total()
     );
+    let _ = writeln!(
+        serial,
+        "M33: stable verified ok={} (version {}, subsystems {}/{})",
+        all_ok && rounds_ok == 8,
+        SUPEROS_VERSION_STR,
+        report.ok_count(),
+        report.total()
+    );
     all_ok
 }
 
@@ -8103,7 +8111,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.3.0 (M32 Dev)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.3.0 (M33 Stable Release)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
