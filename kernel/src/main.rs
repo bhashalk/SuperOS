@@ -2800,8 +2800,17 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
             && dir_gone;
         let _ = writeln!(
             serial,
-            "M51: ring-3 mkdir app pid={} ops={} ok={}",
-            M51_APP_TASK_ID, 5, report.vfs_mkdir
+            "M51: ring-3 mkdir app pid={} ops={} ok={} stages={}{}{}{}{}{}{}",
+            M51_APP_TASK_ID,
+            5,
+            report.vfs_mkdir,
+            stage_a as u8,
+            dir_ok as u8,
+            seed_ok as u8,
+            stage_b as u8,
+            readback_ok as u8,
+            emptied_ok as u8,
+            stage_c as u8
         );
     }
 
