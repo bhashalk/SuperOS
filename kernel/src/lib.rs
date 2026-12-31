@@ -2931,12 +2931,14 @@ pub struct SystemReport {
     pub net_tcp: bool,
     /// Ring-3 TCP server echo proven (M34).
     pub tcp_server: bool,
+    /// Ring-3 ICMP ping syscall proven (M35).
+    pub net_ping: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        25
+        26
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2967,6 +2969,7 @@ impl SystemReport {
             self.net_syscall,
             self.net_tcp,
             self.tcp_server,
+            self.net_ping,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2981,7 +2984,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 25] = [
+        const NAMES: [&str; 26] = [
             "storage",
             "isolation",
             "networking",
@@ -3007,6 +3010,7 @@ impl SystemReport {
             "net_syscall",
             "net_tcp",
             "tcp_server",
+            "net_ping",
         ];
         let flags = [
             self.storage,
@@ -3034,6 +3038,7 @@ impl SystemReport {
             self.net_syscall,
             self.net_tcp,
             self.tcp_server,
+            self.net_ping,
         ];
         NAMES
             .iter()
@@ -3275,6 +3280,27 @@ pub fn m34_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M34_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M35 ring-3 ping report frame
+/// ("M35P"): layout {magic, echoes, rtt_ticks, pid}.
+pub const M35_FRAME_MAGIC: u32 = 0x4D33_3550;
+
+/// Byte length of the M35 report frame.
+pub const M35_FRAME_LEN: usize = 16;
+
+/// Largest round-trip time (LAPIC ticks) accepted as a
+/// genuine M35 ping reply.
+pub const M35_MAX_RTT_TICKS: u32 = 300;
+
+/// Validate an M35 report frame: right magic, exactly one
+/// echo, a plausible RTT, and the expected pid (M35).
+pub fn m35_response_valid(frame: &[u8], pid: u32) -> bool {
+    if frame.len() < M35_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M35_FRAME_MAGIC && rd(4) == 1 && rd(8) <= M35_MAX_RTT_TICKS && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -11784,21 +11810,22 @@ mod tests {
             net_syscall: true,
             net_tcp: true,
             tcp_server: true,
+            net_ping: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 25);
-        assert_eq!(report.ok_count(), 25);
+        assert_eq!(report.total(), 26);
+        assert_eq!(report.ok_count(), 26);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 23);
+        assert_eq!(broken.ok_count(), 24);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -12688,5 +12715,26 @@ mod tests {
         let mut bad = frame;
         bad[3] ^= 0xFF;
         assert!(!m34_response_valid(&bad, 13, 24, 1902));
+    }
+
+    #[test]
+    fn m35_frame_validation() {
+        let mut frame = [0u8; M35_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M35_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&150u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&14u32.to_le_bytes());
+        assert!(m35_response_valid(&frame, 14));
+        assert!(!m35_response_valid(&frame, 13));
+        assert!(!m35_response_valid(&frame[..8], 14));
+        let mut bad = frame;
+        bad[3] ^= 0xFF;
+        assert!(!m35_response_valid(&bad, 14));
+        let mut slow = frame;
+        slow[8..12].copy_from_slice(&301u32.to_le_bytes());
+        assert!(!m35_response_valid(&slow, 14));
+        let mut two = frame;
+        two[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!m35_response_valid(&two, 14));
     }
 }
