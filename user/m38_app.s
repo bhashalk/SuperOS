@@ -16,6 +16,9 @@
 # reports {magic, req_len, checksum, pid} to task 0 over IPC
 # (zero frame on give-up), prints a progress line, exits.
 #
+# NOTE: GAS here emits \r literally, so CR/LF below use
+# octal escapes (\015\012) — verified byte-exact in the .bin.
+#
 # Syscall ABI: rax = number; args rdi, rsi, rdx, r10 (the
 # fourth SysV arg lives in r10 because `syscall` clobbers
 # rcx). Mailbox frames (16 bytes, lib.rs):
@@ -127,8 +130,8 @@ _start:
 .Lhang:
     jmp .Lhang
 
-request:     .ascii "GET / HTTP/1.0\r\n\r\n"
-response:    .ascii "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nSuperOS M38 HTTP server!\n"
+request:     .ascii "GET / HTTP/1.0\015\012\015\012"
+response:    .ascii "HTTP/1.0 200 OK\015\012Content-Type: text/plain\015\012\015\012SuperOS M38 HTTP server!\n"
 okmsg:       .ascii "M38APP: http serve ok\n"
 okmsg_end:
 failmsg:     .ascii "M38APP: http serve failed\n"
