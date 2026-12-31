@@ -1,3 +1,21 @@
+# SuperOS 1.9.0 — Release Notes
+
+**M56 — SuperOS 1.9.0 Stable.** The ring-3 file-management
+completion release, built on the 1.8.0 base:
+
+- **M53** adds `SYS_DELETE_FILE`: ring-3 apps delete ESP
+  files, completing the file lifecycle (create, write,
+  append, read, stat, rename, delete, mkdir, rmdir, list).
+- **M54** adds `SYS_LIST_DIR_DETAILED`: ring-3 apps receive
+  full directory records (name, size, first cluster,
+  attribute), checksummed against the kernel's own listing.
+- **M55** adds per-task working directories
+  (`SYS_CHDIR`/`SYS_GETCWD`): every file syscall resolves
+  relative paths against the calling task's cwd, proven by
+  a three-stage mkdir/chdir/write/read/rmdir app.
+
+`artifacts/super-os-1.9.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.8.0 — Release Notes
 
 **M52 — SuperOS 1.8.0 Stable.** The ring-3 file-management

@@ -12,7 +12,7 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.9.0 Dev): the canonical version
+/// SuperOS version (1.9.0 Stable): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
@@ -23,9 +23,9 @@ pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
 pub const SUPEROS_VERSION_STR: &str = "1.9.0";
 /// Release codename (Dev for development builds, Stable for releases).
-pub const SUPEROS_CODENAME: &str = "Dev";
+pub const SUPEROS_CODENAME: &str = "Stable";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.9.0 (M53 Dev)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.9.0 (M56 Stable)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -12345,7 +12345,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.9.0 (M53 Dev)"));
+        assert!(term_has(&desk, "SuperOS 1.9.0 (M56 Stable)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
