@@ -43,6 +43,7 @@ recorded in `docs/milestones/`).
 | M33       | SuperOS 1.3.0 Release             | ✅ Complete (CI run 52889316253) — **1.3.0 released** |
 | M34       | Ring-3 TCP Server Syscall         | ✅ Complete (CI run 52906578085) — SuperOS 1.4.0 Dev |
 | M35       | Ring-3 ICMP Ping Syscall          | ✅ Complete (CI run 52907348221) — SuperOS 1.4.0 Dev |
+| M36       | SuperOS 1.4.0 Release             | ✅ Complete (CI run 52908071216) — **1.4.0 released** |
 
 ## Notes
 
