@@ -1,3 +1,23 @@
+# SuperOS 1.7.0 — Release Notes
+
+**M48 — SuperOS 1.7.0 Stable.** The ring-3 file-services
+and task-visibility release, built on the 1.6.0 base:
+
+- **M45** adds `SYS_APPEND_FILE`: ring-3 apps extend ESP
+  files in place (creating them when missing), with the
+  FAT32 layer filling the tail cluster read-modify-write
+  and extending the chain — proven by seed/append/read-back
+  from a parked app.
+- **M46** adds `SYS_LIST_DIR`: ring-3 apps enumerate ESP
+  directories as newline-joined name listings, proven
+  against the boot ESP root from a parked app.
+- **M47** adds the Desktop Task Monitor app: live scheduler
+  state (running/ready/finished/faulted counts, tick and
+  switch totals, top task) refreshed from the task table
+  every second in the interactive session.
+
+`artifacts/super-os-1.7.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.6.0 — Release Notes
 
 **M44 — SuperOS 1.6.0 Stable.** The ring-3 networking
