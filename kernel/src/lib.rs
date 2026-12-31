@@ -2984,12 +2984,14 @@ pub struct SystemReport {
     pub vfs_mkdir: bool,
     /// Ring-3 file delete proven (M53).
     pub file_delete: bool,
+    /// Ring-3 detailed directory listing proven (M54).
+    pub dir_list_detailed: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        39
+        40
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3034,6 +3036,7 @@ impl SystemReport {
             self.file_rename,
             self.vfs_mkdir,
             self.file_delete,
+            self.dir_list_detailed,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3048,7 +3051,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 39] = [
+        const NAMES: [&str; 40] = [
             "storage",
             "isolation",
             "networking",
@@ -3088,6 +3091,7 @@ impl SystemReport {
             "file_rename",
             "vfs_mkdir",
             "file_delete",
+            "dir_list_detailed",
         ];
         let flags = [
             self.storage,
@@ -3129,6 +3133,7 @@ impl SystemReport {
             self.file_rename,
             self.vfs_mkdir,
             self.file_delete,
+            self.dir_list_detailed,
         ];
         NAMES
             .iter()
@@ -3679,6 +3684,40 @@ pub fn m53_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M53_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M54 ring-3 detailed-listing report
+/// frame ("M54P"): layout {magic, entries, checksum, pid}.
+pub const M54_FRAME_MAGIC: u32 = 0x4D35_3450;
+
+/// Byte length of the M54 report frame.
+pub const M54_FRAME_LEN: usize = 16;
+
+/// Byte length of one SYS_LIST_DIR_DETAILED record:
+/// name[12] (NUL padded), size u32 @12, first_cluster
+/// u32 @16, attr u8 @20, reserved[3].
+pub const M54_RECORD_LEN: usize = 24;
+
+/// Per-entry contribution to the M54 detailed-listing
+/// checksum: display-name bytes + size + attr (M54). The
+/// ring-3 app accumulates the same value from the raw
+/// records (NUL padding contributes zero).
+pub fn m54_entry_checksum(info: &DirEntryInfo) -> u32 {
+    let mut sum = info.size;
+    for &b in info.name_str().as_bytes() {
+        sum = sum.wrapping_add(u32::from(b));
+    }
+    sum.wrapping_add(u32::from(info.attr))
+}
+
+/// Validate an M54 report frame against the expected pid,
+/// entry count, and checksum (M54).
+pub fn m54_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M54_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M54_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -12938,21 +12977,22 @@ mod tests {
             file_rename: true,
             vfs_mkdir: true,
             file_delete: true,
+            dir_list_detailed: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 39);
-        assert_eq!(report.ok_count(), 39);
+        assert_eq!(report.total(), 40);
+        assert_eq!(report.ok_count(), 40);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 37);
+        assert_eq!(broken.ok_count(), 38);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -14198,6 +14238,35 @@ mod tests {
         assert!(m53_response_valid(&frame, pid, 1, 2139));
         assert!(!m53_response_valid(&frame, pid + 1, 1, 2139));
         assert!(!m53_response_valid(&frame[..12], pid, 1, 2139));
+    }
+
+    #[test]
+    fn m54_frame_and_entry_checksum() {
+        let sup = DirEntryInfo {
+            name: *b"SUPEROS.TXT ",
+            name_len: 11,
+            attr: 0x20,
+            first_cluster: 2,
+            size: 1408,
+        };
+        assert_eq!(m54_entry_checksum(&sup), 2303);
+        let efi = DirEntryInfo {
+            name: *b"EFI         ",
+            name_len: 3,
+            attr: 0x10,
+            first_cluster: 3,
+            size: 0,
+        };
+        assert_eq!(m54_entry_checksum(&efi), 228);
+        let pid: u32 = 25;
+        let mut frame = [0u8; M54_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M54_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&2u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&2531u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m54_response_valid(&frame, pid, 2, 2531));
+        assert!(!m54_response_valid(&frame, pid + 1, 2, 2531));
+        assert!(!m54_response_valid(&frame[..12], pid, 2, 2531));
     }
 
     #[test]

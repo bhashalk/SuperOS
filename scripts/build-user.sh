@@ -38,3 +38,4 @@ build_one user/m49_app.s user/m49_app.bin
 build_one user/m50_app.s user/m50_app.bin
 build_one user/m51_app.s user/m51_app.bin
 build_one user/m53_app.s user/m53_app.bin
+build_one user/m54_app.s user/m54_app.bin

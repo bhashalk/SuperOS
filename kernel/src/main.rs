@@ -51,38 +51,39 @@ use superos_kernel::{
     m38_checksum, m38_response_valid, m41_checksum, m41_response_valid, m43_checksum,
     m43_response_valid, m45_checksum, m45_response_valid, m46_checksum, m46_response_valid,
     m49_checksum, m49_response_valid, m50_checksum, m50_response_valid, m51_checksum,
-    m51_response_valid, m53_checksum, m53_response_valid, make_idt_entry, memory_map_summary,
-    pack_m18_request, pack_pixel, page_entry, page_fault_action, page_table_pointer,
-    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_dns_response,
-    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
-    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_tcp, parse_udp,
-    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
-    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response,
-    user_pt_index, user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify,
-    BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction,
-    DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction,
-    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent,
-    MacAddr, MonitorInfo, MousePacket, MouseState, NetIndicator, PciConfigSpace, PciLoc,
-    Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
-    TaskStat, TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR,
-    AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH,
-    DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
-    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
-    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN,
-    M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT,
-    M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT,
-    M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, M35_FRAME_LEN, M35_FRAME_MAGIC, M37_FRAME_LEN,
-    M37_FRAME_MAGIC, M38_FRAME_LEN, M38_FRAME_MAGIC, M38_REQUEST_TEXT, M41_EXPECTED_RESPONSE,
-    M41_FRAME_LEN, M41_FRAME_MAGIC, M43_FRAME_LEN, M43_FRAME_MAGIC, M43_PROBE_TEXT, M45_BASE_TEXT,
-    M45_EXPECTED_TEXT, M45_FRAME_LEN, M45_FRAME_MAGIC, M45_PATH, M45_PAYLOAD_TEXT, M46_FRAME_LEN,
-    M46_FRAME_MAGIC, M49_FRAME_LEN, M49_FRAME_MAGIC, M49_PATH, M49_PROBE_TEXT, M50_FRAME_LEN,
-    M50_FRAME_MAGIC, M50_NEW_PATH, M50_OLD_PATH, M50_PROBE_TEXT, M51_DIR_PATH, M51_FRAME_LEN,
-    M51_FRAME_MAGIC, M51_PROBE_PATH, M51_PROBE_TEXT, M53_FRAME_LEN, M53_FRAME_MAGIC, M53_PATH,
-    M53_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB,
-    SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TASK_STAT_MAX,
-    TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR,
-    USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
+    m51_response_valid, m53_checksum, m53_response_valid, m54_entry_checksum, m54_response_valid,
+    make_idt_entry, memory_map_summary, pack_m18_request, pack_pixel, page_entry,
+    page_fault_action, page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify,
+    parse_dhcp, parse_dns_response, parse_ethernet, parse_extended_leaf, parse_fadt,
+    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
+    parse_psf2, parse_rsdp, parse_tcp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
+    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
+    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
+    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
+    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
+    DhcpOffer, DirEntryInfo, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer,
+    HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MonitorInfo,
+    MousePacket, MouseState, NetIndicator, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
+    SuperOsConfig, SystemInfo, SystemReport, TablePointer, TaskStat, TcpClient, TcpState, VfsMount,
+    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
+    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
+    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
+    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
+    M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH,
+    M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC,
+    M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, M35_FRAME_LEN, M35_FRAME_MAGIC,
+    M37_FRAME_LEN, M37_FRAME_MAGIC, M38_FRAME_LEN, M38_FRAME_MAGIC, M38_REQUEST_TEXT,
+    M41_EXPECTED_RESPONSE, M41_FRAME_LEN, M41_FRAME_MAGIC, M43_FRAME_LEN, M43_FRAME_MAGIC,
+    M43_PROBE_TEXT, M45_BASE_TEXT, M45_EXPECTED_TEXT, M45_FRAME_LEN, M45_FRAME_MAGIC, M45_PATH,
+    M45_PAYLOAD_TEXT, M46_FRAME_LEN, M46_FRAME_MAGIC, M49_FRAME_LEN, M49_FRAME_MAGIC, M49_PATH,
+    M49_PROBE_TEXT, M50_FRAME_LEN, M50_FRAME_MAGIC, M50_NEW_PATH, M50_OLD_PATH, M50_PROBE_TEXT,
+    M51_DIR_PATH, M51_FRAME_LEN, M51_FRAME_MAGIC, M51_PROBE_PATH, M51_PROBE_TEXT, M53_FRAME_LEN,
+    M53_FRAME_MAGIC, M53_PATH, M53_PROBE_TEXT, M54_FRAME_LEN, M54_FRAME_MAGIC, M54_RECORD_LEN,
+    MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
+    SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TASK_STAT_MAX, TCP_ACK, TCP_RST,
+    TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
+    USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2874,6 +2875,58 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M54 ring-3 detailed listing: the app lists "/"
+    //    with SYS_LIST_DIR_DETAILED and reports {magic,
+    //    entries, checksum, pid}; the kernel recomputes
+    //    the count + checksum from its own listing of the
+    //    same directory and compares.
+    {
+        let mut serial2 = SerialPort;
+        let mut req = [0u8; M54_FRAME_LEN];
+        req[0..4].copy_from_slice(&M54_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M54_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let mut frame = [0u8; M54_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 600 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        let (k_ok, k_count, k_sum) = (|| -> (bool, u32, u32) {
+            let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
+                Some(pair) => pair,
+                None => return (false, 0, 0),
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return (false, 0, 0),
+            };
+            let mut count: u32 = 0;
+            let mut sum: u32 = 0;
+            let mut tally = |info: &DirEntryInfo| -> bool {
+                count += 1;
+                sum = sum.wrapping_add(m54_entry_checksum(info));
+                true
+            };
+            match vol.list_path("/", &mut tally) {
+                Ok(_) => (true, count, sum),
+                Err(_) => (false, 0, 0),
+            }
+        })();
+        report.dir_list_detailed = sent
+            && got == M54_FRAME_LEN as u64
+            && k_ok
+            && m54_response_valid(&frame, M54_APP_TASK_ID as u32, k_count, k_sum);
+        let _ = writeln!(
+            serial,
+            "M54: ring-3 detailed list app pid={} entries={} ok={}",
+            M54_APP_TASK_ID, k_count, report.dir_list_detailed
+        );
+    }
+
     // -- M42 desktop system monitor: sample the retained
     //    stack + live frame counters, publishing the
     //    snapshot the monitor window consumes. The main
@@ -2906,7 +2959,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
 
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={} file_append={} dir_list={} task_monitor={} file_stat={} file_rename={} vfs_mkdir={} file_delete={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={} http_serve={} net_indicator={} net_http_client={} sysmon={} udp_server={} file_append={} dir_list={} task_monitor={} file_stat={} file_rename={} vfs_mkdir={} file_delete={} dir_list_detailed={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2947,7 +3000,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.file_stat,
         report.file_rename,
         report.vfs_mkdir,
-        report.file_delete
+        report.file_delete,
+        report.dir_list_detailed
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -4109,14 +4163,14 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 25;
+const MAX_TASKS: usize = 26;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
-/// and the twenty ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
+/// and the twenty-one ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
 /// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app, 12 M32 app,
 /// 13 M34 app, 14 M35 app, 15 M37 app, 16 M38 app, 17 M41 app,
 /// 18 M43 app, 19 M45 app, 20 M46 app, 21 M49 app, 22 M50 app,
-/// 23 M51 app, 24 M53 app).
-const BSP_TASK_COUNT: usize = 25;
+/// 23 M51 app, 24 M53 app, 25 M54 app).
+const BSP_TASK_COUNT: usize = 26;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -4480,8 +4534,10 @@ const M51_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 18;
 const M51_APP_SLOT: usize = 18;
 const M53_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 19;
 const M53_APP_SLOT: usize = 19;
+const M54_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 20;
+const M54_APP_SLOT: usize = 20;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 20;
+const USER_TASK_COUNT: usize = 21;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -4552,6 +4608,10 @@ static M51_APP_PROGRAM: &[u8] = include_bytes!("../../user/m51_app.bin");
 /// parks in ipc_recv, reads /M53OUT.TXT, deletes it via
 /// SYS_DELETE_FILE, reports, then exits.
 static M53_APP_PROGRAM: &[u8] = include_bytes!("../../user/m53_app.bin");
+/// M54 ring-3 detailed-listing application
+/// (`user/m54_app.s`): parks in ipc_recv, lists "/" with
+/// SYS_LIST_DIR_DETAILED, reports, then exits.
+static M54_APP_PROGRAM: &[u8] = include_bytes!("../../user/m54_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -4579,6 +4639,7 @@ const SYS_RENAME_FILE: u64 = 19;
 const SYS_MKDIR: u64 = 20;
 const SYS_RMDIR: u64 = 21;
 const SYS_DELETE_FILE: u64 = 22;
+const SYS_LIST_DIR_DETAILED: u64 = 23;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -5287,6 +5348,89 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
             };
             match vol.delete_file(path_str) {
                 Ok(()) => 0,
+                Err(_) => u64::MAX,
+            }
+        }
+        SYS_LIST_DIR_DETAILED => {
+            // a1 = NUL-terminated path (96-byte window),
+            // a2 = record buffer, a3 = capacity in bytes
+            // (<= 2048). Each 24-byte record: name[12]
+            // (NUL padded), size u32 @12, first_cluster
+            // u32 @16, attr u8 @20, reserved[3]. The volume
+            // is mounted fresh per call (M45 pattern).
+            // Returns records written, or u64::MAX.
+            if a3 > 2048 || !user_range_ok(a1, 96) || !user_range_ok(a2, a3) {
+                return u64::MAX;
+            }
+            let mut path = [0u8; 96];
+            let mut plen = 0usize;
+            let mut terminated = false;
+            for (i, slot) in path.iter_mut().enumerate() {
+                // SAFETY: the 96-byte window was validated.
+                let b = unsafe { core::ptr::read_volatile((a1 as *const u8).add(i)) };
+                if b == 0 {
+                    terminated = true;
+                    break;
+                }
+                *slot = b;
+                plen += 1;
+            }
+            if !terminated {
+                return u64::MAX;
+            }
+            let Ok(path_str) = core::str::from_utf8(&path[..plen]) else {
+                return u64::MAX;
+            };
+            let mut serial = SerialPort;
+            let Some((dev, _identify)) = ata_probe(&mut serial, false, true) else {
+                return u64::MAX;
+            };
+            let mut vol = match VfsMount::mount(dev) {
+                Ok(v) => v,
+                Err(_) => return u64::MAX,
+            };
+            let max_records = (a3 as usize) / M54_RECORD_LEN;
+            let mut written: u32 = 0;
+            let mut emit = |info: &DirEntryInfo| -> bool {
+                if written as usize >= max_records {
+                    return false;
+                }
+                let base = a2 + u64::from(written) * M54_RECORD_LEN as u64;
+                let name_bytes = info.name_str().as_bytes();
+                for i in 0..12 {
+                    let byte = if i < name_bytes.len() {
+                        name_bytes[i]
+                    } else {
+                        0
+                    };
+                    // SAFETY: record slot inside the
+                    // validated out range.
+                    unsafe {
+                        core::ptr::write_volatile((base as *mut u8).add(i), byte);
+                    }
+                }
+                for (field, value) in [
+                    (12usize, info.size.to_le_bytes()),
+                    (16usize, info.first_cluster.to_le_bytes()),
+                ] {
+                    for (i, &byte) in value.iter().enumerate() {
+                        // SAFETY: record slot inside the
+                        // validated out range.
+                        unsafe {
+                            core::ptr::write_volatile((base as *mut u8).add(field + i), byte);
+                        }
+                    }
+                }
+                // SAFETY: record slot inside the validated
+                // out range.
+                unsafe {
+                    core::ptr::write_volatile((base as *mut u8).add(20), info.attr);
+                }
+                written += 1;
+                true
+            };
+            match vol.list_path(path_str, &mut emit) {
+                Ok(_) => u64::from(written),
                 Err(_) => u64::MAX,
             }
         }
@@ -6807,6 +6951,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(M50_APP_TASK_ID, M50_APP_SLOT, M50_APP_PROGRAM, b"");
     create_user_task(M51_APP_TASK_ID, M51_APP_SLOT, M51_APP_PROGRAM, b"");
     create_user_task(M53_APP_TASK_ID, M53_APP_SLOT, M53_APP_PROGRAM, b"");
+    create_user_task(M54_APP_TASK_ID, M54_APP_SLOT, M54_APP_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M26: ring-3 file app task {} created (slot {})",
@@ -6886,6 +7031,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M53: ring-3 file delete app task {} created (slot {})",
         M53_APP_TASK_ID, M53_APP_SLOT
+    );
+    let _ = writeln!(
+        serial,
+        "M54: ring-3 detailed list app task {} created (slot {})",
+        M54_APP_TASK_ID, M54_APP_SLOT
     );
     let _ = writeln!(
         serial,
@@ -7070,6 +7220,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             file_rename: false,
             vfs_mkdir: false,
             file_delete: false,
+            dir_list_detailed: false,
         },
     );
 
