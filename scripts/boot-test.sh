@@ -33,6 +33,17 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || {
   exit 2
 }
 
+# M34: the guest TCP server (port 10009 via SLIRP hostfwd) is
+# proven against a real host client that connects, sends the
+# probe, and verifies the echo -- once per boot (install run
+# and installed-disk run). The client retries until killed.
+SCRIPT_DIR_MAIN="$(cd "$(dirname "$0")" && pwd)"
+M34HOST_LOG="${LOG}.m34host"
+rm -f "$M34HOST_LOG"
+python3 "$SCRIPT_DIR_MAIN/m34_host_client.py" "$M34HOST_LOG" &
+M34HOST_PID=$!
+trap 'kill "$M34HOST_PID" 2>/dev/null' EXIT
+
 find_first() {
   for p in "$@"; do
     if [ -f "$p" ]; then printf '%s' "$p"; return 0; fi
@@ -88,7 +99,7 @@ run_qemu() {
     -d int,cpu_reset -D "$qlog" \
     -smp 4 \
     -m 256M \
-    -netdev user,id=net0 \
+    -netdev user,id=net0,hostfwd=tcp::10009-:10009 \
     -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -audio none \
     -device AC97 \
@@ -156,6 +167,7 @@ gate_log() {
   grep -q "M29: ring-3 write app.*ok=true" "$log" || gate_fail "M29 ring-3 file write verification missing"
   grep -q "M30: ring-3 net app.*ok=true" "$log" || gate_fail "M30 ring-3 networking verification missing"
   grep -q "M32: ring-3 tcp app.*ok=true" "$log" || gate_fail "M32 ring-3 tcp verification missing"
+  grep -q "M34: ring-3 tcp server app.*ok=true" "$log" || gate_fail "M34 ring-3 tcp server verification missing"
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   [ "$QEMU_RC" -eq 0 ] || gate_fail "ACPI S5 did not power off QEMU (rc=$QEMU_RC, expected 0)"
@@ -182,10 +194,14 @@ if [ -n "$TARGET" ]; then
   echo "=== M17 run B: boot the installed disk ==="
   run_qemu "$TARGET" "${LOG}.installed"
   gate_log "${LOG}.installed" "installed-boot" 0
-  echo "BOOT TEST PASS: M08..M33 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
+  [ "${M34_ECHOES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m34-host]: expected 2 verified echoes, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
+  echo "BOOT TEST PASS: M08..M34 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
 run_qemu "$IMG" "$LOG"
 gate_log "$LOG" "boot" 0
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M33 verifications found in serial log (ACPI S5 power-off)"
+M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
+[ "${M34_ECHOES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m34-host]: expected 1 verified echo, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M34 verifications found in serial log (ACPI S5 power-off)"

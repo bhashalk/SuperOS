@@ -12,20 +12,20 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.3.0 Stable): the canonical version
+/// SuperOS version (1.4.0 Dev): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
 /// the release script parses for artifact naming.
 pub const SUPEROS_VERSION_MAJOR: u32 = 1;
-pub const SUPEROS_VERSION_MINOR: u32 = 3;
+pub const SUPEROS_VERSION_MINOR: u32 = 4;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.3.0";
+pub const SUPEROS_VERSION_STR: &str = "1.4.0";
 /// Release codename (Dev for development builds, Stable for releases).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.3.0 (M33 Stable Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.4.0 (M34 Dev)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -2929,12 +2929,14 @@ pub struct SystemReport {
     pub net_syscall: bool,
     /// Ring-3 TCP round-trip syscall proven (M32).
     pub net_tcp: bool,
+    /// Ring-3 TCP server echo proven (M34).
+    pub tcp_server: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        24
+        25
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2964,6 +2966,7 @@ impl SystemReport {
             self.file_write,
             self.net_syscall,
             self.net_tcp,
+            self.tcp_server,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2978,7 +2981,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 24] = [
+        const NAMES: [&str; 25] = [
             "storage",
             "isolation",
             "networking",
@@ -3003,6 +3006,7 @@ impl SystemReport {
             "file_write",
             "net_syscall",
             "net_tcp",
+            "tcp_server",
         ];
         let flags = [
             self.storage,
@@ -3029,6 +3033,7 @@ impl SystemReport {
             self.file_write,
             self.net_syscall,
             self.net_tcp,
+            self.tcp_server,
         ];
         NAMES
             .iter()
@@ -3240,6 +3245,36 @@ pub fn m32_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M32_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M34 ring-3 TCP server report frame
+/// ("M34P"), same layout as the M26/M29/M30/M32 frames.
+pub const M34_FRAME_MAGIC: u32 = 0x4D33_3450;
+
+/// Byte length of the M34 report frame (magic, echoed,
+/// checksum, pid).
+pub const M34_FRAME_LEN: usize = 16;
+
+/// Exact payload the M34 host client sends to the guest
+/// TCP server; the guest echoes it back byte-for-byte.
+pub const M34_PROBE_TEXT: &[u8] = b"SuperOS M34 TCP server!\n";
+
+/// Wrapping byte-sum checksum shared by the M34 app and the
+/// kernel-side verification (M34).
+pub fn m34_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M34 report frame against the expected pid,
+/// echoed count, and checksum (M34).
+pub fn m34_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M34_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M34_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -5024,10 +5059,13 @@ pub fn encode_tcp(
     Ok(total)
 }
 
-/// TCP connection states for the boot-time client.
+/// TCP connection states for the boot-time client and the
+/// M34 passive-open listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     Closed,
+    Listen,
+    SynReceived,
     SynSent,
     Established,
     FinWait1,
@@ -5042,12 +5080,14 @@ pub enum TcpState {
 pub const TCP_TX_CAPACITY: usize = 1024;
 pub const TCP_RX_CAPACITY: usize = 1024;
 
-/// Minimal active-open TCP client: SYN handshake, one data
+/// Minimal TCP endpoint: active-open client plus a
+/// passive-open listener (`TcpClient::listen`, M34). SYN
+/// handshake, one data
 /// flight with retransmission of the unacked range, in-order
 /// payload acceptance with ACKs, and FIN close from either
-/// side. No out-of-order reassembly, no options negotiation,
-/// no listening — a client for short request/response
-/// exchanges, which is all M10 needs. Segments are emitted
+/// side. No out-of-order reassembly, no options negotiation
+/// — one connection at a time for short request/response
+/// exchanges (M10 client, M34 server). Segments are emitted
 /// through caller callbacks (fully encoded, checksum in);
 /// the caller owns timing/retransmit pacing.
 pub struct TcpClient {
@@ -5097,6 +5137,25 @@ impl TcpClient {
             reset_seen: false,
             scratch: [0; 20 + TCP_TX_CAPACITY],
         }
+    }
+
+    /// A fresh passive listener (M34): no peer yet, waits in
+    /// `TcpState::Listen` for a SYN addressed to `local_port`.
+    /// `iss` is our initial send sequence once a peer binds.
+    pub fn listen(local_ip: Ipv4Addr, local_port: u16, iss: u32) -> Self {
+        let mut client = Self::new(local_ip, local_port, [0, 0, 0, 0], 0, iss);
+        client.state = TcpState::Listen;
+        client
+    }
+
+    /// Peer IPv4 (0.0.0.0 while still listening).
+    pub fn remote_ip(&self) -> Ipv4Addr {
+        self.remote_ip
+    }
+
+    /// Peer port (0 while still listening).
+    pub fn remote_port(&self) -> u16 {
+        self.remote_port
     }
 
     /// Current connection state.
@@ -5176,7 +5235,7 @@ impl TcpClient {
     /// Send any queued-but-unsent application data (one segment;
     /// the boot flight is far below MTU).
     pub fn send_pending(&mut self, out: &mut dyn FnMut(&[u8])) {
-        if self.state != TcpState::Established {
+        if !matches!(self.state, TcpState::Established | TcpState::CloseWait) {
             return;
         }
         let data_end_seq = self.iss.wrapping_add(1).wrapping_add(self.tx_len as u32);
@@ -5198,7 +5257,12 @@ impl TcpClient {
                 let iss = self.iss;
                 self.emit(out, iss, 0, TCP_SYN, 0, 0);
             }
-            TcpState::Closed | TcpState::TimeWait => {}
+            TcpState::SynReceived => {
+                let iss = self.iss;
+                let ack = self.rcv_nxt;
+                self.emit(out, iss, ack, TCP_SYN | TCP_ACK, 0, 0);
+            }
+            TcpState::Listen | TcpState::Closed | TcpState::TimeWait => {}
             _ => {
                 let data_end_seq = self.iss.wrapping_add(1).wrapping_add(self.tx_len as u32);
                 let unacked_data = self.snd_una.wrapping_sub(data_end_seq) != 0
@@ -5247,6 +5311,23 @@ impl TcpClient {
         out: &mut dyn FnMut(&[u8]),
     ) -> Result<(), NetError> {
         let (info, payload) = parse_tcp(bytes, src_ip, dst_ip)?;
+        if self.state == TcpState::Listen {
+            if info.dst_port != self.local_port {
+                return Err(NetError::Unsupported);
+            }
+            if info.flags & TCP_SYN != 0 && info.flags & TCP_ACK == 0 {
+                self.remote_ip = src_ip;
+                self.remote_port = info.src_port;
+                self.rcv_nxt = info.seq.wrapping_add(1);
+                self.snd_una = self.iss;
+                self.snd_nxt = self.iss.wrapping_add(1);
+                self.state = TcpState::SynReceived;
+                let iss = self.iss;
+                let ack = self.rcv_nxt;
+                self.emit(out, iss, ack, TCP_SYN | TCP_ACK, 0, 0);
+            }
+            return Ok(());
+        }
         if info.src_port != self.remote_port
             || info.dst_port != self.local_port
             || src_ip != self.remote_ip
@@ -5257,6 +5338,28 @@ impl TcpClient {
             self.state = TcpState::Closed;
             self.reset_seen = true;
             return Ok(());
+        }
+        if self.state == TcpState::SynReceived {
+            // Duplicate SYN: our SYN+ACK was lost; resend it.
+            if info.flags & TCP_SYN != 0
+                && info.flags & TCP_ACK == 0
+                && info.seq == self.rcv_nxt.wrapping_sub(1)
+            {
+                let iss = self.iss;
+                let ack = self.rcv_nxt;
+                self.emit(out, iss, ack, TCP_SYN | TCP_ACK, 0, 0);
+                return Ok(());
+            }
+            if info.flags & TCP_ACK == 0 || info.ack != self.iss.wrapping_add(1) {
+                return Ok(());
+            }
+            self.snd_una = info.ack;
+            self.state = TcpState::Established;
+            let seq = self.snd_nxt;
+            let ack = self.rcv_nxt;
+            self.emit(out, seq, ack, TCP_ACK, 0, 0);
+            self.send_pending(out);
+            // Fall through: the segment may also carry data/FIN.
         }
         match self.state {
             TcpState::Closed => Ok(()),
@@ -7484,7 +7587,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.3.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.4.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -10940,7 +11043,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.3.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.4.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -10957,7 +11060,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.3.0 (M33 Stable Release)"));
+        assert!(term_has(&desk, "SuperOS 1.4.0 (M34 Dev)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -10983,7 +11086,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.3.0"));
+        assert!(term_has(&desk, "SuperOS 1.4.0"));
     }
 
     #[test]
@@ -11000,7 +11103,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.3.0"));
+        assert!(term_has(&desk, "SuperOS 1.4.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -11029,7 +11132,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.3.0"));
+        assert!(term_has(&desk, "SuperOS 1.4.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -11105,7 +11208,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.3.0");
+        assert_eq!(about_line(0), "SuperOS 1.4.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -11680,21 +11783,22 @@ mod tests {
             file_write: true,
             net_syscall: true,
             net_tcp: true,
+            tcp_server: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 24);
-        assert_eq!(report.ok_count(), 24);
+        assert_eq!(report.total(), 25);
+        assert_eq!(report.ok_count(), 25);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 22);
+        assert_eq!(broken.ok_count(), 23);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -11784,7 +11888,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.3.0"));
+        assert!(term_has(&desk, "SuperOS 1.4.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -12346,5 +12450,243 @@ mod tests {
         let mut bad = frame;
         bad[3] ^= 0xFF;
         assert!(!m32_response_valid(&bad, 12, 22, 1652));
+    }
+
+    #[test]
+    fn tcp_listener_passive_open_simulation() {
+        let mut segs = Segs::new();
+        let mut server = TcpClient::listen(TCP_LOCAL, 10009, 2000);
+        assert_eq!(server.state(), TcpState::Listen);
+        assert_eq!(server.remote_ip(), [0, 0, 0, 0]);
+        assert_eq!(server.remote_port(), 0);
+        let mut wire = [0u8; 1600];
+
+        // A bare ACK in Listen is ignored; a SYN to the wrong
+        // port is rejected; neither disturbs the listener.
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            10009,
+            7000,
+            0,
+            TCP_ACK,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server.state(), TcpState::Listen);
+        assert_eq!(segs.n, 0);
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            9999,
+            7000,
+            0,
+            TCP_SYN,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            assert_eq!(
+                server.on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit),
+                Err(NetError::Unsupported)
+            );
+        }
+        assert_eq!(server.state(), TcpState::Listen);
+
+        // SYN -> SYN+ACK, peer learned, SynReceived.
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            10009,
+            7000,
+            0,
+            TCP_SYN,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server.state(), TcpState::SynReceived);
+        assert_eq!(server.remote_ip(), TCP_REMOTE);
+        assert_eq!(server.remote_port(), 50000);
+        assert_eq!(segs.n, 1);
+        let (synack, _) = parse_tcp(segs.get(0), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(synack.seq, 2000);
+        assert_eq!(synack.ack, 7001);
+        assert_eq!(synack.flags & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+        assert_eq!((synack.src_port, synack.dst_port), (10009, 50000));
+
+        // Duplicate SYN re-sends the identical SYN+ACK.
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(segs.n, 2);
+        assert_eq!(segs.get(1), segs.get(0));
+
+        // Final ACK with piggybacked data -> Established, the
+        // data is accepted and ACKed.
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            10009,
+            7001,
+            2001,
+            TCP_ACK | TCP_PSH,
+            8192,
+            b"ping!",
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server.state(), TcpState::Established);
+        assert_eq!(server.received(), b"ping!");
+
+        // Echo the payload back, then peer FIN -> CloseWait.
+        let echo_back: [u8; 5] = server.received().try_into().unwrap();
+        server.queue_data(&echo_back).unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server.send_pending(&mut emit);
+        }
+        let (echo, echo_payload) = parse_tcp(segs.get(segs.n - 1), TCP_LOCAL, TCP_REMOTE).unwrap();
+        assert_eq!(echo.seq, 2001);
+        assert_eq!(echo_payload, b"ping!");
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            10009,
+            7006,
+            2006,
+            TCP_FIN | TCP_ACK,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server.state(), TcpState::CloseWait);
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server.close(&mut emit);
+        }
+        assert_eq!(server.state(), TcpState::LastAck);
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50000,
+            10009,
+            7007,
+            2007,
+            TCP_ACK,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server.state(), TcpState::Closed);
+        assert!(!server.reset_seen());
+
+        // RST during the handshake kills the pending accept.
+        let mut server2 = TcpClient::listen(TCP_LOCAL, 10009, 3000);
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50001,
+            10009,
+            9000,
+            0,
+            TCP_SYN,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server2
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server2.state(), TcpState::SynReceived);
+        let n = encode_tcp(
+            &mut wire,
+            TCP_REMOTE,
+            TCP_LOCAL,
+            50001,
+            10009,
+            9001,
+            3001,
+            TCP_RST | TCP_ACK,
+            8192,
+            &[],
+        )
+        .unwrap();
+        {
+            let mut emit = |s: &[u8]| segs.push(s);
+            server2
+                .on_segment(&wire[..n], TCP_REMOTE, TCP_LOCAL, &mut emit)
+                .unwrap();
+        }
+        assert_eq!(server2.state(), TcpState::Closed);
+        assert!(server2.reset_seen());
+    }
+
+    #[test]
+    fn m34_frame_and_checksum() {
+        assert_eq!(M34_PROBE_TEXT.len(), 24);
+        assert_eq!(m34_checksum(M34_PROBE_TEXT), 1902);
+        assert_eq!(m34_checksum(b""), 0);
+        let mut frame = [0u8; M34_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M34_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&(M34_PROBE_TEXT.len() as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&m34_checksum(M34_PROBE_TEXT).to_le_bytes());
+        frame[12..16].copy_from_slice(&13u32.to_le_bytes());
+        assert!(m34_response_valid(&frame, 13, 24, 1902));
+        assert!(!m34_response_valid(&frame, 12, 24, 1902));
+        assert!(!m34_response_valid(&frame[..8], 13, 24, 1902));
+        let mut bad = frame;
+        bad[3] ^= 0xFF;
+        assert!(!m34_response_valid(&bad, 13, 24, 1902));
     }
 }
