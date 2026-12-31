@@ -2712,26 +2712,9 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
                     Ok(v) => v,
                     Err(_) => return (false, false),
                 };
-                {
-                    let mut names = [0u8; 256];
-                    let n = vol.list_names("/", &mut names).unwrap_or(0);
-                    let _ = write!(serial2, "M51DBG root=");
-                    for &byte in &names[..n.min(120)] {
-                        let ch = if (32..127).contains(&byte) {
-                            byte as char
-                        } else {
-                            '.'
-                        };
-                        let _ = write!(serial2, "{}", ch);
-                    }
-                    let _ = writeln!(serial2, " <end>");
-                }
                 let dir_ok = match vol.lookup(M51_DIR_PATH) {
                     Ok(info) => info.is_directory(),
-                    Err(e) => {
-                        let _ = writeln!(serial2, "M51DBG lookup err={:?}", e);
-                        false
-                    }
+                    Err(_) => false,
                 };
                 if !dir_ok {
                     return (false, false);
@@ -5184,11 +5167,6 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
             } else {
                 vol.remove_dir(path_str).is_ok()
             };
-            let _ = writeln!(
-                serial,
-                "M51DBG handler nr={} path={} ok={}",
-                nr, path_str, ok
-            );
             if ok {
                 0
             } else {

@@ -59,13 +59,13 @@ _start:
     # "/M51DIR\0" and "/M51DIR/PROBE.TXT\0" materialized in
     # the data page (bytes 2F 4D 35 31 44 49 52 00, then
     # 2F 4D 35 31 44 49 52 2F 50 52 4F 42 45 2E 54 58 54 00).
-    movl $0x31534D2F, DIR_BUF
+    movl $0x31354D2F, DIR_BUF
     movl $0x00524944, DIR_BUF+4
-    movl $0x31534D2F, PROBE_BUF
+    movl $0x31354D2F, PROBE_BUF
     movl $0x2F524944, PROBE_BUF+4
     movl $0x424F5250, PROBE_BUF+8
-    movl $0x54582E45, PROBE_BUF+12
-    movl $0x00005458, PROBE_BUF+16
+    movl $0x58542E45, PROBE_BUF+12
+    movl $0x00000054, PROBE_BUF+16
     mov $SYS_MKDIR, %rax            # mkdir(dir)
     mov $DIR_BUF, %rdi
     xor %rsi, %rsi
