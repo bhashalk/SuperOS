@@ -46,7 +46,9 @@ M38HOST_LOG="${LOG}.m38host"
 rm -f "$M38HOST_LOG"
 python3 "$SCRIPT_DIR_MAIN/m38_http_client.py" "$M38HOST_LOG" &
 M38HOST_PID=$!
-trap 'kill "$M34HOST_PID" "$M38HOST_PID" 2>/dev/null' EXIT
+python3 "$SCRIPT_DIR_MAIN/m41_http_server.py" >"${LOG}.m41srv" 2>&1 &
+M41SRV_PID=$!
+trap 'kill "$M34HOST_PID" "$M38HOST_PID" "$M41SRV_PID" 2>/dev/null' EXIT
 
 find_first() {
   for p in "$@"; do
@@ -176,6 +178,7 @@ gate_log() {
   grep -q "M37: ring-3 dns app.*ok=true" "$log" || gate_fail "M37 ring-3 dns verification missing"
   grep -q "M38: ring-3 http app.*ok=true" "$log" || gate_fail "M38 ring-3 http verification missing"
   grep -q "M39: desktop net indicator.*ok=true" "$log" || gate_fail "M39 desktop network indicator missing"
+  grep -q "M41: ring-3 http client app.*ok=true" "$log" || gate_fail "M41 ring-3 http client verification missing"
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   grep -q "M36: stable verified ok=true" "$log" || gate_fail "M36 stable verification missing"
@@ -208,7 +211,7 @@ if [ -n "$TARGET" ]; then
   [ "${M34_ECHOES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m34-host]: expected 2 verified echoes, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
   M38_RESPONSES=$(grep -c "M38HOST: http verified" "$M38HOST_LOG" 2>/dev/null || true)
   [ "${M38_RESPONSES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m38-host]: expected 2 verified responses, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
-  echo "BOOT TEST PASS: M08..M39 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  echo "BOOT TEST PASS: M08..M41 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
@@ -218,4 +221,4 @@ M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true
 [ "${M34_ECHOES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m34-host]: expected 1 verified echo, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
 M38_RESPONSES=$(grep -c "M38HOST: http verified" "$M38HOST_LOG" 2>/dev/null || true)
 [ "${M38_RESPONSES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m38-host]: expected 1 verified response, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M39 verifications found in serial log (ACPI S5 power-off)"
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M41 verifications found in serial log (ACPI S5 power-off)"
