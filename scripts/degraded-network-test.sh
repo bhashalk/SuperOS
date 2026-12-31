@@ -35,7 +35,9 @@ OVMF_VARS="${OVMF_VARS:-$(find_first \
 vars_copy="$(mktemp)"
 cp "$OVMF_VARS" "$vars_copy"
 
-timeout --signal=KILL 120 qemu-system-x86_64 \
+mon_dir="$(mktemp -d /tmp/superos-mon.XXXXXX)"
+mon_sock="$mon_dir/mon"
+timeout --signal=KILL 180 qemu-system-x86_64 \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file="$vars_copy" \
   -drive file="$IMG",format=raw,if=ide,index=0 \
@@ -48,8 +50,27 @@ timeout --signal=KILL 120 qemu-system-x86_64 \
   -netdev socket,id=net0,udp=127.0.0.1:19001,localaddr=127.0.0.1:19000 \
   -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
   -audio none \
-  -device AC97
+  -device AC97 \
+  -monitor "unix:$mon_sock,server,nowait" &
+qpid=$!
+# M28: type `poweroff` into the guest Terminal via the
+# monitor once the interactive session reports ready.
+sendkeys="$(cd "$(dirname "$0")" && pwd)/sendkeys.py"
+(
+  for _ in $(seq 1 75); do
+    grep -q "M28: session poweroff received" "$LOG" 2>/dev/null && break
+    if grep -q "M28: interactive session ready" "$LOG" 2>/dev/null; then
+      python3 "$sendkeys" "$mon_sock" p o w e r o f f ret >/dev/null 2>&1 || true
+    fi
+    sleep 2
+  done
+) &
+spid=$!
+wait "$qpid"
 rc=$?
+kill "$spid" 2>/dev/null || true
+wait "$spid" 2>/dev/null || true
+rm -rf "$mon_dir"
 rm -f "$vars_copy"
 echo "qemu exited with code $rc (0 = ACPI S5 power-off)"
 
@@ -57,5 +78,6 @@ fail() { echo "DEGRADED-NET TEST FAIL: $1" >&2; cat "$LOG" >&2; exit 1; }
 grep -q "DHCP timed out - static fallback" "$LOG" || fail "DHCP-fail static fallback missing"
 grep -q "M21: degraded networking (continuing boot)" "$LOG" || fail "degraded networking marker missing"
 grep -q "SUPEROS_BOOT_OK" "$LOG" || fail "boot-ok marker missing"
+grep -q "M28: live session.*ok=true" "$LOG" || fail "M28 live session missing"
 [ "$rc" -eq 0 ] || fail "QEMU did not power off via S5 (rc=$rc)"
 echo "DEGRADED-NET PASS: DHCP timeout -> static fallback -> degraded boot -> S5 power-off"

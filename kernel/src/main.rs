@@ -1193,6 +1193,10 @@ static KEY_RING_ASCII: [AtomicU8; KEY_RING_CAPACITY] =
 static KEY_RING_PRESSED: [AtomicBool; KEY_RING_CAPACITY] =
     [const { AtomicBool::new(false) }; KEY_RING_CAPACITY];
 /// Monotonic producer (handler) index.
+/// Set by the M28 desktop loop once the user runs `poweroff`
+/// in the Terminal; the entry tail waits on it before S5.
+static POWEROFF_SIGNAL: AtomicU64 = AtomicU64::new(0);
+
 static KEY_HEAD: AtomicU64 = AtomicU64::new(0);
 /// Monotonic consumer (task) index.
 static KEY_TAIL: AtomicU64 = AtomicU64::new(0);
@@ -4602,6 +4606,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         vfs_dirs_ok,
         settings_ok,
         profiles_ok,
+        interactive_ok,
     ) = desktop_phase(&mut serial, gop_info, storage_vfs.as_mut(), networking_ok);
 
     let audio_ok = audio_phase(&mut serial);
@@ -4723,6 +4728,18 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     );
 
     let _ = writeln!(serial, "{}", BOOT_OK_MARKER);
+    if interactive_ok {
+        // M28: the interactive desktop session is live. It
+        // returned only after the user ran `poweroff` in the
+        // Terminal (signalled via POWEROFF_SIGNAL); wait for
+        // the signal defensively, then fall through to S5.
+        while POWEROFF_SIGNAL.load(Ordering::Relaxed) == 0 {
+            unsafe {
+                asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+        }
+        let _ = writeln!(serial, "M28: session poweroff received - ACPI S5");
+    }
     acpi_power_off(&mut serial);
     debug_exit(0x10);
     hang_forever()
@@ -7381,11 +7398,23 @@ fn desktop_phase(
     gop: Option<GopInfo>,
     storage: Option<&mut VfsMount<AtaBlockDevice>>,
     networking_ok: bool,
-) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+) -> (
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+) {
     let Some(info) = gop else {
         let _ = writeln!(serial, "M13: no GOP framebuffer captured - skipped");
         return (
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false,
         );
     };
     let rw = info.width.min(1024);
@@ -7393,7 +7422,7 @@ fn desktop_phase(
     let Some(mut fb) = back_framebuffer(rw, rh) else {
         let _ = writeln!(serial, "M13: back buffer geometry failed");
         return (
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false,
         );
     };
     let sw = rw as i32;
@@ -7448,7 +7477,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 1.1.0 kernel",
+        "SuperOS 1.2.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -7492,7 +7521,7 @@ fn desktop_phase(
                 "M13: desktop verified ok=false (app window open failed)"
             );
             return (
-                false, false, false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, false, false, false,
             );
         }
     };
@@ -7583,7 +7612,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.1.0 (M27 Stable Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.2.0 (M28 Dev)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -7840,7 +7869,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("1.1.0") {
+                if line.contains("1.2.0") {
                     saw_version = true;
                 }
             }
@@ -8383,6 +8412,112 @@ fn desktop_phase(
         clock_ink > 40
     );
 
+    // -- M28 interactive session: stay in the desktop and
+    //    drive it with live PS/2 input until the user runs
+    //    `poweroff` in the Terminal (or the headless boot
+    //    test types it through the QEMU monitor). Hardware
+    //    keys/mouse travel the same IRQ1/IRQ12 rings the
+    //    verification blocks above inject into; frames are
+    //    presented to GOP whenever input is processed.
+    let interactive_ok = {
+        unsafe {
+            asm!("sti", options(nomem, nostack));
+        }
+        // Focus the Terminal first so the initial keystrokes
+        // land in the shell (same click path as the M18
+        // session block above).
+        let trect = desk
+            .wm()
+            .get(term_id)
+            .map(|w| w.rect)
+            .unwrap_or_else(|| app_default_rect(AppKind::Terminal));
+        let tx = trect.x + 40;
+        let ty = trect.y + TITLE_BAR_H + 20;
+        mouse_ring_push(MousePacket {
+            dx: tx - mouse.x,
+            dy: -(ty - mouse.y),
+            left: false,
+            right: false,
+            middle: false,
+        });
+        mouse_ring_push(MousePacket {
+            dx: 0,
+            dy: 0,
+            left: true,
+            right: false,
+            middle: false,
+        });
+        mouse_ring_push(MousePacket {
+            dx: 0,
+            dy: 0,
+            left: false,
+            right: false,
+            middle: false,
+        });
+        let mut pl = false;
+        while let Some(pkt) = mouse_ring_pop() {
+            mouse.update(&pkt, sw, sh);
+            if pkt.left && !pl {
+                desk.pointer_down(mouse.x, mouse.y);
+            } else if !pkt.left && pl {
+                desk.pointer_up(mouse.x, mouse.y, sw, sh);
+            } else if desk.dragging().is_some() {
+                let _ = desk.pointer_move(mouse.x, mouse.y);
+            }
+            pl = pkt.left;
+        }
+        desk.render(&mut fb, &theme);
+        flush_framebuffer(&info, &fb);
+        let mut frames = 1usize;
+        let mut keys = 0usize;
+        let mut mouse_ev = 0usize;
+        let mut powered = false;
+        let _ = writeln!(
+            serial,
+            "M28: interactive session ready (type poweroff in the Terminal to shut down)"
+        );
+        while !powered {
+            let mut any = false;
+            while let Some(pkt) = mouse_ring_pop() {
+                mouse_ev += 1;
+                mouse.update(&pkt, sw, sh);
+                if pkt.left && !pl {
+                    desk.pointer_down(mouse.x, mouse.y);
+                } else if !pkt.left && pl {
+                    desk.pointer_up(mouse.x, mouse.y, sw, sh);
+                } else if desk.dragging().is_some() {
+                    let _ = desk.pointer_move(mouse.x, mouse.y);
+                }
+                pl = pkt.left;
+                any = true;
+            }
+            while let Some(ev) = key_ring_pop() {
+                keys += 1;
+                if desk.key_event(ev) == DesktopAction::PoweroffRequest {
+                    powered = true;
+                }
+                any = true;
+            }
+            if any {
+                desk.render(&mut fb, &theme);
+                flush_framebuffer(&info, &fb);
+                frames += 1;
+            } else {
+                unsafe {
+                    asm!("hlt", options(nomem, nostack, preserves_flags));
+                }
+            }
+        }
+        POWEROFF_SIGNAL.store(1, Ordering::Relaxed);
+        let ok = powered && keys >= 9;
+        let _ = writeln!(
+            serial,
+            "M28: live session keys={} mouse={} frames={} poweroff={} ok={}",
+            keys, mouse_ev, frames, powered, ok
+        );
+        ok
+    };
+
     let verified = verified13
         && help_ok
         && ver_ok
@@ -8413,6 +8548,7 @@ fn desktop_phase(
         vfs_dirs_ok,
         settings_ok,
         profiles_ok,
+        interactive_ok,
     )
 }
 

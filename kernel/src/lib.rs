@@ -12,20 +12,20 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.1.0 Stable): the canonical version
+/// SuperOS version (1.2.0 Dev): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
 /// the release script parses for artifact naming.
-pub const SUPEROS_VERSION_MAJOR: u32 = 0;
-pub const SUPEROS_VERSION_MINOR: u32 = 1;
+pub const SUPEROS_VERSION_MAJOR: u32 = 1;
+pub const SUPEROS_VERSION_MINOR: u32 = 2;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.1.0";
-/// Release codename (Stable for the 1.x releases).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_VERSION_STR: &str = "1.2.0";
+/// Release codename (Dev for development builds, Stable for releases).
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.1.0 (M27 Stable Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.2.0 (M28 Dev)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -6388,6 +6388,9 @@ pub enum DesktopAction {
     /// pending name is configured and write /SUPEROS.CFG
     /// back (M25).
     SwitchUserRequest,
+    /// The Terminal `poweroff` command was entered; the host
+    /// shell should shut the machine down (ACPI S5) (M28).
+    PoweroffRequest,
     /// A Files listing entry was activated (index into the
     /// current listing; entry 0 may be the ".." pseudo-entry).
     FilesActivate(usize),
@@ -7058,6 +7061,7 @@ pub struct Desktop {
     profiles: [[u8; 16]; 4],
     profile_count: usize,
     switch_requested: bool,
+    poweroff_requested: bool,
 }
 
 impl Default for Desktop {
@@ -7116,6 +7120,7 @@ impl Desktop {
             profiles: [[0; 16]; 4],
             profile_count: 0,
             switch_requested: false,
+            poweroff_requested: false,
         }
     }
 
@@ -7371,7 +7376,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.1.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.2.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -7553,6 +7558,10 @@ impl Desktop {
                         self.switch_requested = false;
                         return DesktopAction::SwitchUserRequest;
                     }
+                    if self.poweroff_requested {
+                        self.poweroff_requested = false;
+                        return DesktopAction::PoweroffRequest;
+                    }
                 }
                 DesktopAction::None
             }
@@ -7621,6 +7630,7 @@ impl Desktop {
             self.term_push_line("note <text> / del - NOTE.TXT file ops");
             self.term_push_line("mkdir <dir> / mv <src> <dst> / rmdir <dir>");
             self.term_push_line("switch <user> - switch user profile");
+            self.term_push_line("poweroff - shut down (ACPI S5)");
         } else if cmd == b"echo" {
             let arg_text = core::str::from_utf8(&arg[..arg_len]).unwrap_or("");
             self.term_push_line(arg_text);
@@ -7684,6 +7694,9 @@ impl Desktop {
                 self.rmdir_requested = true;
                 self.term_push_line("rmdir: removing directory...");
             }
+        } else if cmd == b"poweroff" {
+            self.poweroff_requested = true;
+            self.term_push_line("poweroff: shutting down...");
         } else if cmd == b"switch" {
             // First token of the argument is the profile name.
             let end = arg[..arg_len]
@@ -10819,7 +10832,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.1.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.2.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -10836,7 +10849,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.1.0 (M27 Stable Release)"));
+        assert!(term_has(&desk, "SuperOS 1.2.0 (M28 Dev)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -10862,7 +10875,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.1.0"));
+        assert!(term_has(&desk, "SuperOS 1.2.0"));
     }
 
     #[test]
@@ -10879,7 +10892,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.1.0"));
+        assert!(term_has(&desk, "SuperOS 1.2.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -10908,7 +10921,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.1.0"));
+        assert!(term_has(&desk, "SuperOS 1.2.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -10984,7 +10997,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.1.0");
+        assert_eq!(about_line(0), "SuperOS 1.2.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -11660,7 +11673,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.1.0"));
+        assert!(term_has(&desk, "SuperOS 1.2.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -12152,5 +12165,21 @@ mod tests {
         let mut bad = frame;
         bad[0] ^= 0xFF;
         assert!(!m26_response_valid(&bad, 9, data.len() as u32, sum));
+    }
+
+    #[test]
+    fn terminal_poweroff_action() {
+        let mut desk = Desktop::new();
+        let _t = desk
+            .open_app(AppKind::Terminal, Rect::new(200, 120, 420, 260))
+            .unwrap();
+        for &b in b"poweroff" {
+            desk.key_event(key_ev(b));
+        }
+        assert_eq!(
+            desk.key_event(key_ev(b'\n')),
+            DesktopAction::PoweroffRequest
+        );
+        assert!(term_has(&desk, "poweroff: shutting down"));
     }
 }

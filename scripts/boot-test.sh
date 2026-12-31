@@ -66,12 +66,17 @@ run_qemu() {
   local vars_copy
   vars_copy="$(mktemp)"
   cp "$OVMF_VARS" "$vars_copy"
+  local mon_dir mon_sock
+  mon_dir="$(mktemp -d /tmp/superos-mon.XXXXXX)"
+  mon_sock="$mon_dir/mon"
   echo "booting $img (code=$OVMF_CODE vars=$OVMF_VARS) log=$log qemu_log=$qlog $*"
-  # 120 s (was 30 s through M19): M20 boots run the
-  # installer phase three times (early install, Terminal
-  # `install`, Install app) plus ATA note writes; under
-  # TCG on shared CI runners the guest needs the headroom.
-  timeout --signal=KILL 120 qemu-system-x86_64 \
+  # 180 s (was 30 s through M19, 120 s through M27): TCG boot
+  # plus the M28 interactive shutdown handshake needs the
+  # headroom on shared CI runners. QEMU runs in the background
+  # so the sender subshell can type `poweroff` into the guest
+  # Terminal through the monitor socket once the desktop
+  # session reports ready (scripts/sendkeys.py).
+  timeout --signal=KILL 180 qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$vars_copy" \
     -drive file="$img",format=raw,if=ide,index=0 \
@@ -86,9 +91,27 @@ run_qemu() {
     -netdev user,id=net0 \
     -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -audio none \
-    -device AC97
+    -device AC97 \
+    -monitor "unix:$mon_sock,server,nowait" &
+  local qpid=$!
+  local sendkeys
+  sendkeys="$(cd "$(dirname "$0")" && pwd)/sendkeys.py"
+  (
+    for _ in $(seq 1 75); do
+      grep -q "M28: session poweroff received" "$log" 2>/dev/null && break
+      if grep -q "M28: interactive session ready" "$log" 2>/dev/null; then
+        python3 "$sendkeys" "$mon_sock" p o w e r o f f ret >/dev/null 2>&1 || true
+      fi
+      sleep 2
+    done
+  ) &
+  local spid=$!
+  wait "$qpid"
   QEMU_RC=$?
+  kill "$spid" 2>/dev/null || true
+  wait "$spid" 2>/dev/null || true
   rm -f "$vars_copy"
+  rm -rf "$mon_dir"
   echo "qemu exited with code $QEMU_RC (0 = ACPI S5 power-off, 33 = isa-debug-exit 0x10, 124 = timeout)"
 }
 
@@ -128,6 +151,8 @@ gate_log() {
   grep -q "M25: profiles verified ok=true" "$log" || gate_fail "M25 profiles verification missing"
   grep -q "M26: ring-3 file syscall verified ok=true" "$log" || gate_fail "M26 ring-3 file syscall verification missing"
   grep -q "M27: stable verified ok=true" "$log" || gate_fail "M27 stable verification missing"
+  grep -q "M28: live session" "$log" || gate_fail "M28 live session verification missing"
+  grep -q "M28: live session.*ok=true" "$log" || gate_fail "M28 live session did not confirm poweroff"
   [ "$QEMU_RC" -eq 0 ] || gate_fail "ACPI S5 did not power off QEMU (rc=$QEMU_RC, expected 0)"
   if [ "$require_m17" = "1" ]; then
     grep -q "M17: installer ok=true" "$log" || gate_fail "M17 installer verification missing"
@@ -152,10 +177,10 @@ if [ -n "$TARGET" ]; then
   echo "=== M17 run B: boot the installed disk ==="
   run_qemu "$TARGET" "${LOG}.installed"
   gate_log "${LOG}.installed" "installed-boot" 0
-  echo "BOOT TEST PASS: M08..M27 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  echo "BOOT TEST PASS: M08..M28 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
 run_qemu "$IMG" "$LOG"
 gate_log "$LOG" "boot" 0
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M27 verifications found in serial log (ACPI S5 power-off)"
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M28 verifications found in serial log (ACPI S5 power-off)"
