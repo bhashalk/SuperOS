@@ -10,6 +10,17 @@ the QEMU monitor (`scripts/sendkeys.py`) — the same code
 path a user's keystrokes take. Version identity flips to
 **1.2.0 / Dev** for this cycle.
 
+**M29 — Ring-3 file write.** `SYS_WRITE_FILE` (nr 7) lets
+ring-3 processes create-or-overwrite ESP files: the payload
+is copied into the kernel, the volume is mounted fresh per
+call, and the write goes through the same FAT32 create path
+as the shell's `note` command. A new write-verify app
+(task 10) writes a 36-byte probe to `/M29OUT.TXT`; the
+kernel recomputes its checksum from the IPC report, reads
+the file back byte-exact, and deletes it again so the ESP
+keeps its shipped shape. The boot report grows to 22
+subsystems.
+
 # SuperOS 1.1.0 — Release Notes
 
 **M27 — SuperOS 1.1.0 Stable.** The post-1.0 feature

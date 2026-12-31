@@ -138,4 +138,4 @@ the Terminal `ip` command shows which source was used.
   names only (no per-user home directory or isolation).
 - Audio is PC speaker + AC'97 only; networking is
   kernel-side (no user socket API). Ring-3 apps may read
-  ESP files (SYS_READ_FILE) but not write them.
+  and write ESP files (SYS_READ_FILE / SYS_WRITE_FILE).
