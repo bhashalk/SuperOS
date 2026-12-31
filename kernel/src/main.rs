@@ -42,33 +42,34 @@ use superos_kernel::{
     acpi_checksum_ok, acpi_root_entry_address, acpi_root_entry_count, aml_name_present,
     brand_string, builtin_font, composite, count_pci_functions, decode_mouse_packet, draw_cursor,
     encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo,
-    encode_ipv4, encode_udp, fault_was_user_access, fault_was_write, find_esp_partition,
-    find_pci_device, find_s5_sleep_types, find_usable_region, format_hms, gpt_layout,
-    gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry, huge_2mib_entry,
-    ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid, m29_checksum,
-    m29_response_valid, m30_checksum, m30_response_valid, m32_checksum, m32_response_valid,
-    m34_checksum, m34_response_valid, make_idt_entry, memory_map_summary, pack_m18_request,
-    pack_pixel, page_entry, page_fault_action, page_table_pointer, parse_address_sizes, parse_arp,
-    parse_ata_identify, parse_dhcp, parse_ethernet, parse_extended_leaf, parse_fadt,
-    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
-    parse_psf2, parse_rsdp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
-    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
-    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
-    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
-    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
-    DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
-    IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
-    PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
-    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
-    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
-    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
-    M18_APP_OP_XOR, M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN,
-    M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT,
-    M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT,
-    MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
-    SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TITLE_BAR_H, USER_CODE_SELECTOR,
+    encode_ipv4, encode_tcp, encode_udp, fault_was_user_access, fault_was_write,
+    find_esp_partition, find_pci_device, find_s5_sleep_types, find_usable_region, format_hms,
+    gpt_layout, gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry,
+    huge_2mib_entry, ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid,
+    m29_checksum, m29_response_valid, m30_checksum, m30_response_valid, m32_checksum,
+    m32_response_valid, m34_checksum, m34_response_valid, make_idt_entry, memory_map_summary,
+    pack_m18_request, pack_pixel, page_entry, page_fault_action, page_table_pointer,
+    parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp, parse_ethernet,
+    parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx,
+    parse_logical_processors, parse_psf2, parse_rsdp, parse_tcp, parse_udp, pci_bar_mmio_base,
+    pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample,
+    speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response, user_pt_index,
+    user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify, BitmapFont,
+    BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo,
+    DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry,
+    Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr,
+    MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig,
+    SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount, WindowManager,
+    AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER,
+    CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY,
+    IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR,
+    KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR, M18_RESPONSE_LEN,
+    M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT,
+    M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT,
+    M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE,
+    PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME, SUPEROS_VERSION_LINE,
+    SUPEROS_VERSION_STR, TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H, USER_CODE_SELECTOR,
     USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR, USER_VADDR_LIMIT,
 };
 
@@ -6209,6 +6210,33 @@ impl NetStack {
                                 .is_ok()
                             {
                                 return FrameOutcome::TcpHandled;
+                            }
+                        }
+                        // No endpoint owns this port: answer a
+                        // bare SYN with RST+ACK. That is correct
+                        // TCP, and it makes the SLIRP hostfwd in
+                        // the M34 proof fail stale connects fast
+                        // instead of retransmitting a SYN that
+                        // could later capture the guest listener.
+                        if hdr.dst == self.ip {
+                            if let Ok((info, _)) = parse_tcp(ip_payload, hdr.src, hdr.dst) {
+                                if info.flags & TCP_SYN != 0 && info.flags & TCP_ACK == 0 {
+                                    let mut rst = [0u8; 40];
+                                    if let Ok(n) = encode_tcp(
+                                        &mut rst,
+                                        self.ip,
+                                        hdr.src,
+                                        info.dst_port,
+                                        info.src_port,
+                                        0,
+                                        info.seq.wrapping_add(1),
+                                        TCP_RST | TCP_ACK,
+                                        0,
+                                        &[],
+                                    ) {
+                                        let _ = self.send_tcp_segment(&rst[..n], hdr.src);
+                                    }
+                                }
                             }
                         }
                         FrameOutcome::Ignored

@@ -35,7 +35,7 @@ def main() -> int:
             time.sleep(0.3)
             continue
         try:
-            sock.settimeout(15)
+            sock.settimeout(45)
             sock.sendall(PAYLOAD)
             got = b""
             while len(got) < len(PAYLOAD):
