@@ -193,6 +193,7 @@ gate_log() {
   grep -q "M51: ring-3 mkdir app.*ok=true" "$log" || gate_fail "M51 ring-3 mkdir verification missing"
   grep -q "M53: ring-3 file delete app.*ok=true" "$log" || gate_fail "M53 ring-3 file delete verification missing"
   grep -q "M54: ring-3 detailed list app.*ok=true" "$log" || gate_fail "M54 ring-3 detailed list verification missing"
+  grep -q "M55: ring-3 cwd app.*ok=true" "$log" || gate_fail "M55 ring-3 cwd verification missing"
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   grep -q "M36: stable verified ok=true" "$log" || gate_fail "M36 stable verification missing"
@@ -230,7 +231,7 @@ if [ -n "$TARGET" ]; then
   [ "${M38_RESPONSES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m38-host]: expected 2 verified responses, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
   M43_ECHOES=$(grep -c "M43HOST: udp echo verified" "$M43HOST_LOG" 2>/dev/null || true)
   [ "${M43_ECHOES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m43-host]: expected 2 verified echoes, got ${M43_ECHOES:-0}" >&2; cat "$M43HOST_LOG" >&2; exit 1; }
-  echo "BOOT TEST PASS: M08..M54 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  echo "BOOT TEST PASS: M08..M55 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
@@ -242,4 +243,4 @@ M38_RESPONSES=$(grep -c "M38HOST: http verified" "$M38HOST_LOG" 2>/dev/null || t
 [ "${M38_RESPONSES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m38-host]: expected 1 verified response, got ${M38_RESPONSES:-0}" >&2; cat "$M38HOST_LOG" >&2; exit 1; }
 M43_ECHOES=$(grep -c "M43HOST: udp echo verified" "$M43HOST_LOG" 2>/dev/null || true)
 [ "${M43_ECHOES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m43-host]: expected 1 verified echo, got ${M43_ECHOES:-0}" >&2; cat "$M43HOST_LOG" >&2; exit 1; }
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M54 verifications found in serial log (ACPI S5 power-off)"
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M55 verifications found in serial log (ACPI S5 power-off)"

@@ -2986,12 +2986,14 @@ pub struct SystemReport {
     pub file_delete: bool,
     /// Ring-3 detailed directory listing proven (M54).
     pub dir_list_detailed: bool,
+    /// Ring-3 per-task working directory proven (M55).
+    pub user_cwd: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        40
+        41
     }
 
     /// Number of subsystems currently reporting OK.
@@ -3037,6 +3039,7 @@ impl SystemReport {
             self.vfs_mkdir,
             self.file_delete,
             self.dir_list_detailed,
+            self.user_cwd,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -3051,7 +3054,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 40] = [
+        const NAMES: [&str; 41] = [
             "storage",
             "isolation",
             "networking",
@@ -3092,6 +3095,7 @@ impl SystemReport {
             "vfs_mkdir",
             "file_delete",
             "dir_list_detailed",
+            "user_cwd",
         ];
         let flags = [
             self.storage,
@@ -3134,6 +3138,7 @@ impl SystemReport {
             self.vfs_mkdir,
             self.file_delete,
             self.dir_list_detailed,
+            self.user_cwd,
         ];
         NAMES
             .iter()
@@ -3718,6 +3723,107 @@ pub fn m54_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> 
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M54_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Frame magic for the M55 ring-3 cwd report frame
+/// ("M55P"): layout {magic, ops, checksum, pid}.
+pub const M55_FRAME_MAGIC: u32 = 0x4D35_3550;
+
+/// Byte length of the M55 report frame.
+pub const M55_FRAME_LEN: usize = 16;
+
+/// Directory path the M55 proof creates and chdirs into.
+pub const M55_DIR_PATH: &str = "/M55DIR";
+
+/// File written through a relative path inside the M55
+/// directory during the proof.
+pub const M55_PROBE_PATH: &str = "/M55DIR/PROBE.TXT";
+
+/// Exact content written/read through relative paths
+/// during the M55 proof.
+pub const M55_PROBE_TEXT: &[u8] = b"SuperOS M55 cwd probe\n";
+
+/// Wrapping byte-sum checksum shared by the M55 app and
+/// the kernel-side verification (M55).
+pub fn m55_checksum(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
+
+/// Validate an M55 report frame against the expected pid,
+/// operation count, and checksum (M55).
+pub fn m55_response_valid(frame: &[u8], pid: u32, count: u32, checksum: u32) -> bool {
+    if frame.len() < M55_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    rd(0) == M55_FRAME_MAGIC && rd(4) == count && rd(8) == checksum && rd(12) == pid
+}
+
+/// Push one lexical component during cwd resolution
+/// (M55): "." and empty components are skipped, ".."
+/// pops (clamped at the root), anything else is appended
+/// as "/comp". `stack` holds (slash_pos, comp_len) per
+/// depth; `len` is the current byte length in `out`.
+fn cwd_push(
+    out: &mut [u8],
+    len: &mut usize,
+    stack: &mut [(u16, u16); 16],
+    depth: &mut usize,
+    comp: &str,
+) -> Option<()> {
+    if comp.is_empty() || comp == "." {
+        return Some(());
+    }
+    if comp == ".." {
+        if *depth > 0 {
+            *depth -= 1;
+            *len = stack[*depth].0 as usize;
+        }
+        return Some(());
+    }
+    if *depth >= stack.len() || comp.len() > u16::MAX as usize {
+        return None;
+    }
+    let slash = *len;
+    if slash + 1 + comp.len() > out.len() {
+        return None;
+    }
+    out[slash] = b'/';
+    out[slash + 1..slash + 1 + comp.len()].copy_from_slice(comp.as_bytes());
+    stack[*depth] = (slash as u16, comp.len() as u16);
+    *depth += 1;
+    *len = slash + 1 + comp.len();
+    Some(())
+}
+
+/// Resolve `path` against `cwd` lexically into `out`
+/// (absolute, normalized form, no NUL): absolute paths
+/// stand alone, relative paths join `cwd`; "." is
+/// skipped and ".." pops one component (clamped at "/").
+/// Returns the byte length, or None on overflow or
+/// excessive depth (M55).
+pub fn resolve_cwd_path(cwd: &str, path: &str, out: &mut [u8]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut stack = [(0u16, 0u16); 16];
+    let mut depth = 0usize;
+    if !path.starts_with('/') {
+        for comp in cwd.split('/') {
+            cwd_push(out, &mut len, &mut stack, &mut depth, comp)?;
+        }
+    }
+    for comp in path.split('/') {
+        cwd_push(out, &mut len, &mut stack, &mut depth, comp)?;
+    }
+    if len == 0 {
+        if out.is_empty() {
+            return None;
+        }
+        out[0] = b'/';
+        return Some(1);
+    }
+    Some(len)
 }
 /// ("M38P"), same layout as the earlier app frames.
 /// Frame magic for the M38 ring-3 HTTP report frame
@@ -12978,21 +13084,22 @@ mod tests {
             vfs_mkdir: true,
             file_delete: true,
             dir_list_detailed: true,
+            user_cwd: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 40);
-        assert_eq!(report.ok_count(), 40);
+        assert_eq!(report.total(), 41);
+        assert_eq!(report.ok_count(), 41);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 38);
+        assert_eq!(broken.ok_count(), 39);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -14267,6 +14374,42 @@ mod tests {
         assert!(m54_response_valid(&frame, pid, 2, 2531));
         assert!(!m54_response_valid(&frame, pid + 1, 2, 2531));
         assert!(!m54_response_valid(&frame[..12], pid, 2, 2531));
+    }
+
+    #[test]
+    fn m55_frame_checksum_and_resolve() {
+        assert_eq!(M55_PROBE_TEXT.len(), 22);
+        assert_eq!(m55_checksum(M55_PROBE_TEXT), 1832);
+        assert_eq!(m55_checksum(b""), 0);
+        let pid: u32 = 26;
+        let mut frame = [0u8; M55_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M55_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&3u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&1832u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&pid.to_le_bytes());
+        assert!(m55_response_valid(&frame, pid, 3, 1832));
+        assert!(!m55_response_valid(&frame, pid + 1, 3, 1832));
+        assert!(!m55_response_valid(&frame[..12], pid, 3, 1832));
+        // Lexical cwd resolution.
+        let mut out = [0u8; 96];
+        let n = resolve_cwd_path("/", "A.TXT", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/A.TXT");
+        let n = resolve_cwd_path("/M55DIR", "PROBE.TXT", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/M55DIR/PROBE.TXT");
+        let n = resolve_cwd_path("/M55DIR", "..", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/");
+        let n = resolve_cwd_path("/A/B", "../C", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/A/C");
+        let n = resolve_cwd_path("/A", "/X/Y", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/X/Y");
+        let n = resolve_cwd_path("/", "/", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/");
+        let n = resolve_cwd_path("/A/B", "./C/.", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/A/B/C");
+        let n = resolve_cwd_path("/", "../../Z", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/Z");
+        let mut tiny = [0u8; 4];
+        assert!(resolve_cwd_path("/", "ABCDE", &mut tiny).is_none());
     }
 
     #[test]
