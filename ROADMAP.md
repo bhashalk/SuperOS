@@ -58,6 +58,7 @@ recorded in `docs/milestones/`).
 | M48       | SuperOS 1.7.0 Release             | ✅ Complete (CI run 52933524925) — **1.7.0 released** |
 | M49       | Ring-3 File Stat Syscall          | ✅ Complete (CI run 52936551602) — SuperOS 1.8.0 Dev |
 | M50       | Ring-3 File Rename Syscall        | ✅ Complete (CI run 52937762447) |
+| M51       | Ring-3 Mkdir/Rmdir Syscalls       | ✅ Complete (CI run 52941590036) |
 
 ## Notes
 
