@@ -4775,7 +4775,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
         }
         SYS_UDP_SERVER_ECHO => {
             // a1 = listen port, a2 = buffer, a3 = capacity
-            // (<= 512). Waits (bounded 600-tick per call;
+            // (<= 512). Waits (bounded 300-tick per call;
             // apps retry) for one UDP datagram addressed to
             // the listen port, echoes the payload back to
             // the sender, writes the received payload over
@@ -4792,7 +4792,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 let data = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_DATA) };
                 let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_PACKET) };
                 let frame = unsafe { &mut *core::ptr::addr_of_mut!(UDP_RX_FRAME) };
-                let deadline = tick_deadline(600);
+                let deadline = tick_deadline(300);
                 while !ticks_past(deadline) {
                     let Some(n) = stack.nic.rx_poll_into(&mut *frame) else {
                         core::hint::spin_loop();

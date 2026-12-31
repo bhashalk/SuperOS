@@ -37,7 +37,10 @@ cp "$OVMF_VARS" "$vars_copy"
 
 mon_dir="$(mktemp -d /tmp/superos-mon.XXXXXX)"
 mon_sock="$mon_dir/mon"
-timeout --signal=KILL 180 qemu-system-x86_64 \
+# 210 s (was 180 s through M42): the bounded give-up chain
+# across the M34/M38/M41/M43 server apps needs the headroom
+# on shared CI runners.
+timeout --signal=KILL 210 qemu-system-x86_64 \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file="$vars_copy" \
   -drive file="$IMG",format=raw,if=ide,index=0 \
