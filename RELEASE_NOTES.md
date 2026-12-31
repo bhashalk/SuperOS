@@ -1,3 +1,21 @@
+# SuperOS 1.6.0 — Release Notes
+
+**M44 — SuperOS 1.6.0 Stable.** The ring-3 networking
+release, built on the 1.5.0 base:
+
+- **M41** adds `SYS_HTTP_GET`: ring-3 apps fetch real
+  HTTP/1.0 responses from host servers through the retained
+  stack, proven byte-for-byte against a host HTTP server.
+- **M42** adds the Desktop System Monitor app: network
+  identity, live TX/RX frame counters, and uptime refreshed
+  from the retained stack in the interactive session.
+- **M43** adds `SYS_UDP_SERVER_ECHO`: ring-3 apps receive
+  UDP datagrams on a listen port and echo them back to the
+  sender, proven against a real host client over SLIRP
+  hostfwd.
+
+`artifacts/super-os-1.6.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.5.0 — Release Notes
 
 **M40 — SuperOS 1.5.0 Stable.** The ring-3 services and live
