@@ -1,3 +1,19 @@
+# SuperOS 1.4.0 — Release Notes
+
+**M36 — SuperOS 1.4.0 Stable.** The ring-3 TCP server release,
+built on the 1.3.0 base:
+
+- **M34** adds `SYS_TCP_SERVER_ECHO`: `TcpClient` gains a
+  passive-open listener, and ring-3 apps can accept TCP
+  connections on a listen port, echo payloads back, and
+  close gracefully — proven against a real host client over
+  QEMU SLIRP hostfwd in both boots. A correct RST for SYNs
+  to unbound ports keeps forwarded connects honest.
+- **M35** adds `SYS_ICMP_PING`: ring-3 apps measure ICMP
+  round-trip time to any peer through the retained stack.
+
+`artifacts/super-os-1.4.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.3.0 — Release Notes
 
 **M33 — SuperOS 1.3.0 Stable.** The ring-3 networking release,
