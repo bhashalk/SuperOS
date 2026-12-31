@@ -3280,10 +3280,10 @@ static TASKS: [Task; MAX_TASKS] = [const {
 }; MAX_TASKS];
 
 #[repr(align(16))]
-struct TaskStack([u8; 8 * 1024]);
+struct TaskStack([u8; 16 * 1024]);
 
 /// One stack per task (the bootstrap task keeps the boot stack).
-static TASK_STACKS: [TaskStack; MAX_TASKS] = [const { TaskStack([0; 8 * 1024]) }; MAX_TASKS];
+static TASK_STACKS: [TaskStack; MAX_TASKS] = [const { TaskStack([0; 16 * 1024]) }; MAX_TASKS];
 
 /// Task currently running on the BSP.
 static CURRENT_TASK: AtomicU32 = AtomicU32::new(0);
@@ -3293,7 +3293,7 @@ static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
 fn task_stack_top(id: usize) -> u64 {
     let capped = id.min(MAX_TASKS - 1);
     let base = core::ptr::addr_of!(TASK_STACKS[capped].0) as u64;
-    (base + 8 * 1024) & !0xF
+    (base + 16 * 1024) & !0xF
 }
 
 /// Fabricate a first-time stack for `swtch` to land on: six zeroed
@@ -4037,16 +4037,20 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                 return u64::MAX;
             }
             let len = a3 as usize;
-            let mut data = [0u8; 512];
-            for (i, slot) in data.iter_mut().take(len).enumerate() {
-                // SAFETY: the buffer range was validated above.
-                *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
-            }
             let sport: u16 = 39_130;
             let outcome = with_net_stack(|stack| {
-                let mut udp = [0u8; 520];
+                // SAFETY: NET_STACK_LOCK held by with_net_stack
+                // serializes the static buffers; every access
+                // to them (copy-in, encode, receive, copy-out)
+                // happens inside this closure.
+                let data = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_DATA) };
+                let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_PACKET) };
+                for (i, slot) in data.iter_mut().take(len).enumerate() {
+                    // SAFETY: the buffer range was validated above.
+                    *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
+                }
                 let ulen =
-                    match encode_udp(stack.ip, dst_ip, sport, dst_port, &data[..len], &mut udp) {
+                    match encode_udp(stack.ip, dst_ip, sport, dst_port, &data[..len], &mut *udp) {
                         Ok(n) => n,
                         Err(_) => return None,
                     };
@@ -4081,7 +4085,16 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                         Some(udp_payload.len())
                     })();
                     match matched {
-                        Some(rlen) => return Some(rlen),
+                        Some(rlen) => {
+                            let take = core::cmp::min(rlen, len);
+                            for (i, &b) in data.iter().take(take).enumerate() {
+                                // SAFETY: the range was validated above.
+                                unsafe {
+                                    core::ptr::write_volatile((a2 as *mut u8).add(i), b);
+                                }
+                            }
+                            return Some(rlen);
+                        }
                         None => {
                             let _ = stack.handle_frame(&frame[..n], None);
                         }
@@ -4090,16 +4103,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                 None
             });
             match outcome {
-                Some(Some(rlen)) => {
-                    let take = core::cmp::min(rlen, len);
-                    for (i, &b) in data.iter().take(take).enumerate() {
-                        // SAFETY: the buffer range was validated above.
-                        unsafe {
-                            core::ptr::write_volatile((a2 as *mut u8).add(i), b);
-                        }
-                    }
-                    rlen as u64
-                }
+                Some(Some(rlen)) => rlen as u64,
                 _ => u64::MAX,
             }
         }
@@ -5533,6 +5537,11 @@ static NET_STACK_LOCK: AtomicBool = AtomicBool::new(false);
 /// above serializes callers; keeps the 8 KiB task stacks
 /// free of a 2 KiB frame buffer).
 static mut UDP_RX_FRAME: [u8; FRAME_MAX] = [0; FRAME_MAX];
+/// Payload + encode buffers for SYS_UDP_ROUNDTRIP (same lock;
+/// keeps the dispatch frame off the task stacks — the M30
+/// degraded boot overflowed 8 KiB stacks on the ARP path).
+static mut UDP_TX_DATA: [u8; 512] = [0; 512];
+static mut UDP_TX_PACKET: [u8; 520] = [0; 520];
 
 /// Run `f` with exclusive access to the retained stack;
 /// `None` when networking never configured one.
