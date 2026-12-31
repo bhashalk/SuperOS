@@ -48,6 +48,7 @@ recorded in `docs/milestones/`).
 | M38       | Ring-3 TCP HTTP Server Syscall    | ✅ Complete (CI run 52916195686) — SuperOS 1.5.0 Dev |
 | M39       | Desktop Network Indicator         | ✅ Complete (CI run 52917860961) — SuperOS 1.5.0 Dev |
 | M40       | SuperOS 1.5.0 Release             | ✅ Complete (CI run 52919044134) — **1.5.0 released** |
+| M41       | Ring-3 HTTP Client Syscall        | ✅ Complete (CI run 52923693313) — SuperOS 1.6.0 Dev |
 
 ## Notes
 
