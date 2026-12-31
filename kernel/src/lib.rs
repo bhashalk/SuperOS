@@ -7996,7 +7996,7 @@ impl TaskStat {
 }
 
 /// Maximum task statistics one monitor snapshot carries.
-pub const TASK_STAT_MAX: usize = 24;
+pub const TASK_STAT_MAX: usize = 32;
 
 /// Live system-monitor snapshot (M42): network identity,
 /// indicator state, frame counters, and uptime. The shell
