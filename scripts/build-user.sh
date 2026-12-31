@@ -28,3 +28,4 @@ build_one user/m30_app.s user/m30_app.bin
 build_one user/m32_app.s user/m32_app.bin
 build_one user/m34_app.s user/m34_app.bin
 build_one user/m35_app.s user/m35_app.bin
+build_one user/m37_app.s user/m37_app.bin

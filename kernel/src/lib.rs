@@ -12,20 +12,20 @@
 /// Boot tests grep the captured serial log for this exact line.
 pub const BOOT_OK_MARKER: &str = "SUPEROS_BOOT_OK";
 
-/// SuperOS version (1.4.0 Stable): the canonical version
+/// SuperOS version (1.5.0 Dev): the canonical version
 /// identity. The boot banner, terminal `ver` command, About
 /// page, and release packaging derive from these constants.
 /// Keep in sync with `kernel/Cargo.toml` (`version`), which
 /// the release script parses for artifact naming.
 pub const SUPEROS_VERSION_MAJOR: u32 = 1;
-pub const SUPEROS_VERSION_MINOR: u32 = 4;
+pub const SUPEROS_VERSION_MINOR: u32 = 5;
 pub const SUPEROS_VERSION_PATCH: u32 = 0;
 /// `major.minor.patch` version string.
-pub const SUPEROS_VERSION_STR: &str = "1.4.0";
+pub const SUPEROS_VERSION_STR: &str = "1.5.0";
 /// Release codename (Dev for development builds, Stable for releases).
-pub const SUPEROS_CODENAME: &str = "Stable";
+pub const SUPEROS_CODENAME: &str = "Dev";
 /// Full version line shown by the boot banner and `ver`.
-pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.4.0 (M36 Stable Release)";
+pub const SUPEROS_VERSION_LINE: &str = "SuperOS 1.5.0 (M37 Dev)";
 
 /// GOP pixel format: blue/green/red/reserved byte order (value 0).
 pub const PIXEL_FORMAT_BGR: u32 = 0;
@@ -2933,12 +2933,14 @@ pub struct SystemReport {
     pub tcp_server: bool,
     /// Ring-3 ICMP ping syscall proven (M35).
     pub net_ping: bool,
+    /// Ring-3 DNS resolution proven (M37).
+    pub dns_resolve: bool,
 }
 
 impl SystemReport {
     /// Number of reporting subsystems.
     pub const fn total(&self) -> u32 {
-        26
+        27
     }
 
     /// Number of subsystems currently reporting OK.
@@ -2970,6 +2972,7 @@ impl SystemReport {
             self.net_tcp,
             self.tcp_server,
             self.net_ping,
+            self.dns_resolve,
         ]
         .iter()
         .filter(|&&ok| ok)
@@ -2984,7 +2987,7 @@ impl SystemReport {
     /// Name of the first failing subsystem (report order), for
     /// actionable boot-log diagnostics.
     pub fn first_failed(&self) -> Option<&'static str> {
-        const NAMES: [&str; 26] = [
+        const NAMES: [&str; 27] = [
             "storage",
             "isolation",
             "networking",
@@ -3011,6 +3014,7 @@ impl SystemReport {
             "net_tcp",
             "tcp_server",
             "net_ping",
+            "dns_resolve",
         ];
         let flags = [
             self.storage,
@@ -3039,6 +3043,7 @@ impl SystemReport {
             self.net_tcp,
             self.tcp_server,
             self.net_ping,
+            self.dns_resolve,
         ];
         NAMES
             .iter()
@@ -3301,6 +3306,31 @@ pub fn m35_response_valid(frame: &[u8], pid: u32) -> bool {
     }
     let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
     rd(0) == M35_FRAME_MAGIC && rd(4) == 1 && rd(8) <= M35_MAX_RTT_TICKS && rd(12) == pid
+}
+
+/// Frame magic for the M37 ring-3 DNS report frame ("M37P"):
+/// layout {magic, packed_ip, rcode, pid}.
+pub const M37_FRAME_MAGIC: u32 = 0x4D33_3650;
+
+/// Byte length of the M37 report frame.
+pub const M37_FRAME_LEN: usize = 16;
+
+/// Validate an M37 report frame: right magic, a plausible
+/// A-record address (not unspecified, not the SLIRP DNS
+/// server itself, not loopback), zero RCODE, expected pid.
+pub fn m37_response_valid(frame: &[u8], pid: u32) -> bool {
+    if frame.len() < M37_FRAME_LEN {
+        return false;
+    }
+    let rd = |off: usize| u32::from_le_bytes(frame[off..off + 4].try_into().unwrap());
+    let ip = rd(4).to_le_bytes();
+    rd(0) == M37_FRAME_MAGIC
+        && ip != [0, 0, 0, 0]
+        && ip != [10, 0, 2, 3]
+        && ip[0] >= 1
+        && ip[0] != 127
+        && rd(8) == 0
+        && rd(12) == pid
 }
 
 // ---------------------------------------------------------------------
@@ -5049,6 +5079,122 @@ pub fn parse_tcp(
         },
         &bytes[offset..],
     ))
+}
+
+/// Encode a DNS A-record query (RD set, one question).
+/// `name` is dotted ASCII ("example.com"); labels are
+/// length-prefixed on the wire. Rejects empty labels,
+/// over-long names/labels, and bad characters.
+pub fn encode_dns_query(out: &mut [u8], id: u16, name: &[u8]) -> Result<usize, NetError> {
+    if name.is_empty() || name.len() > 253 {
+        return Err(NetError::InvalidArgument);
+    }
+    if out.len() < 12 + name.len() + 8 {
+        return Err(NetError::InvalidArgument);
+    }
+    put_u16be(out, 0, id);
+    put_u16be(out, 2, 0x0100); // RD
+    put_u16be(out, 4, 1); // QDCOUNT
+    put_u16be(out, 6, 0);
+    put_u16be(out, 8, 0);
+    put_u16be(out, 10, 0);
+    let mut pos = 12;
+    let mut label_start = 0usize;
+    let mut i = 0usize;
+    loop {
+        if i == name.len() || name[i] == b'.' {
+            let label = &name[label_start..i];
+            if label.is_empty() || label.len() > 63 {
+                return Err(NetError::InvalidArgument);
+            }
+            for &c in label {
+                if !(c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+                    return Err(NetError::InvalidArgument);
+                }
+            }
+            out[pos] = label.len() as u8;
+            out[pos + 1..pos + 1 + label.len()].copy_from_slice(label);
+            pos += 1 + label.len();
+            if i == name.len() {
+                break;
+            }
+            label_start = i + 1;
+        }
+        i += 1;
+    }
+    out[pos] = 0;
+    pos += 1;
+    put_u16be(out, pos, 1); // QTYPE A
+    put_u16be(out, pos + 2, 1); // QCLASS IN
+    Ok(pos + 4)
+}
+
+/// Skip a possibly-compressed DNS name at `pos`; returns
+/// the offset just past it (past the 2-byte pointer when
+/// compressed). Bounds-checked throughout.
+fn dns_skip_name(bytes: &[u8], mut pos: usize) -> Result<usize, NetError> {
+    loop {
+        if pos >= bytes.len() {
+            return Err(NetError::InvalidArgument);
+        }
+        let len = bytes[pos];
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            if pos + 2 > bytes.len() {
+                return Err(NetError::InvalidArgument);
+            }
+            return Ok(pos + 2);
+        }
+        if len & 0xC0 != 0 {
+            return Err(NetError::Unsupported);
+        }
+        pos += 1 + len as usize;
+    }
+}
+
+/// Parse a DNS response for query `id`; returns the first
+/// A-record address. Rejects truncated packets, wrong ids,
+/// non-responses, and nonzero RCODEs.
+pub fn parse_dns_response(bytes: &[u8], id: u16) -> Result<Ipv4Addr, NetError> {
+    if bytes.len() < 12 {
+        return Err(NetError::InvalidArgument);
+    }
+    if get_u16be(bytes, 0) != id {
+        return Err(NetError::Unsupported);
+    }
+    let flags = get_u16be(bytes, 2);
+    if flags & 0x8000 == 0 || flags & 0x000F != 0 {
+        return Err(NetError::Unsupported);
+    }
+    let qd = get_u16be(bytes, 4) as usize;
+    let an = get_u16be(bytes, 6) as usize;
+    let mut pos = 12;
+    for _ in 0..qd {
+        pos = dns_skip_name(bytes, pos)?;
+        pos = pos.checked_add(4).ok_or(NetError::InvalidArgument)?;
+        if pos > bytes.len() {
+            return Err(NetError::InvalidArgument);
+        }
+    }
+    for _ in 0..an {
+        pos = dns_skip_name(bytes, pos)?;
+        if pos + 10 > bytes.len() {
+            return Err(NetError::InvalidArgument);
+        }
+        let rtype = get_u16be(bytes, pos);
+        let rdlen = get_u16be(bytes, pos + 8) as usize;
+        pos += 10;
+        if pos + rdlen > bytes.len() {
+            return Err(NetError::InvalidArgument);
+        }
+        if rtype == 1 && rdlen == 4 {
+            return Ok(bytes[pos..pos + 4].try_into().unwrap());
+        }
+        pos += rdlen;
+    }
+    Err(NetError::Unsupported)
 }
 
 /// Encode a TCP segment (20-byte header, no options).
@@ -7613,7 +7759,7 @@ impl Desktop {
 
         let mut line = [0u8; CONTENT_LINE_MAX];
         let mut pos = 0usize;
-        line_put(&mut line, &mut pos, "SuperOS 1.4.0");
+        line_put(&mut line, &mut pos, "SuperOS 1.5.0");
         self.about_push(&line);
 
         line = [0; CONTENT_LINE_MAX];
@@ -11069,7 +11215,7 @@ mod tests {
         let mut desk = Desktop::new();
         desk.set_system_info(demo_system_info());
         desk.set_files_listing("/", &demo_root_entries());
-        desk.set_terminal_lines(&["SuperOS 1.4.0 kernel", "M08/M10 ready"]);
+        desk.set_terminal_lines(&["SuperOS 1.5.0 kernel", "M08/M10 ready"]);
         desk.set_clock_secs(3723); // 01:02:03
         desk.open_app(AppKind::Files, Rect::new(430, 170, 420, 260))
             .unwrap();
@@ -11086,7 +11232,7 @@ mod tests {
         assert_eq!(desk.terminal_input_str(), "");
 
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.4.0 (M36 Stable Release)"));
+        assert!(term_has(&desk, "SuperOS 1.5.0 (M37 Dev)"));
         assert!(term_has(&desk, "user@superOS:~$ ver"));
         type_into(&mut desk, "help");
         assert!(term_has(&desk, "cmds: help echo ip ls"));
@@ -11112,7 +11258,7 @@ mod tests {
         type_into(&mut desk, "clear");
         assert_eq!(desk.terminal_history_count(), 0);
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.4.0"));
+        assert!(term_has(&desk, "SuperOS 1.5.0"));
     }
 
     #[test]
@@ -11129,7 +11275,7 @@ mod tests {
         desk.key_event(key_ev(b'r'));
         assert_eq!(desk.terminal_input_str(), "ver");
         desk.key_event(key_ev(b'\n'));
-        assert!(term_has(&desk, "SuperOS 1.4.0"));
+        assert!(term_has(&desk, "SuperOS 1.5.0"));
         // Backspace on empty input is a harmless no-op.
         desk.key_event(key_ev(8));
         assert_eq!(desk.terminal_input_str(), "");
@@ -11158,7 +11304,7 @@ mod tests {
             Some(AppKind::Terminal)
         );
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.4.0"));
+        assert!(term_has(&desk, "SuperOS 1.5.0"));
         // Esc closes an open start menu.
         let sb = Desktop::start_button_rect(768);
         desk.click(sb.x + 10, sb.y + 10, 1024, 768);
@@ -11234,7 +11380,7 @@ mod tests {
         let mut fb = Framebuffer::new(64, 48, 64, &mut px).unwrap();
         desk.render(&mut fb, &DEFAULT_THEME);
         let about_line = |i: usize| line_str(&desk.about_lines[i]);
-        assert_eq!(about_line(0), "SuperOS 1.4.0");
+        assert_eq!(about_line(0), "SuperOS 1.5.0");
         assert_eq!(about_line(1), "TestCPU 3000");
         assert_eq!(about_line(2), "10.0.2.15/24 gw 10.0.2.2");
         assert_eq!(about_line(3), "Devices 11/11");
@@ -11811,21 +11957,22 @@ mod tests {
             net_tcp: true,
             tcp_server: true,
             net_ping: true,
+            dns_resolve: true,
         }
     }
 
     #[test]
     fn system_report_aggregation() {
         let report = full_report();
-        assert_eq!(report.total(), 26);
-        assert_eq!(report.ok_count(), 26);
+        assert_eq!(report.total(), 27);
+        assert_eq!(report.ok_count(), 27);
         assert!(report.all_ok());
         assert_eq!(report.first_failed(), None);
 
         let mut broken = full_report();
         broken.audio = false;
         broken.storage = false;
-        assert_eq!(broken.ok_count(), 24);
+        assert_eq!(broken.ok_count(), 25);
         assert!(!broken.all_ok());
         assert_eq!(broken.first_failed(), Some("storage"));
 
@@ -11915,7 +12062,7 @@ mod tests {
         // The flag was consumed: ordinary commands behave as
         // before, and a second install request works again.
         type_into(&mut desk, "ver");
-        assert!(term_has(&desk, "SuperOS 1.4.0"));
+        assert!(term_has(&desk, "SuperOS 1.5.0"));
         for &b in b"install" {
             desk.key_event(key_ev(b));
         }
@@ -12736,5 +12883,81 @@ mod tests {
         let mut two = frame;
         two[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert!(!m35_response_valid(&two, 14));
+    }
+
+    #[test]
+    fn dns_query_encode_and_response_parse() {
+        let mut buf = [0u8; 512];
+        let n = encode_dns_query(&mut buf, 0xD053, b"example.com").unwrap();
+        assert_eq!(n, 29);
+        assert_eq!(get_u16be(&buf, 0), 0xD053);
+        assert_eq!(get_u16be(&buf, 2), 0x0100);
+        assert_eq!(get_u16be(&buf, 4), 1);
+        assert_eq!(&buf[12..25], b"\x07example\x03com\x00");
+        assert_eq!(get_u16be(&buf, 25), 1);
+        assert_eq!(get_u16be(&buf, 27), 1);
+        // Name validation.
+        assert!(encode_dns_query(&mut buf, 1, b"").is_err());
+        assert!(encode_dns_query(&mut buf, 1, b"a..b").is_err());
+        assert!(encode_dns_query(&mut buf, 1, b".a").is_err());
+        assert!(encode_dns_query(&mut buf, 1, b"a.").is_err());
+        assert!(encode_dns_query(&mut buf, 1, b"bad!name").is_err());
+        let long_label = [b'a'; 64];
+        assert!(encode_dns_query(&mut buf, 1, &long_label).is_err());
+        let long_name = [b'a'; 254];
+        assert!(encode_dns_query(&mut buf, 1, &long_name).is_err());
+        assert!(encode_dns_query(&mut buf[..20], 1, b"example.com").is_err());
+
+        // Synthetic response: QR set, one A answer via a
+        // 0xC00C compression pointer at the question. (The
+        // validation asserts above scribbled on buf, so
+        // encode the query afresh.)
+        let n = encode_dns_query(&mut buf, 0xD053, b"example.com").unwrap();
+        let mut resp = [0u8; 512];
+        resp[..n].copy_from_slice(&buf[..n]);
+        put_u16be(&mut resp, 2, 0x8180);
+        put_u16be(&mut resp, 6, 1);
+        let mut pos = n;
+        resp[pos] = 0xC0;
+        resp[pos + 1] = 0x0C;
+        pos += 2;
+        put_u16be(&mut resp, pos, 1);
+        put_u16be(&mut resp, pos + 2, 1);
+        put_u32be(&mut resp, pos + 4, 300);
+        put_u16be(&mut resp, pos + 8, 4);
+        resp[pos + 10..pos + 14].copy_from_slice(&[93, 184, 215, 14]);
+        let total = pos + 14;
+        assert_eq!(
+            parse_dns_response(&resp[..total], 0xD053),
+            Ok([93, 184, 215, 14])
+        );
+        // Wrong id, NXDOMAIN rcode, cleared QR, truncated.
+        assert!(parse_dns_response(&resp[..total], 0x1234).is_err());
+        let mut nx = resp;
+        put_u16be(&mut nx, 2, 0x8183);
+        assert!(parse_dns_response(&nx[..total], 0xD053).is_err());
+        let mut noqr = resp;
+        put_u16be(&mut noqr, 2, 0x0180);
+        assert!(parse_dns_response(&noqr[..total], 0xD053).is_err());
+        assert!(parse_dns_response(&resp[..total - 2], 0xD053).is_err());
+        assert!(parse_dns_response(&resp[..8], 0xD053).is_err());
+    }
+
+    #[test]
+    fn m37_frame_validation() {
+        let mut frame = [0u8; M37_FRAME_LEN];
+        frame[0..4].copy_from_slice(&M37_FRAME_MAGIC.to_le_bytes());
+        frame[4..8].copy_from_slice(&u32::from_le_bytes([93, 184, 215, 14]).to_le_bytes());
+        frame[8..12].copy_from_slice(&0u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&15u32.to_le_bytes());
+        assert!(m37_response_valid(&frame, 15));
+        assert!(!m37_response_valid(&frame, 14));
+        assert!(!m37_response_valid(&frame[..8], 15));
+        let mut dns_self = frame;
+        dns_self[4..8].copy_from_slice(&u32::from_le_bytes([10, 0, 2, 3]).to_le_bytes());
+        assert!(!m37_response_valid(&dns_self, 15));
+        let mut rcode = frame;
+        rcode[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(!m37_response_valid(&rcode, 15));
     }
 }

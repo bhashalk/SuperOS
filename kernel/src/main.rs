@@ -41,37 +41,38 @@ use core::sync::atomic::{
 use superos_kernel::{
     acpi_checksum_ok, acpi_root_entry_address, acpi_root_entry_count, aml_name_present,
     brand_string, builtin_font, composite, count_pci_functions, decode_mouse_packet, draw_cursor,
-    encode_arp, encode_dhcp, encode_dhcp_request_full, encode_ethernet, encode_icmp_echo,
-    encode_ipv4, encode_tcp, encode_udp, fault_was_user_access, fault_was_write,
+    encode_arp, encode_dhcp, encode_dhcp_request_full, encode_dns_query, encode_ethernet,
+    encode_icmp_echo, encode_ipv4, encode_tcp, encode_udp, fault_was_user_access, fault_was_write,
     find_esp_partition, find_pci_device, find_s5_sleep_types, find_usable_region, format_hms,
     gpt_layout, gradient_channel, hpet_base_address, hpet_num_timers, huge_1gib_entry,
     huge_2mib_entry, ioapic_entry, m18_response_valid, m26_checksum, m26_response_valid,
     m29_checksum, m29_response_valid, m30_checksum, m30_response_valid, m32_checksum,
-    m32_response_valid, m34_checksum, m34_response_valid, m35_response_valid, make_idt_entry,
-    memory_map_summary, pack_m18_request, pack_pixel, page_entry, page_fault_action,
-    page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify, parse_dhcp,
-    parse_ethernet, parse_extended_leaf, parse_fadt, parse_icmp_echo, parse_ipv4, parse_leaf1,
-    parse_leaf7_ebx, parse_logical_processors, parse_psf2, parse_rsdp, parse_tcp, parse_udp,
-    pci_bar_mmio_base, pci_enable_mmio_busmaster, repair_primary_gpt, rgb, s5_pm1_cnt_value,
-    sine_sample, speaker_divisor, syscall_star_msr, tss_descriptor_pair, unpack_m18_response,
-    user_pt_index, user_range_ok, window_close_rect, write_protective_gpt, AppKind, AtaIdentify,
-    BitmapFont, BlockDevice, BlockDeviceWrite, ConfigSaveStatus, Crc32, Desktop, DesktopAction,
-    DeviceInfo, DeviceRegistry, DeviceState, DhcpOffer, FadtInfo, Fat32Writer, FaultAction,
-    FilesEntry, Framebuffer, HeapArena, HeapStats, IconKind, InstallStatus, Ipv4Addr, KeyEvent,
-    MacAddr, MousePacket, MouseState, PciConfigSpace, PciLoc, Ps2Decoder, Rect, StorageError,
-    SuperOsConfig, SystemInfo, SystemReport, TablePointer, TcpClient, TcpState, VfsMount,
-    WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR, BOOT_JINGLE, BOOT_JINGLE_GAP_MS,
-    BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED, IOAPIC_POLARITY_ACTIVE_HIGH,
-    IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, KERNEL_CODE_SELECTOR,
-    KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM, M18_APP_OP_XOR,
-    M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN, M29_FRAME_MAGIC, M29_PATH,
-    M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT, M32_FRAME_LEN, M32_FRAME_MAGIC,
-    M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT, M35_FRAME_LEN, M35_FRAME_MAGIC,
-    MAX_CPUS, PAGE_PRESENT, PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE,
-    SUPEROS_CODENAME, SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TCP_ACK, TCP_RST, TCP_SYN,
-    TITLE_BAR_H, USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR,
-    USER_STACK_VADDR, USER_VADDR_LIMIT,
+    m32_response_valid, m34_checksum, m34_response_valid, m35_response_valid, m37_response_valid,
+    make_idt_entry, memory_map_summary, pack_m18_request, pack_pixel, page_entry,
+    page_fault_action, page_table_pointer, parse_address_sizes, parse_arp, parse_ata_identify,
+    parse_dhcp, parse_dns_response, parse_ethernet, parse_extended_leaf, parse_fadt,
+    parse_icmp_echo, parse_ipv4, parse_leaf1, parse_leaf7_ebx, parse_logical_processors,
+    parse_psf2, parse_rsdp, parse_tcp, parse_udp, pci_bar_mmio_base, pci_enable_mmio_busmaster,
+    repair_primary_gpt, rgb, s5_pm1_cnt_value, sine_sample, speaker_divisor, syscall_star_msr,
+    tss_descriptor_pair, unpack_m18_response, user_pt_index, user_range_ok, window_close_rect,
+    write_protective_gpt, AppKind, AtaIdentify, BitmapFont, BlockDevice, BlockDeviceWrite,
+    ConfigSaveStatus, Crc32, Desktop, DesktopAction, DeviceInfo, DeviceRegistry, DeviceState,
+    DhcpOffer, FadtInfo, Fat32Writer, FaultAction, FilesEntry, Framebuffer, HeapArena, HeapStats,
+    IconKind, InstallStatus, Ipv4Addr, KeyEvent, MacAddr, MousePacket, MouseState, PciConfigSpace,
+    PciLoc, Ps2Decoder, Rect, StorageError, SuperOsConfig, SystemInfo, SystemReport, TablePointer,
+    TcpClient, TcpState, VfsMount, WindowManager, AP_TRAMPOLINE_ADDR, AP_TRAMPOLINE_VECTOR,
+    BOOT_JINGLE, BOOT_JINGLE_GAP_MS, BOOT_OK_MARKER, CONTENT_PITCH, DEFAULT_THEME, ESP_TYPE_GUID,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, FAT_ATTR_DIRECTORY, IDT_GATE_INTERRUPT, IOAPIC_DELIVERY_FIXED,
+    IOAPIC_POLARITY_ACTIVE_HIGH, IOAPIC_TRIGGER_EDGE, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, KERNEL_GDT, KERNEL_TSS_SELECTOR, M18_APP_OP_SUM,
+    M18_APP_OP_XOR, M18_RESPONSE_LEN, M26_FRAME_LEN, M26_FRAME_MAGIC, M29_FRAME_LEN,
+    M29_FRAME_MAGIC, M29_PATH, M29_PROBE_TEXT, M30_FRAME_LEN, M30_FRAME_MAGIC, M30_PROBE_TEXT,
+    M32_FRAME_LEN, M32_FRAME_MAGIC, M32_PROBE_TEXT, M34_FRAME_LEN, M34_FRAME_MAGIC, M34_PROBE_TEXT,
+    M35_FRAME_LEN, M35_FRAME_MAGIC, M37_FRAME_LEN, M37_FRAME_MAGIC, MAX_CPUS, PAGE_PRESENT,
+    PAGE_WRITABLE, PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, SECTOR_SIZE, SUPEROS_CODENAME,
+    SUPEROS_VERSION_LINE, SUPEROS_VERSION_STR, TCP_ACK, TCP_RST, TCP_SYN, TITLE_BAR_H,
+    USER_CODE_SELECTOR, USER_CODE_VADDR, USER_DATA_SELECTOR, USER_DATA_VADDR, USER_STACK_VADDR,
+    USER_VADDR_LIMIT,
 };
 
 extern crate alloc;
@@ -2197,9 +2198,42 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         );
     }
 
+    // -- M37 ring-3 DNS: the dns app resolved example.com
+    //    via SYS_DNS_RESOLVE and reported {magic, packed_ip,
+    //    rcode, pid}. In the degraded boot the query times
+    //    out boundedly and the app exits without reporting.
+    {
+        let mut req = [0u8; M37_FRAME_LEN];
+        req[0..4].copy_from_slice(&M37_FRAME_MAGIC.to_le_bytes());
+        let sent = mailbox_send(M37_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let mut frame = [0u8; M37_FRAME_LEN];
+        let start = LAPIC_TICKS.load(Ordering::Relaxed);
+        let mut got = u64::MAX;
+        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 900 {
+            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
+            if got != u64::MAX {
+                break;
+            }
+            scheduler_yield();
+        }
+        report.dns_resolve = sent
+            && got == M37_FRAME_LEN as u64
+            && m37_response_valid(&frame, M37_APP_TASK_ID as u32);
+        let ip = if got == M37_FRAME_LEN as u64 {
+            u32::from_le_bytes(frame[4..8].try_into().unwrap()).to_le_bytes()
+        } else {
+            [0, 0, 0, 0]
+        };
+        let _ = writeln!(
+            serial,
+            "M37: ring-3 dns app pid={} ip={}.{}.{}.{} ok={}",
+            M37_APP_TASK_ID, ip[0], ip[1], ip[2], ip[3], report.dns_resolve
+        );
+    }
+
     let _ = writeln!(
         serial,
-        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={}",
+        "M18: subsystems ok={}/{} storage={} isolation={} networking={} graphics={} windows={} desktop={} apps={} audio={} power={} installer={} recovery={} installer_cmd={} install_app={} vfs_write={} config={} vfs_dirs={} settings={} profiles={} file_syscall={} session={} user_app={} file_write={} net_syscall={} net_tcp={} tcp_server={} net_ping={} dns_resolve={}",
         report.ok_count(),
         report.total(),
         report.storage,
@@ -2227,7 +2261,8 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         report.net_syscall,
         report.net_tcp,
         report.tcp_server,
-        report.net_ping
+        report.net_ping,
+        report.dns_resolve
     );
     let all_ok = report.all_ok();
     let _ = writeln!(
@@ -3357,12 +3392,12 @@ extern "sysv64" fn ap_entry_inner(id: u32) -> ! {
 // ---------------------------------------------------------------------
 
 /// Maximum tasks tracked by the BSP scheduler (bootstrap + workers).
-const MAX_TASKS: usize = 15;
+const MAX_TASKS: usize = 16;
 /// Tasks scheduled on the BSP: bootstrap (0), kernel workers 1-4,
-/// and the ten ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
+/// and the eleven ring-3 user tasks (5 alpha, 6 beta, 7 attacker,
 /// 8 M18 app, 9 M26 app, 10 M29 app, 11 M30 app, 12 M32 app,
-/// 13 M34 app, 14 M35 app).
-const BSP_TASK_COUNT: usize = 15;
+/// 13 M34 app, 14 M35 app, 15 M37 app).
+const BSP_TASK_COUNT: usize = 16;
 /// LAPIC-timer ticks per time slice (~10 ms each, so ~50 ms quanta).
 const QUANTUM_TICKS: u32 = 5;
 
@@ -3706,8 +3741,10 @@ const M34_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 8;
 const M34_APP_SLOT: usize = 8;
 const M35_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 9;
 const M35_APP_SLOT: usize = 9;
+const M37_APP_TASK_ID: usize = USER_FIRST_TASK_ID + 10;
+const M37_APP_SLOT: usize = 10;
 /// Ring-3 slots owning a private address space (pool index).
-const USER_TASK_COUNT: usize = 10;
+const USER_TASK_COUNT: usize = 11;
 /// Per-task preset magics written into each data page at load.
 const ALPHA_MAGIC: u32 = 0xC0FF_EE01;
 const BETA_MAGIC: u32 = 0xC0FF_EE02;
@@ -3741,6 +3778,10 @@ static M34_APP_PROGRAM: &[u8] = include_bytes!("../../user/m34_app.bin");
 /// ipc_recv, pings 10.0.2.2 via SYS_ICMP_PING, reports,
 /// then exits.
 static M35_APP_PROGRAM: &[u8] = include_bytes!("../../user/m35_app.bin");
+/// M37 ring-3 DNS application (`user/m37_app.s`): parks in
+/// ipc_recv, resolves "example.com" via SYS_DNS_RESOLVE,
+/// reports, then exits.
+static M37_APP_PROGRAM: &[u8] = include_bytes!("../../user/m37_app.bin");
 /// Attacker program (`user/m09_attacker.s`): rejected bad-pointer
 /// syscall, IPC report, then a supervisor write that must fault.
 static ATTACKER_PROGRAM: &[u8] = include_bytes!("../../user/m09_attacker.bin");
@@ -3757,6 +3798,7 @@ const SYS_UDP_ROUNDTRIP: u64 = 8;
 const SYS_TCP_ROUNDTRIP: u64 = 9;
 const SYS_TCP_SERVER_ECHO: u64 = 10;
 const SYS_ICMP_PING: u64 = 11;
+const SYS_DNS_RESOLVE: u64 = 12;
 
 /// Saved user RSP, written/read by the `syscall_entry` asm stub.
 #[no_mangle]
@@ -4578,6 +4620,90 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                 _ => u64::MAX,
             }
         }
+        SYS_DNS_RESOLVE => {
+            // a1 = name buffer, a2 = name length (dotted
+            // ASCII, <= 253). Queries the SLIRP DNS server
+            // (10.0.2.3:53) through the retained stack with
+            // bounded retries; replies are matched inline
+            // (handle_frame has no DNS outcome). Returns the
+            // packed IPv4 (LE bytes) of the first A record,
+            // or MAX.
+            if a2 == 0 || a2 > 253 || !user_range_ok(a1, a2) {
+                return u64::MAX;
+            }
+            let len = a2 as usize;
+            let outcome = with_net_stack(|stack| {
+                // SAFETY: NET_STACK_LOCK held by with_net_stack
+                // serializes the static buffers; every access
+                // happens inside this closure.
+                let tx = unsafe { &mut *core::ptr::addr_of_mut!(UDP_TX_DATA) };
+                let frame = unsafe { &mut *core::ptr::addr_of_mut!(UDP_RX_FRAME) };
+                for (i, slot) in tx.iter_mut().take(len).enumerate() {
+                    // SAFETY: the range was validated above.
+                    *slot = unsafe { core::ptr::read_volatile((a1 as *const u8).add(i)) };
+                }
+                const DNS_SERVER: Ipv4Addr = [10, 0, 2, 3];
+                const SPORT: u16 = 39_132;
+                const QID: u16 = 0xD053;
+                // Query wire at frame[8..] (header space is
+                // reserved), the UDP packet lands in tx.
+                let qlen = match encode_dns_query(&mut frame[8..], QID, &tx[..len]) {
+                    Ok(n) => n,
+                    Err(_) => return None,
+                };
+                let ulen = match encode_udp(
+                    stack.ip,
+                    DNS_SERVER,
+                    SPORT,
+                    53,
+                    &frame[8..8 + qlen],
+                    &mut tx[..],
+                ) {
+                    Ok(n) => n,
+                    Err(_) => return None,
+                };
+                for _attempt in 0..2 {
+                    if !stack.send_ip(DNS_SERVER, IP_PROTO_UDP, &tx[..ulen]) {
+                        return None;
+                    }
+                    let deadline = tick_deadline(150);
+                    while !ticks_past(deadline) {
+                        let Some(n) = stack.nic.rx_poll_into(&mut *frame) else {
+                            core::hint::spin_loop();
+                            continue;
+                        };
+                        let Ok((eth, payload)) = parse_ethernet(&frame[..n]) else {
+                            continue;
+                        };
+                        if eth.ethertype != ETHERTYPE_IPV4 {
+                            continue;
+                        }
+                        let Ok((hdr, ip_payload)) = parse_ipv4(payload) else {
+                            continue;
+                        };
+                        if hdr.protocol != IP_PROTO_UDP || hdr.src != DNS_SERVER {
+                            continue;
+                        }
+                        let Ok((sport, dport, udp_payload)) =
+                            parse_udp(ip_payload, hdr.src, hdr.dst)
+                        else {
+                            continue;
+                        };
+                        if sport != 53 || dport != SPORT {
+                            continue;
+                        }
+                        if let Ok(ip) = parse_dns_response(udp_payload, QID) {
+                            return Some(u64::from(u32::from_le_bytes(ip)));
+                        }
+                    }
+                }
+                None
+            });
+            match outcome {
+                Some(Some(packed)) => packed,
+                _ => u64::MAX,
+            }
+        }
         _ => u64::MAX,
     }
 }
@@ -5201,6 +5327,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     create_user_task(M32_APP_TASK_ID, M32_APP_SLOT, M32_APP_PROGRAM, b"");
     create_user_task(M34_APP_TASK_ID, M34_APP_SLOT, M34_APP_PROGRAM, b"");
     create_user_task(M35_APP_TASK_ID, M35_APP_SLOT, M35_APP_PROGRAM, b"");
+    create_user_task(M37_APP_TASK_ID, M37_APP_SLOT, M37_APP_PROGRAM, b"");
     let _ = writeln!(
         serial,
         "M26: ring-3 file app task {} created (slot {})",
@@ -5230,6 +5357,11 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
         serial,
         "M35: ring-3 ping app task {} created (slot {})",
         M35_APP_TASK_ID, M35_APP_SLOT
+    );
+    let _ = writeln!(
+        serial,
+        "M37: ring-3 dns app task {} created (slot {})",
+        M37_APP_TASK_ID, M37_APP_SLOT
     );
     let _ = writeln!(
         serial,
@@ -5401,6 +5533,7 @@ unsafe fn boot(image_handle: Handle, system_table: *mut SystemTable) -> Status {
             net_tcp: false,
             tcp_server: false,
             net_ping: false,
+            dns_resolve: false,
         },
     );
 
@@ -8306,7 +8439,7 @@ fn desktop_phase(
         "IPv4 none (link down)"
     };
     let term_lines: [&str; 5] = [
-        "SuperOS 1.4.0 kernel",
+        "SuperOS 1.5.0 kernel",
         ip_line,
         m08_line,
         "M12 compositor ok",
@@ -8441,7 +8574,7 @@ fn desktop_phase(
     send_line(&mut desk, "help");
     let help_ok = terminal_has(&desk, "cmds: help echo ip ls");
     send_line(&mut desk, "ver");
-    let ver_ok = terminal_has(&desk, "SuperOS 1.4.0 (M36 Stable Release)");
+    let ver_ok = terminal_has(&desk, "SuperOS 1.5.0 (M37 Dev)");
     send_line(&mut desk, "ls");
     let ls_ok = terminal_has(&desk, "SUPEROS.TXT");
     send_line(&mut desk, "ip");
@@ -8698,7 +8831,7 @@ fn desktop_phase(
         let mut saw_version = false;
         for i in 0..desk.terminal_history_count() {
             if let Some(line) = desk.terminal_line(i) {
-                if line.contains("1.4.0") {
+                if line.contains("1.5.0") {
                     saw_version = true;
                 }
             }

@@ -169,6 +169,7 @@ gate_log() {
   grep -q "M32: ring-3 tcp app.*ok=true" "$log" || gate_fail "M32 ring-3 tcp verification missing"
   grep -q "M34: ring-3 tcp server app.*ok=true" "$log" || gate_fail "M34 ring-3 tcp server verification missing"
   grep -q "M35: ring-3 ping app.*ok=true" "$log" || gate_fail "M35 ring-3 ping verification missing"
+  grep -q "M37: ring-3 dns app.*ok=true" "$log" || gate_fail "M37 ring-3 dns verification missing"
   grep -q "M31: stable verified ok=true" "$log" || gate_fail "M31 stable verification missing"
   grep -q "M33: stable verified ok=true" "$log" || gate_fail "M33 stable verification missing"
   grep -q "M36: stable verified ok=true" "$log" || gate_fail "M36 stable verification missing"
@@ -198,7 +199,7 @@ if [ -n "$TARGET" ]; then
   gate_log "${LOG}.installed" "installed-boot" 0
   M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
   [ "${M34_ECHOES:-0}" -ge 2 ] || { echo "BOOT TEST FAIL [m34-host]: expected 2 verified echoes, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
-  echo "BOOT TEST PASS: M08..M36 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
+  echo "BOOT TEST PASS: M08..M37 gate chain, M17 install+recovery, host-side verify, and installed-disk boot all verified (ACPI S5 power-off)"
   exit 0
 fi
 
@@ -206,4 +207,4 @@ run_qemu "$IMG" "$LOG"
 gate_log "$LOG" "boot" 0
 M34_ECHOES=$(grep -c "M34HOST: echo verified" "$M34HOST_LOG" 2>/dev/null || true)
 [ "${M34_ECHOES:-0}" -ge 1 ] || { echo "BOOT TEST FAIL [m34-host]: expected 1 verified echo, got ${M34_ECHOES:-0}" >&2; cat "$M34HOST_LOG" >&2; exit 1; }
-echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M36 verifications found in serial log (ACPI S5 power-off)"
+echo "BOOT TEST PASS: marker SUPEROS_BOOT_OK and M08..M37 verifications found in serial log (ACPI S5 power-off)"
