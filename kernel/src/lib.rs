@@ -13387,6 +13387,57 @@ mod tests {
     }
 
     #[test]
+    fn vfs_mkdir_survives_remount() {
+        let mut ram = RamDisk::new(131_072);
+        let layout = gpt_layout(ram.sector_count()).unwrap();
+        write_protective_gpt(
+            &mut ram,
+            &layout,
+            [0xA5; 16],
+            layout.first_usable_lba,
+            layout.last_usable_lba,
+            [0x5A; 16],
+            "SuperOS ESP",
+        )
+        .unwrap();
+        let esp_sectors = (layout.last_usable_lba - layout.first_usable_lba + 1) as u32;
+        {
+            let mut w = Fat32Writer::format(
+                &mut ram,
+                layout.first_usable_lba,
+                esp_sectors,
+                0x5355_5053,
+                "SUPEROS",
+            )
+            .unwrap();
+            w.mkdir("EFI").unwrap();
+        }
+        // Mount #1 (syscall-handler pattern): create the dir.
+        let ram = {
+            let mut vfs = VfsMount::mount(ram).unwrap();
+            vfs.mkdir("/M51DIR").unwrap();
+            vfs.volume.dev
+        };
+        // Mount #2 (integration pattern): fresh lookup finds it,
+        // and a file can be created inside.
+        let ram = {
+            let mut vfs = VfsMount::mount(ram).unwrap();
+            assert!(vfs.lookup("/M51DIR").unwrap().is_directory());
+            vfs.write_file_create("/M51DIR/PROBE.TXT", b"probe")
+                .unwrap();
+            vfs.volume.dev
+        };
+        // Mount #3: file persists; cleanup works across mounts.
+        {
+            let mut vfs = VfsMount::mount(ram).unwrap();
+            assert_eq!(vfs.lookup("/M51DIR/PROBE.TXT").unwrap().size, 5);
+            vfs.delete_file("/M51DIR/PROBE.TXT").unwrap();
+            vfs.remove_dir("/M51DIR").unwrap();
+            assert!(matches!(vfs.lookup("/M51DIR"), Err(StorageError::NotFound)));
+        }
+    }
+
+    #[test]
     fn terminal_mkdir_mv_rmdir_actions() {
         let mut desk = Desktop::new();
         let _t = desk
