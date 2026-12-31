@@ -2060,6 +2060,7 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
         let mut req = [0u8; M30_FRAME_LEN];
         req[0..4].copy_from_slice(&M30_FRAME_MAGIC.to_le_bytes());
         let sent = mailbox_send(M30_APP_TASK_ID, req.as_ptr(), req.len() as u64);
+        let _ = writeln!(serial, "M30DBG: request sent ok={}", sent);
         let mut frame = [0u8; M30_FRAME_LEN];
         let start = LAPIC_TICKS.load(Ordering::Relaxed);
         let mut got = u64::MAX;
@@ -4038,6 +4039,10 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
             }
             let len = a3 as usize;
             let sport: u16 = 39_130;
+            {
+                let mut serial = SerialPort;
+                let _ = writeln!(serial, "M30DBG: roundtrip enter len={}", len);
+            }
             let outcome = with_net_stack(|stack| {
                 // SAFETY: NET_STACK_LOCK held by with_net_stack
                 // serializes the static buffers; every access
@@ -4049,12 +4054,21 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                     // SAFETY: the buffer range was validated above.
                     *slot = unsafe { core::ptr::read_volatile((a2 as *const u8).add(i)) };
                 }
+                {
+                    let mut serial = SerialPort;
+                    let _ = writeln!(serial, "M30DBG: copied-in, encoding");
+                }
                 let ulen =
                     match encode_udp(stack.ip, dst_ip, sport, dst_port, &data[..len], &mut *udp) {
                         Ok(n) => n,
                         Err(_) => return None,
                     };
-                if !stack.send_ip(dst_ip, IP_PROTO_UDP, &udp[..ulen]) {
+                let sent_ok = stack.send_ip(dst_ip, IP_PROTO_UDP, &udp[..ulen]);
+                {
+                    let mut serial = SerialPort;
+                    let _ = writeln!(serial, "M30DBG: send_ip ok={}", sent_ok);
+                }
+                if !sent_ok {
                     return None;
                 }
                 // SAFETY: NET_STACK_LOCK (held by
@@ -4099,6 +4113,10 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64) -> u
                             let _ = stack.handle_frame(&frame[..n], None);
                         }
                     }
+                }
+                {
+                    let mut serial = SerialPort;
+                    let _ = writeln!(serial, "M30DBG: reply timeout");
                 }
                 None
             });
