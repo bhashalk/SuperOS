@@ -2,20 +2,19 @@
 # Linked at 0x400000 (USER_CODE_VADDR), like the other apps.
 # Regenerate with scripts/build-user.sh.
 #
-# Parks in a blocking ipc_recv until the kernel sends the
-# 16-byte request frame ({magic,0,0,0}), then creates
-# /M51DIR through the ring-3 mkdir syscall (nr 20), reads
-# the kernel-seeded /M51DIR/PROBE.TXT back through
-# SYS_READ_FILE (nr 6), verifies the content byte-for-byte,
-# reports {magic, ops=3, checksum, pid} to task 0 over IPC,
-# waits for a second request frame ({magic,ops=2,...}),
-# removes the now-empty directory through SYS_RMDIR (nr
-# 21), reports {magic, ops=4, checksum, pid}, prints a
-# progress line, and exits.
+# Three-stage parked protocol (request frames carry a stage
+# tag at +4: 0 = start, 2 = probe seeded, 4 = emptied):
+#   A. mkdir /M51DIR via SYS_MKDIR (nr 20), report
+#      {magic, ops=1, 0, pid}.
+#   B. read the kernel-seeded /M51DIR/PROBE.TXT back via
+#      SYS_READ_FILE (nr 6), verify byte-exact, report
+#      {magic, ops=3, checksum, pid}.
+#   C. rmdir /M51DIR via SYS_RMDIR (nr 21), report
+#      {magic, ops=5, checksum, pid}, print, exit.
 #
 # Syscall ABI: rax = number, rdi/rsi/rdx = args; syscall
 # clobbers rcx/r11. Mailbox frames (16 bytes, lib.rs):
-# magic=0x4D353150, ops, checksum, pid.
+# magic=0x4D353150, ops-or-tag, checksum, pid.
 M51_MAGIC = 0x4D353150
 SYS_MKDIR = 20
 SYS_RMDIR = 21
@@ -29,6 +28,9 @@ PROBE_LEN = 25
     .text
     .globl _start
 _start:
+    xor %r15d, %r15d                # stage-A-done flag
+    xor %r13d, %r13d                # checksum (stage B)
+    xor %r14d, %r14d                # pid
 .Lrecv_retry:
     mov $5, %rax                    # ipc_recv(RESP_BUF, 64)
     mov $RESP_BUF, %rdi
@@ -43,12 +45,17 @@ _start:
     mov RESP_BUF, %eax              # request magic
     cmp $M51_MAGIC, %eax
     jne .Lfail
-    cmp $-1, RESP_BUF+4             # first frame tag (ops=-1)
-    je .Lstart
-    cmp $2, RESP_BUF+4              # second frame tag: rmdir
-    je .Ldo_rmdir
-    jmp .Lfail
-.Lstart:
+    cmp $2, RESP_BUF+4              # stage B tag: read probe
+    je .Lstage_read
+    cmp $4, RESP_BUF+4              # stage C tag: rmdir
+    je .Lstage_rmdir
+    cmp $0, RESP_BUF+4              # stage A tag: mkdir
+    jne .Lfail
+    test %r15d, %r15d
+    jnz .Lfail                      # stage A already done
+    jmp .Lstage_mkdir
+.Lstage_mkdir:
+    mov $1, %r15d
     # "/M51DIR\0" and "/M51DIR/PROBE.TXT\0" materialized in
     # the data page (bytes 2F 4D 35 31 44 49 52 00, then
     # 2F 4D 35 31 44 49 52 2F 50 52 4F 42 45 2E 54 58 54 00).
@@ -66,6 +73,20 @@ _start:
     syscall                         # rax = 0 ok, -1 error
     cmp $0, %rax
     jne .Lfail
+    mov $3, %rax                    # getpid()
+    syscall
+    mov %eax, %r14d                 # pid
+    movl $M51_MAGIC, RESP_BUF
+    movl $1, RESP_BUF+4             # ops: mkdir done
+    movl $0, RESP_BUF+8             # checksum not yet known
+    mov %r14d, RESP_BUF+12          # pid
+    mov $4, %rax                    # ipc_send(0, RESP_BUF, 16)
+    xor %rdi, %rdi
+    mov $RESP_BUF, %rsi
+    mov $16, %rdx
+    syscall
+    jmp .Lrecv_retry                # park for stage B frame
+.Lstage_read:
     mov $SYS_READ_FILE, %rax        # read_file(probe, buf, cap)
     mov $PROBE_BUF, %rdi
     mov $DATA_BUF, %rsi
@@ -95,11 +116,8 @@ _start:
     inc %rsi
     dec %rcx
     jnz .Lsum
-    mov $3, %rax                    # getpid()
-    syscall
-    mov %eax, %r14d                 # pid
     movl $M51_MAGIC, RESP_BUF
-    movl $3, RESP_BUF+4             # ops: mkdir + probe read
+    movl $3, RESP_BUF+4             # ops: + probe read
     mov %r13d, RESP_BUF+8           # checksum
     mov %r14d, RESP_BUF+12          # pid
     mov $4, %rax                    # ipc_send(0, RESP_BUF, 16)
@@ -107,8 +125,8 @@ _start:
     mov $RESP_BUF, %rsi
     mov $16, %rdx
     syscall
-    jmp .Lrecv_retry                # park for the rmdir frame
-.Ldo_rmdir:
+    jmp .Lrecv_retry                # park for stage C frame
+.Lstage_rmdir:
     mov $SYS_RMDIR, %rax            # rmdir(dir)
     mov $DIR_BUF, %rdi
     xor %rsi, %rsi
@@ -117,7 +135,7 @@ _start:
     cmp $0, %rax
     jne .Lfail
     movl $M51_MAGIC, RESP_BUF
-    movl $4, RESP_BUF+4             # ops += rmdir
+    movl $5, RESP_BUF+4             # ops: + rmdir
     mov %r13d, RESP_BUF+8           # checksum
     mov %r14d, RESP_BUF+12          # pid
     mov $4, %rax                    # ipc_send(0, RESP_BUF, 16)

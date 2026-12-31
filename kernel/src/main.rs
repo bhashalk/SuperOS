@@ -2656,71 +2656,123 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
     }
 
     // -- M51 ring-3 mkdir/rmdir: the app creates /M51DIR via
-    //    SYS_MKDIR; the kernel seeds a probe file inside it
-    //    (proving the directory is real and writable), the app
-    //    reads it back and reports {magic, ops=3, checksum,
-    //    pid}; then the kernel cleans it up and the app
-    //    rmdir's the empty directory via SYS_RMDIR.
+    //    SYS_MKDIR (stage A, ops=1); the kernel seeds a probe
+    //    file inside the new directory and the app reads it
+    //    back byte-exact (stage B, ops=3); the kernel empties
+    //    the directory and the app removes it via SYS_RMDIR
+    //    (stage C, ops=5). Each stage is one request frame.
     {
         let mut serial2 = SerialPort;
-        let mut req = [0u8; M51_FRAME_LEN];
-        req[0..4].copy_from_slice(&M51_FRAME_MAGIC.to_le_bytes());
-        let sent = mailbox_send(M51_APP_TASK_ID, req.as_ptr(), req.len() as u64);
-        let mut frame = [0u8; M51_FRAME_LEN];
-        let start = LAPIC_TICKS.load(Ordering::Relaxed);
-        let mut got = u64::MAX;
-        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 600 {
-            got = mailbox_recv(0, frame.as_mut_ptr(), frame.len() as u64);
-            if got != u64::MAX {
-                break;
-            }
-            scheduler_yield();
-        }
-        let (dir_ok, seed_ok, readback_ok, remove_file_ok) = (|| -> (bool, bool, bool, bool) {
+        // Pre-clean any leftovers from a previous boot (the
+        // degraded boot reuses the main boot's ESP image).
+        let _preclean = (|| -> bool {
             let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
                 Some(pair) => pair,
-                None => return (false, false, false, false),
+                None => return false,
             };
             let mut vol = match VfsMount::mount(dev) {
                 Ok(v) => v,
-                Err(_) => return (false, false, false, false),
+                Err(_) => return false,
             };
-            let dir_ok = match vol.lookup(M51_DIR_PATH) {
-                Ok(info) => info.is_directory(),
-                Err(_) => false,
-            };
-            if !dir_ok {
-                return (false, false, false, false);
-            }
-            let seed_ok = vol
-                .write_file_create(M51_PROBE_PATH, M51_PROBE_TEXT)
-                .is_ok();
-            let readback_ok = match esp_read_all(&mut vol, M51_PROBE_PATH) {
-                Some(bytes) => bytes.as_slice() == M51_PROBE_TEXT,
-                None => false,
-            };
-            // Room for the app's rmdir: empty the directory
-            // (the app finished reading before reporting).
-            let remove_file_ok = vol.delete_file(M51_PROBE_PATH).is_ok();
-            // Do NOT rmdir here: the app removes it via
-            // SYS_RMDIR once the kernel signals success
-            // (second frame); final check below.
-            (dir_ok, seed_ok, readback_ok, remove_file_ok)
+            let _ = vol.delete_file(M51_PROBE_PATH);
+            let _ = vol.remove_dir(M51_DIR_PATH);
+            true
         })();
-        let mut req2 = [0u8; M51_FRAME_LEN];
-        req2[0..4].copy_from_slice(&M51_FRAME_MAGIC.to_le_bytes());
-        req2[4..8].copy_from_slice(&2u32.to_le_bytes());
-        let sent2 = mailbox_send(M51_APP_TASK_ID, req2.as_ptr(), req2.len() as u64);
-        let mut frame2 = [0u8; M51_FRAME_LEN];
-        let start2 = LAPIC_TICKS.load(Ordering::Relaxed);
-        let mut got2 = u64::MAX;
-        while LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start2) < 600 {
-            got2 = mailbox_recv(0, frame2.as_mut_ptr(), frame2.len() as u64);
-            if got2 != u64::MAX {
-                break;
+        let recv_frame = |buf: &mut [u8; M51_FRAME_LEN]| -> bool {
+            let start = LAPIC_TICKS.load(Ordering::Relaxed);
+            loop {
+                let got = mailbox_recv(0, buf.as_mut_ptr(), buf.len() as u64);
+                if got == buf.len() as u64 {
+                    return true;
+                }
+                if LAPIC_TICKS.load(Ordering::Relaxed).wrapping_sub(start) >= 600 {
+                    return false;
+                }
+                scheduler_yield();
             }
-            scheduler_yield();
-        }
+        };
+        let send_frame = |tag: u32| -> bool {
+            let mut req = [0u8; M51_FRAME_LEN];
+            req[0..4].copy_from_slice(&M51_FRAME_MAGIC.to_le_bytes());
+            req[4..8].copy_from_slice(&tag.to_le_bytes());
+            mailbox_send(M51_APP_TASK_ID, req.as_ptr(), req.len() as u64)
+        };
+        // Stage A: app mkdirs /M51DIR, reports ops=1.
+        let mut frame_a = [0u8; M51_FRAME_LEN];
+        let stage_a = send_frame(0)
+            && recv_frame(&mut frame_a)
+            && m51_response_valid(&frame_a, M51_APP_TASK_ID as u32, 1, 0);
+        let (dir_ok, seed_ok) = if stage_a {
+            (|| -> (bool, bool) {
+                let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
+                    Some(pair) => pair,
+                    None => return (false, false),
+                };
+                let mut vol = match VfsMount::mount(dev) {
+                    Ok(v) => v,
+                    Err(_) => return (false, false),
+                };
+                let dir_ok = match vol.lookup(M51_DIR_PATH) {
+                    Ok(info) => info.is_directory(),
+                    Err(_) => false,
+                };
+                if !dir_ok {
+                    return (false, false);
+                }
+                let seed_ok = vol
+                    .write_file_create(M51_PROBE_PATH, M51_PROBE_TEXT)
+                    .is_ok();
+                (true, seed_ok)
+            })()
+        } else {
+            (false, false)
+        };
+        // Stage B: app reads the seeded probe, reports ops=3.
+        let mut frame_b = [0u8; M51_FRAME_LEN];
+        let stage_b = dir_ok
+            && seed_ok
+            && send_frame(2)
+            && recv_frame(&mut frame_b)
+            && m51_response_valid(
+                &frame_b,
+                M51_APP_TASK_ID as u32,
+                3,
+                m51_checksum(M51_PROBE_TEXT),
+            );
+        let (readback_ok, emptied_ok) = if stage_b {
+            (|| -> (bool, bool) {
+                let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
+                    Some(pair) => pair,
+                    None => return (false, false),
+                };
+                let mut vol = match VfsMount::mount(dev) {
+                    Ok(v) => v,
+                    Err(_) => return (false, false),
+                };
+                let readback_ok = match esp_read_all(&mut vol, M51_PROBE_PATH) {
+                    Some(bytes) => bytes.as_slice() == M51_PROBE_TEXT,
+                    None => false,
+                };
+                // Empty the directory so the app's rmdir works.
+                let emptied_ok = vol.delete_file(M51_PROBE_PATH).is_ok();
+                (readback_ok, emptied_ok)
+            })()
+        } else {
+            (false, false)
+        };
+        // Stage C: app rmdir's the empty directory, ops=5.
+        let mut frame_c = [0u8; M51_FRAME_LEN];
+        let stage_c = stage_b
+            && readback_ok
+            && emptied_ok
+            && send_frame(4)
+            && recv_frame(&mut frame_c)
+            && m51_response_valid(
+                &frame_c,
+                M51_APP_TASK_ID as u32,
+                5,
+                m51_checksum(M51_PROBE_TEXT),
+            );
         let dir_gone = (|| -> bool {
             let (dev, _identify) = match ata_probe(&mut serial2, false, true) {
                 Some(pair) => pair,
@@ -2730,33 +2782,26 @@ fn integration_phase(serial: &mut SerialPort, mut report: SystemReport) -> bool 
                 Ok(v) => v,
                 Err(_) => return false,
             };
-            matches!(vol.lookup(M51_DIR_PATH), Err(StorageError::NotFound))
+            let gone = matches!(vol.lookup(M51_DIR_PATH), Err(StorageError::NotFound));
+            if !gone {
+                // Restore the ESP root shape on every path.
+                let _ = vol.delete_file(M51_PROBE_PATH);
+                let _ = vol.remove_dir(M51_DIR_PATH);
+            }
+            gone
         })();
-        report.vfs_mkdir = sent
-            && got == M51_FRAME_LEN as u64
+        report.vfs_mkdir = stage_a
             && dir_ok
             && seed_ok
+            && stage_b
             && readback_ok
-            && remove_file_ok
-            && sent2
-            && got2 == M51_FRAME_LEN as u64
-            && dir_gone
-            && m51_response_valid(
-                &frame,
-                M51_APP_TASK_ID as u32,
-                3,
-                m51_checksum(M51_PROBE_TEXT),
-            )
-            && m51_response_valid(
-                &frame2,
-                M51_APP_TASK_ID as u32,
-                4,
-                m51_checksum(M51_PROBE_TEXT),
-            );
+            && emptied_ok
+            && stage_c
+            && dir_gone;
         let _ = writeln!(
             serial,
             "M51: ring-3 mkdir app pid={} ops={} ok={}",
-            M51_APP_TASK_ID, 4, report.vfs_mkdir
+            M51_APP_TASK_ID, 5, report.vfs_mkdir
         );
     }
 

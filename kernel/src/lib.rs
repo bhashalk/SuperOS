@@ -14087,12 +14087,12 @@ mod tests {
         let pid: u32 = 23;
         let mut frame = [0u8; M51_FRAME_LEN];
         frame[0..4].copy_from_slice(&M51_FRAME_MAGIC.to_le_bytes());
-        frame[4..8].copy_from_slice(&3u32.to_le_bytes());
+        frame[4..8].copy_from_slice(&5u32.to_le_bytes());
         frame[8..12].copy_from_slice(&2137u32.to_le_bytes());
         frame[12..16].copy_from_slice(&pid.to_le_bytes());
-        assert!(m51_response_valid(&frame, pid, 3, 2137));
-        assert!(!m51_response_valid(&frame, pid + 1, 3, 2137));
-        assert!(!m51_response_valid(&frame[..12], pid, 3, 2137));
+        assert!(m51_response_valid(&frame, pid, 5, 2137));
+        assert!(!m51_response_valid(&frame, pid + 1, 5, 2137));
+        assert!(!m51_response_valid(&frame[..12], pid, 5, 2137));
     }
 
     #[test]
