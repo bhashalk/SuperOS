@@ -1,3 +1,34 @@
+# SuperOS 1.2.0 — Release Notes
+
+**M31 — SuperOS 1.2.0 Stable.** The interactive-session
+release, built on the 1.1.0 base:
+
+- **M28** makes boot end where a user session begins: the
+  desktop stays live on real PS/2 input after verification,
+  and the Terminal's new `poweroff` command shuts the
+  machine down through ACPI S5. CI proves the path by
+  typing `poweroff` through the QEMU monitor.
+- **M29** adds `SYS_WRITE_FILE`: ring-3 apps create ESP
+  files through a validated, copy-in syscall, proven by a
+  write-verify app the kernel read-back-checks and cleans
+  up after.
+- **M30** adds `SYS_UDP_ROUNDTRIP`: ring-3 apps exchange a
+  UDP datagram with a host echo service through the
+  retained kernel stack and verify the echoed bytes.
+  Getting there exposed a latent kernel bug — syscall
+  entry cleared IF via SFMASK and the stub never
+  re-enabled it, so tick-bounded waits inside handlers
+  could never time out; the stub now `sti`s before
+  dispatch.
+
+Everything from 1.1.0 carries over, now 23 subsystems in
+the boot report, with the full M08–M31 gate chain proven
+by CI on every push (both boot runs plus the
+degraded-network boot). Version identity lives in lib
+constants (`SUPEROS_VERSION_*` in `kernel/src/lib.rs`,
+mirrored by `kernel/Cargo.toml`); the release artifact is
+`artifacts/super-os-1.2.0-stable.img` with SHA256SUMS.
+
 # SuperOS 1.2.0 — Development Notes
 
 **M28 — Interactive session.** Boot no longer ends with an
