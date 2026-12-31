@@ -50,6 +50,7 @@ recorded in `docs/milestones/`).
 | M40       | SuperOS 1.5.0 Release             | ✅ Complete (CI run 52919044134) — **1.5.0 released** |
 | M41       | Ring-3 HTTP Client Syscall        | ✅ Complete (CI run 52923693313) — SuperOS 1.6.0 Dev |
 | M42       | Desktop System Monitor            | ✅ Complete (CI run 52925083809) — SuperOS 1.6.0 Dev |
+| M43       | Ring-3 UDP Server Echo Syscall    | ✅ Complete (CI run 52926898425) — SuperOS 1.6.0 Dev |
 
 ## Notes
 
