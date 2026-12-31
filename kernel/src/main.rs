@@ -4514,6 +4514,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         TcpState::Established => break,
                         TcpState::SynReceived if ticks_since(last_retransmit) >= 60 => {
                             let peer_ip = listener.remote_ip();
+                            stack.ensure_neighbour(peer_ip);
                             let mut emit = |segment: &[u8]| {
                                 let _ = stack.send_tcp_segment(segment, peer_ip);
                             };
@@ -4548,6 +4549,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         }
                         echoed = rx_len;
                         let peer_ip = listener.remote_ip();
+                        stack.ensure_neighbour(peer_ip);
                         let mut emit = |segment: &[u8]| {
                             let _ = stack.send_tcp_segment(segment, peer_ip);
                         };
@@ -4556,6 +4558,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     match listener.state() {
                         TcpState::CloseWait => {
                             let peer_ip = listener.remote_ip();
+                            stack.ensure_neighbour(peer_ip);
                             let mut emit = |segment: &[u8]| {
                                 let _ = stack.send_tcp_segment(segment, peer_ip);
                             };
@@ -4565,6 +4568,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         TcpState::Established | TcpState::LastAck => {
                             if listener.send_unacked() > 0 && ticks_since(last_retransmit) >= 80 {
                                 let peer_ip = listener.remote_ip();
+                                stack.ensure_neighbour(peer_ip);
                                 let mut emit = |segment: &[u8]| {
                                     let _ = stack.send_tcp_segment(segment, peer_ip);
                                 };
@@ -4815,6 +4819,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         TcpState::Established => break,
                         TcpState::SynReceived if ticks_since(last_retransmit) >= 60 => {
                             let peer_ip = listener.remote_ip();
+                            stack.ensure_neighbour(peer_ip);
                             let mut emit = |segment: &[u8]| {
                                 let _ = stack.send_tcp_segment(segment, peer_ip);
                             };
@@ -4875,6 +4880,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 );
                 {
                     let peer_ip = listener.remote_ip();
+                    stack.ensure_neighbour(peer_ip);
                     let mut emit = |segment: &[u8]| {
                         let _ = stack.send_tcp_segment(segment, peer_ip);
                     };
@@ -4882,6 +4888,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 }
                 {
                     let peer_ip = listener.remote_ip();
+                    stack.ensure_neighbour(peer_ip);
                     let mut emit = |segment: &[u8]| {
                         let _ = stack.send_tcp_segment(segment, peer_ip);
                     };
@@ -4917,6 +4924,7 @@ pub extern "sysv64" fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         | TcpState::LastAck => {
                             if listener.send_unacked() > 0 && ticks_since(last_retransmit) >= 80 {
                                 let peer_ip = listener.remote_ip();
+                                stack.ensure_neighbour(peer_ip);
                                 let mut emit = |segment: &[u8]| {
                                     let _ = stack.send_tcp_segment(segment, peer_ip);
                                 };
@@ -6597,6 +6605,24 @@ impl NetStack {
             }
         }
         self.arp_valid && self.arp_ip == target
+    }
+
+    /// Warm the single-entry neighbour cache for `ip`'s
+    /// next hop when it is cold. Resolved here in handler
+    /// context, never inside a receive callback (nested
+    /// polling there could consume the very segments the
+    /// outer loop needs). `send_tcp_segment` emits only
+    /// through the cached neighbour, so a cold entry drops
+    /// SYN+ACKs/data/FINs until a retransmit after warming
+    /// — e.g. after the M37 DNS exchange left the cache
+    /// holding 10.0.2.3 while the HTTP peer is 10.0.2.2
+    /// (CI 52915639515: listener stuck in SynReceived).
+    /// No-op when the entry is already warm.
+    fn ensure_neighbour(&mut self, ip: Ipv4Addr) {
+        if ip != UNSPECIFIED_IPV4 && self.cached_mac_for(ip).is_none() {
+            let hop = self.next_hop(ip);
+            let _ = self.arp_exchange(hop);
+        }
     }
 
     /// Dispatch one received Ethernet frame.
