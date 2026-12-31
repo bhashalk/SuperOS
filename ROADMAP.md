@@ -46,6 +46,7 @@ recorded in `docs/milestones/`).
 | M36       | SuperOS 1.4.0 Release             | ✅ Complete (CI run 52908071216) — **1.4.0 released** |
 | M37       | Ring-3 DNS Resolve Syscall        | ✅ Complete (CI run 52913549018) — SuperOS 1.5.0 Dev |
 | M38       | Ring-3 TCP HTTP Server Syscall    | ✅ Complete (CI run 52916195686) — SuperOS 1.5.0 Dev |
+| M39       | Desktop Network Indicator         | ✅ Complete (CI run 52917860961) — SuperOS 1.5.0 Dev |
 
 ## Notes
 
